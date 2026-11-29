@@ -295,7 +295,7 @@ class FakeArk:
         return f"http://127.0.0.1:{self.server.server_port}/api/v3"
 
 
-class TestPromptDarkroom(unittest.TestCase):
+class TestBanzhuanStudio(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.stub = FakeArk().start()
@@ -306,7 +306,7 @@ class TestPromptDarkroom(unittest.TestCase):
         env["ARK_API_KEY"] = SAMPLE_KEY
         env["DEEPSEEK_API_KEY"] = SAMPLE_KEY
         env["PYTHONIOENCODING"] = "utf-8"
-        env["PROMPT_DARKROOM_VAULT"] = str(cls.vault)
+        env["BANZHUAN_VAULT"] = str(cls.vault)
         cls.proc = subprocess.Popen(
             [sys.executable, "server.py", "--no-browser", "--port", str(cls.port)],
             cwd=str(ROOT),

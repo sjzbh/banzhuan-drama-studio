@@ -68,11 +68,33 @@ else:
     WEB_ROOT = PROJECT_ROOT / "web"
 
 
+def local_data_root() -> Path:
+    """本机数据根目录：``%LOCALAPPDATA%\\BanzhuanStudio``。
+
+    老版本的目录叫 ``PromptDarkroom``；第一次运行时如果能改名就就地改过去，
+    改不动（旧进程占用等）就继续用老目录，保证数据不丢。
+    """
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    new = base / "BanzhuanStudio"
+    legacy = base / "PromptDarkroom"
+    if not new.exists() and legacy.is_dir():
+        try:
+            legacy.rename(new)
+        except OSError:
+            return legacy
+    return new
+
+
 class Config:
     def __init__(self, vault_dir: str | Path | None = None) -> None:
         self.project_root = PROJECT_ROOT
         self.web_root = WEB_ROOT
-        self.vault_dir = Path(vault_dir or os.environ.get("PROMPT_DARKROOM_VAULT") or DEFAULT_VAULT).resolve()
+        self.vault_dir = Path(
+            vault_dir
+            or os.environ.get("BANZHUAN_VAULT")
+            or os.environ.get("PROMPT_DARKROOM_VAULT")  # 旧变量名，保留到 0.3
+            or DEFAULT_VAULT
+        ).resolve()
         self.prompts_dir = self.vault_dir / "prompts"
         self.characters_dir = self.vault_dir / "characters"
         self.images_dir = self.vault_dir / "images"

@@ -27,6 +27,16 @@
 
 想改代码或自己构建，看下面的「30 秒启动」。打包说明在 [packaging/README.md](packaging/README.md)。
 
+## 移动端（Android）
+
+Android 版正在做技术方案，还没有安装包：
+
+- [技术选型](docs/ANDROID.md)：Chaquopy 内嵌 Python + WebView 壳 + FFmpegKit，对比了 BeeWare / Kivy / 原生重写 / PWA
+- [架构设计](docs/ANDROID-DESIGN.md)：工程结构、启动时序、Python ↔ Kotlin 桥、数据与后台任务
+- [实施计划](docs/ANDROID-PLAN.md)：里程碑、工期、风险、测试与发布
+
+过渡方案：手机浏览器连电脑上的服务，或 Termux 里直接跑（见 [packaging/README.md](packaging/README.md#为什么没有-android)）。
+
 ---
 
 ## 目录
@@ -233,7 +243,7 @@ python server.py --no-browser                 # 不自动打开浏览器
 
 **工坊**是干活的地方，不是展厅：检索、编辑、生成、归档都在同一张工作台上完成，工具在伸手够得着的位置，不藏在第三层菜单里。
 
-至于「暗房」，是工坊最里面那间隔绝噪音的小屋——提示词在那里显影，然后才轮到砖上墙。
+至于「显影」这一步：素材先在工坊最里面的小屋冲洗，然后才轮到砖上墙。
 
 名字换了，做法没换。这个工具关心的是**素材之间的关系**，而不是把更多按钮堆到一个页面上：
 

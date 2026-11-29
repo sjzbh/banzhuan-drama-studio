@@ -241,7 +241,7 @@ def _report(label: str, result: dict) -> int:
 def _shot_config(shot_path: Path) -> Config:
     root = shot_path.parent.parent
     config_path = root / "config.json"
-    vault = Path(os.path.expandvars(r"%LOCALAPPDATA%\PromptDarkroom\vault"))
+    vault = Path(os.path.expandvars(r"%LOCALAPPDATA%\BanzhuanStudio\vault"))
     if config_path.exists():
         try:
             manju = json.loads(config_path.read_text(encoding="utf-8"))
@@ -286,7 +286,7 @@ def main() -> int:
     if not args.image:
         parser.print_help()
         return 2
-    vault = Path(os.path.expandvars(r"%LOCALAPPDATA%\PromptDarkroom\vault"))
+    vault = Path(os.path.expandvars(r"%LOCALAPPDATA%\BanzhuanStudio\vault"))
     config = Config(vault_dir=vault)
     for raw in args.image:
         path = Path(raw)

@@ -20,10 +20,10 @@ from darkroom.config import Config  # noqa: E402
 
 
 def main() -> int:
-    vault = os.environ.get("PROMPT_DARKROOM_VAULT")
+    vault = os.environ.get("BANZHUAN_VAULT")
     if not vault:
         local = os.environ.get("LOCALAPPDATA", "")
-        vault = str(Path(local) / "PromptDarkroom" / "vault")
+        vault = str(Path(local) / "BanzhuanStudio" / "vault")
     config = Config(vault_dir=vault)
     wanted = (sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
     if wanted in {"full", "lean"}:

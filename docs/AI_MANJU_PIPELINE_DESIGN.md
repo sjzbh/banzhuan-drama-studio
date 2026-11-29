@@ -629,7 +629,7 @@ darkroom export <job>
 ## 13. 交付与运维
 
 - 安装器/便携版：PyInstaller + 现有安装器。
-- 数据目录：`%LOCALAPPDATA%\PromptDarkroom\...`，不随安装目录。
+- 数据目录：`%LOCALAPPDATA%\BanzhuanStudio\...`，不随安装目录。
 - 升级：原地覆盖，保留 vault；迁移脚本。
 - 备份：registry + blobs + projects + manifests。
 - 日志：任务、模型、成本、错误；不含密钥。

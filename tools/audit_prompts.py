@@ -42,10 +42,10 @@ def boilerplate_share(texts: list[str]) -> float:
 
 def main() -> int:
     episode_id = sys.argv[1] if len(sys.argv) > 1 else "ep0002"
-    vault = os.environ.get("PROMPT_DARKROOM_VAULT")
+    vault = os.environ.get("BANZHUAN_VAULT")
     if not vault:
         local = os.environ.get("LOCALAPPDATA", "")
-        vault = str(Path(local) / "PromptDarkroom" / "vault")
+        vault = str(Path(local) / "BanzhuanStudio" / "vault")
     config = Config(vault_dir=vault)
     library = Library(config)
     service = EpisodeService(

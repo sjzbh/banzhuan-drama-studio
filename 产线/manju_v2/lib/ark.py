@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 
 SECRETS_CANDIDATES = [
-    Path(os.path.expandvars(r"%LOCALAPPDATA%")) / "PromptDarkroom" / "vault" / ".secrets.json",
+    Path(os.path.expandvars(r"%LOCALAPPDATA%")) / "BanzhuanStudio" / "vault" / ".secrets.json",
 ]
 
 

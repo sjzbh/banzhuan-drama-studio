@@ -4,7 +4,7 @@ import shutil
 import datetime
 import urllib.request
 
-P = os.path.expandvars(r"%LOCALAPPDATA%\PromptDarkroom\vault\episodes\ep0002.json")
+P = os.path.expandvars(r"%LOCALAPPDATA%\BanzhuanStudio\vault\episodes\ep0002.json")
 BASE = "http://127.0.0.1:8765"
 
 

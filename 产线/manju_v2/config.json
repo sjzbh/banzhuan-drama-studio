@@ -26,7 +26,7 @@
   "darkroom": {
     "base": "http://127.0.0.1:8765",
     "exe": "",
-    "vault_arg": "%LOCALAPPDATA%\\PromptDarkroom\\vault"
+    "vault_arg": "%LOCALAPPDATA%\\BanzhuanStudio\\vault"
   },
   "media": {
     "ffmpeg": "ffmpeg",

@@ -22,7 +22,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from darkroom import APP_NAME, __version__
-from darkroom.config import Config, DEFAULT_VAULT
+from darkroom.config import Config, DEFAULT_VAULT, local_data_root
 from darkroom.http_api import AppContext, make_handler
 from darkroom.seed import seed_characters, seed_vault
 from darkroom.store import Library
@@ -53,7 +53,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"{APP_NAME} — 本地提示词与影像工作台")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机 127.0.0.1")
     parser.add_argument("--port", type=int, default=8765, help="端口，默认 8765")
-    parser.add_argument("--vault", default=os.environ.get("PROMPT_DARKROOM_VAULT"), help="数据目录")
+    parser.add_argument("--vault", default=os.environ.get("BANZHUAN_VAULT"), help="数据目录")
     parser.add_argument(
         "--profile",
         choices=["private", "delivery"],
@@ -157,13 +157,13 @@ def main(argv: list[str] | None = None) -> int:
         """Open a dedicated frameless app window, not a browser tab."""
         if os.name != "nt":
             return None
-        profile = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PromptDarkroom" / "window-profile"
+        profile = local_data_root() / "window-profile"
         try:
             profile.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             LOGGER.warning("应用窗口配置目录创建失败：%s", exc)
             return None
-        edge_log = os.environ.get("PROMPT_DARKROOM_EDGE_LOG")
+        edge_log = os.environ.get("BANZHUAN_EDGE_LOG")
         edge_out: object = subprocess.DEVNULL
         if edge_log:
             try:

@@ -119,7 +119,7 @@ class ArkClient:
     ) -> dict[str, Any]:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "PromptDarkroom/0.1 (+local)",
+            "User-Agent": "BanzhuanStudio/0.1 (+local)",
         }
         data = None
         if payload is not None:
@@ -230,7 +230,7 @@ class ArkClient:
             raise ProviderError("上游返回了不支持的资源地址。", status=502)
         request = urllib.request.Request(
             url,
-            headers={"User-Agent": "PromptDarkroom/0.1 (+local)", "Accept": "*/*"},
+            headers={"User-Agent": "BanzhuanStudio/0.1 (+local)", "Accept": "*/*"},
             method="GET",
         )
         try:
@@ -598,7 +598,7 @@ class DeepSeekClient:
                 "Authorization": f"Bearer {self.key}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "PromptDarkroom/0.1",
+                "User-Agent": "BanzhuanStudio/0.1",
             },
         )
         try:

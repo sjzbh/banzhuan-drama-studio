@@ -19,10 +19,10 @@ from darkroom.decisions import read_decisions, summarize  # noqa: E402
 
 
 def _vault() -> Path:
-    value = os.environ.get("PROMPT_DARKROOM_VAULT")
+    value = os.environ.get("BANZHUAN_VAULT")
     if value:
         return Path(value)
-    return Path(os.environ.get("LOCALAPPDATA", "")) / "PromptDarkroom" / "vault"
+    return Path(os.environ.get("LOCALAPPDATA", "")) / "BanzhuanStudio" / "vault"
 
 
 def main() -> int:

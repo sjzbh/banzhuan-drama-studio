@@ -8,7 +8,7 @@ responsible for everything a double-click needs:
 * let :mod:`server` open the dedicated Edge/Chrome app window (and stop the
   server again when that window closes),
 * report fatal startup problems with a native message box and in
-  ``%LOCALAPPDATA%\\PromptDarkroom\\launcher.log``.
+  ``%LOCALAPPDATA%\\BanzhuanStudio\\launcher.log``.
 
 Running ``python launcher.py`` from a source checkout behaves the same way.
 """
@@ -24,10 +24,12 @@ import traceback
 import webbrowser
 from pathlib import Path
 
+from darkroom.config import local_data_root
+
 APP_TITLE = "板砖漫剧工坊 · Banzhuan Drama Studio"
 DEFAULT_PORT = 8765
 PORT_SPAN = 20
-INSTANCE_MUTEX = "Local\\PromptDarkroom-Launcher"
+INSTANCE_MUTEX = "Local\\BanzhuanStudio-Launcher"
 ERROR_ALREADY_EXISTS = 183
 INSTANCE_WAIT_SECONDS = 40
 
@@ -39,7 +41,7 @@ def _app_dir() -> Path:
 
 
 def _log_dir() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PromptDarkroom"
+    base = local_data_root()
     try:
         base.mkdir(parents=True, exist_ok=True)
     except OSError:

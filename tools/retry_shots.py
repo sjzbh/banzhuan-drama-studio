@@ -48,10 +48,10 @@ def _parse(argv: list[str]) -> tuple[dict[str, object], list[str]]:
 
 
 def _vault() -> Path:
-    value = os.environ.get("PROMPT_DARKROOM_VAULT")
+    value = os.environ.get("BANZHUAN_VAULT")
     if value:
         return Path(value)
-    return Path(os.environ.get("LOCALAPPDATA", "")) / "PromptDarkroom" / "vault"
+    return Path(os.environ.get("LOCALAPPDATA", "")) / "BanzhuanStudio" / "vault"
 
 
 def _print_plan(plan: dict) -> None:
