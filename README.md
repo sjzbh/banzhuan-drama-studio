@@ -12,6 +12,21 @@
 
 > 界面截图使用内置程序化占位样张；真实调用 Seedream / Seedance 需要配置自己的火山方舟 API Key，章节分析默认需要 DeepSeek API Key。
 
+## 下载（免安装）
+
+不想装 Python 的话，直接下打包版（[全部版本](https://github.com/sjzbh/banzhuan-drama-studio/releases/latest)）：
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `板砖漫剧工坊-0.1.0-Windows-x64.zip` | 解压双击 exe，已内置 ffmpeg |
+| macOS 苹果芯片 | `板砖漫剧工坊-0.1.0-macOS-arm64.zip` | 首次右键 →「打开」放行 |
+| macOS Intel | `板砖漫剧工坊-0.1.0-macOS-x64.zip` | 同上；合成漫剧需 `brew install ffmpeg` |
+| Android | — | 暂无安装包：这是本地 Python 服务 + 浏览器界面，需要移植，见 [packaging/README.md](packaging/README.md#为什么没有-android)。现在可以用手机浏览器连电脑上的服务 |
+
+打包版**没有代码签名**：Windows 首次运行会出 SmartScreen「未知发布者」，macOS 会被 Gatekeeper 拦一次；两个包里的 `使用说明.txt` 都写了怎么放行。
+
+想改代码或自己构建，看下面的「30 秒启动」。打包说明在 [packaging/README.md](packaging/README.md)。
+
 ---
 
 ## 目录
