@@ -48,3 +48,9 @@ docs/交接_拆节拍流程讨论.md
 ui-shots*/
 ui-flow-shots*/
 screenshot-*.png
+
+# ---- 分发版构建产物（ffmpeg 与 out/work 不入库）----
+packaging/**/bin/
+packaging/**/out/
+packaging/**/work/
+

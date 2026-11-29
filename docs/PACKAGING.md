@@ -1,54 +1,33 @@
-# 打包说明（Windows 分发版）
+# 打包与分发
 
-这套打包产出一个「安装版」和一个「便携版」，两者共用同一份 PyInstaller 构建产物。
-分发文件在 `dist\板砖漫剧工坊-0.1.0\`：
+构建材料在 [`packaging/`](../packaging/README.md)，这里只写跟仓库发布相关的约定。
 
-| 文件 | 说明 |
-| --- | --- |
-| `板砖漫剧工坊-0.1.0-安装程序.exe` | 单文件安装包（Inno Setup，按用户安装到 `%LOCALAPPDATA%\Programs\板砖漫剧工坊`） |
-| `板砖漫剧工坊-0.1.0-便携版.zip` | 解压即用，数据保存在 exe 同目录的 `vault\` |
-| `使用说明.txt` | 给接收者的说明 |
-| `SHA256SUMS.txt` | 校验值 |
+## 产物
 
-## 组成
+| 平台 | 文件 | 备注 |
+| --- | --- | --- |
+| Windows x64 | `板砖漫剧工坊-<版本>-Windows-x64.zip` | 便携版，内置 ffmpeg |
+| macOS arm64 / x64 | `板砖漫剧工坊-<版本>-macOS-<arch>.zip` | 需本机 `brew install ffmpeg` 才能合成漫剧 |
+| Android | — | 架构不匹配，见 [packaging/README.md](../packaging/README.md#为什么没有-android) |
 
-- 入口：`launcher.py`（无控制台窗口；单实例互斥；复用已在运行的实例；出错弹系统对话框）
-- 服务：`server.py` + `darkroom/` + `web/`
-- 运行时：Python 3.10（PyInstaller 打包）、Pillow、pypdf
-- 外部工具：`bin\ffmpeg.exe`（用于合成漫剧；随包分发，另外放在 PATH 里暴露给应用）
-- 图标 / 版本信息：`build/package/app.ico`、`build/package/version_info.txt`
+## 怎么出
 
-## 重新打包
+**优先用 CI**：`.github/workflows/build-desktop.yml`
+
+- Actions → build-desktop → Run workflow，`release_tag` 填 `v0.1.0` 就会把三个包传到对应 release；
+- 或者 push 一个 `v*` 标签，自动构建并上传。
+
+**本机构建**（Windows 只能出 Windows 版，macOS 版必须在 Mac 上构建）：
 
 ```powershell
-cd G:\harness\banzhuan-drama-studio
-
-# 1) 构建（无控制台窗口、one-folder）
-python -m PyInstaller --noconfirm ^
-  --distpath dist_pack --workpath build\pyinstaller-package ^
-  build\package\PromptDarkroom.spec
-
-# 2) 追加说明文件
-Copy-Item build\package\使用说明.txt dist_pack\板砖漫剧工坊\
-Copy-Item LICENSE dist_pack\板砖漫剧工坊\LICENSE.txt
-
-# 3) 安装包（Inno Setup 6）
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" /Q build\package\setup.iss
-# 产物：dist_pack\installer\板砖漫剧工坊-安装程序-0.1.0.exe
-
-# 4) 便携版 zip
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-[System.IO.Compression.ZipFile]::CreateFromDirectory(
-  (Resolve-Path dist_pack\板砖漫剧工坊),
-  (Join-Path (Resolve-Path dist) '板砖漫剧工坊-0.1.0\板砖漫剧工坊-0.1.0-便携版.zip'),
-  [System.IO.Compression.CompressionLevel]::Optimal, $true)
+python -m pip install pyinstaller pillow pypdf
+python -m PyInstaller --noconfirm --distpath out --workpath work packaging\windows\BanzhuanStudio.spec
 ```
 
-## 说明
+细节、说明文件、ffmpeg 版本与 Mac 打包命令见 [packaging/README.md](../packaging/README.md)。
 
-- PyInstaller 的 one-folder 产物用 `_internal` 目录；`sys._MEIPASS` 指向它，
-  因此 `web/` 和 `bin/ffmpeg.exe` 的查找逻辑（`darkroom/config.py`、`server.py`）不需要改。
-- 安装版快捷方式带 `--vault "%LOCALAPPDATA%\PromptDarkroom\vault"`，
-  这样数据与程序目录分离，卸载/重装不会丢数据；便携版不带该参数，数据落在 exe 旁边。
-- 不做代码签名：首次运行可能出现 SmartScreen「未知发布者」，属正常现象。
-- 构建机需要：Python 3.10 + `pip install pyinstaller pillow pypdf`、Inno Setup 6、`build/package/bin/ffmpeg.exe`。
+## 已知限制
+
+- 全部产物**没有代码签名**：Windows 会有 SmartScreen 提示，macOS 会被 Gatekeeper 拦一次；两份 `使用说明.txt` 都写了放行方式。
+- 内置的 ffmpeg 是 GPL 构建（[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)），只放在 Windows 包里。
+- macOS 的 arm64 / x86_64 是两个独立包，由两个不同的 runner 分别构建。
