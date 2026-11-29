@@ -1,0 +1,299 @@
+"""视觉审核：拿能看图的模型检查首帧/成片的调度。
+
+为什么不能只数人头：
+- 背景有路人时，画面 3 人可能完全合法；
+- 三个角色里「织雪」被画成「星瑕」时，也还是 3 个人，但角色是错的。
+所以这里让模型**逐个人物认领角色**，再由代码核对：每个该出现的角色恰好一次，
+路人只允许在背景，前景不许有来路不明的大头。
+
+用 DeepSeek 的 flash 模型（实测支持图片输入）。注意它是**推理模型**：
+max_tokens 给小了会把预算全花在 reasoning 上、content 返回空，所以从 3000 起。
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .providers import _opener_for
+
+VISION_PROMPT = """你是分镜质检。只根据这张图回答，不要凭常识补全。
+
+本镜应该出现的角色（只能从这些人里认领）：
+{cast_block}
+
+请把画面里**所有能看到的人**都列出来，包括只露后脑、肩膀或局部的人：
+- 是上面列出的角色 → who 填角色名；
+- 明显是背景路人（不是任何列出的角色）→ who 填「路人」；
+- 拿不准 → who 填「不确定」，并在 desc 里写依据。
+
+只输出一个 JSON：
+{{
+  "people": [
+    {{
+      "who": "角色名 / 路人 / 不确定",
+      "desc": "一句话外形，例如 红发马尾女子、灰衬衫短发少年",
+      "position": "前景 / 中景 / 背景",
+      "back": false,
+      "facingCamera": false,
+      "seated": true
+    }}
+  ],
+  "facingEachOther": false,
+  "issues": ["用一句中文说清问题，没有就空数组"]
+}}
+"""
+
+
+EXPRESSION_EMOTIONS = (
+    "开心", "愤怒", "悲伤", "惊讶", "恐惧", "疑惑",
+    "无语", "尴尬", "得意", "呆滞", "晕眩", "平静",
+)
+
+EXPRESSION_DEVICES = (
+    "白眼", "圈圈眼", "星星眼", "汗滴问号等符号", "Q版二头身", "纸片表情", "无",
+)
+
+# 2026-11-28 实测（21 张样本剧截图，1024px）：情绪 16/21，表现手法 15/21；
+# 用 3000→4200 token 重试后，两例「推理占满、content 为空」也能救回。
+EXPRESSION_PROMPT = """看这张影视截图，只回答画面里**最明显的那个人物**的状态。
+
+情绪只能从下面选一个：{emotions}
+表现手法可多选：{devices}
+
+注意：这是 3D 国漫，人物可能是 3D 的，也可能被换成了 Q 版二头身、纸片表情、或眼睛被换成 2D 符号。
+不要靠字幕判断情绪，只看脸和身上的符号。
+
+只输出一个 JSON：
+{{"emotion": "从情绪表里选一个", "intensity": 1-5, "devices": ["从表现手法里选"], "evidence": "一句话，指出眼睛/嘴/符号", "confidence": 0-1}}
+"""
+
+
+def _encode(path: Path, max_side: int = 512) -> str:
+    from PIL import Image
+
+    image = Image.open(path).convert("RGB")
+    image.thumbnail((max_side, max_side))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def _cast_block(cast: list[dict[str, str]]) -> str:
+    lines = []
+    for item in cast:
+        name = str(item.get("name") or "")
+        look = str(item.get("look") or "").strip()
+        lines.append(f"- {name}：{look}" if look else f"- {name}")
+    return "\n".join(lines) if lines else "（本镜没有指定角色，画面里不该有人）"
+
+
+class VisualAuditor:
+    """用 DeepSeek 的视觉能力审一张图。"""
+
+    def __init__(self, config: Any) -> None:
+        self.config = config
+        self.settings = config.load_settings()
+        self.base_url = str(self.settings["deepseek_base_url"]).rstrip("/")
+        self.model = str(self.settings["deepseek_model"])
+        self.proxy = str(self.settings.get("network_proxy") or "").strip()
+        try:
+            self.key, self.key_source = config.deepseek_api_key()
+        except Exception:
+            self.key, self.key_source = "", "未配置"
+
+    def available(self) -> bool:
+        return bool(self.key)
+
+    def _chat(self, prompt: str, encoded: str, max_tokens: int) -> str:
+        """一次视觉调用，返回 content；错误照常抛给调用方重试。"""
+        payload = {
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": encoded}},
+                    ],
+                }
+            ],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        }
+        request = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+        )
+        # 和 providers 一样显式绕开 Windows 系统代理，否则本机代理没开时
+        # 所有视觉审核都会在连接阶段被拒（WinError 10061）。
+        with _opener_for(self.proxy).open(request, timeout=180) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        return str(body["choices"][0]["message"].get("content") or "").strip()
+
+    def audit(self, path: Path | str, cast: list[dict[str, str]] | None = None, *, attempts: int = 2) -> dict[str, Any]:
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        if not self.key:
+            raise RuntimeError("没有配置 DeepSeek Key，无法做视觉审核")
+        encoded = _encode(path)
+        prompt = VISION_PROMPT.format(cast_block=_cast_block(cast or []))
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            budget = 3000 if attempt == 0 else 4200
+            try:
+                content = self._chat(prompt, encoded, budget)
+                if not content:
+                    last_error = RuntimeError("视觉模型返回空内容（推理占满 max_tokens）")
+                    continue
+                data = _parse_json(content)
+                people = []
+                for item in data.get("people") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    people.append(
+                        {
+                            "who": str(item.get("who") or "不确定").strip(),
+                            "desc": str(item.get("desc") or "")[:60],
+                            "position": str(item.get("position") or "").strip(),
+                            "back": bool(item.get("back")),
+                            "facingCamera": bool(item.get("facingCamera")),
+                            "seated": bool(item.get("seated")),
+                        }
+                    )
+                return {
+                    "people": people,
+                    "count": len(people),
+                    "facingEachOther": bool(data.get("facingEachOther")),
+                    "issues": [str(x) for x in (data.get("issues") or [])],
+                    "raw": content[:600],
+                }
+            except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                last_error = exc
+        raise RuntimeError(f"视觉审核失败：{type(last_error).__name__}: {last_error}")
+
+    def expression(self, path: Path | str, *, max_side: int = 1024, attempts: int = 2) -> dict[str, Any]:
+        """读一张图里的情绪 + 搞笑手法（给喜剧分镜做复核用）。
+
+        `max_side` 默认 1024：实测 512px 认情绪只有 62%，1024px 到 76%
+        （21 张样本剧截图的对照，见 docs/VISION_CHECK.md）。人数审核仍走 512 就够。
+        """
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        if not self.key:
+            raise RuntimeError("没有配置 DeepSeek Key，无法读表情")
+        encoded = _encode(path, max_side)
+        prompt = EXPRESSION_PROMPT.format(
+            emotions="、".join(EXPRESSION_EMOTIONS),
+            devices="、".join(EXPRESSION_DEVICES),
+        )
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            budget = 3000 if attempt == 0 else 4200
+            try:
+                content = self._chat(prompt, encoded, budget)
+                if not content:
+                    last_error = RuntimeError("视觉模型返回空内容（推理占满 max_tokens）")
+                    continue
+                return normalize_expression(_parse_json(content))
+            except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                last_error = exc
+        raise RuntimeError(f"读表情失败：{type(last_error).__name__}: {last_error}")
+
+
+def normalize_expression(data: dict[str, Any]) -> dict[str, Any]:
+    """把视觉模型返回的 JSON 收成固定字段，越界值回落到「不确定」。"""
+    emotion = str(data.get("emotion") or "").strip()
+    if emotion not in EXPRESSION_EMOTIONS:
+        emotion = "不确定"
+    devices = [
+        str(item).strip()
+        for item in (data.get("devices") or [])
+        if str(item).strip() in EXPRESSION_DEVICES
+    ]
+    try:
+        intensity = max(1, min(5, int(data.get("intensity") or 3)))
+    except (TypeError, ValueError):
+        intensity = 3
+    try:
+        confidence = max(0.0, min(1.0, float(data.get("confidence") or 0.0)))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    return {
+        "emotion": emotion,
+        "intensity": intensity,
+        "devices": devices,
+        "evidence": str(data.get("evidence") or "")[:120],
+        "confidence": round(confidence, 2),
+    }
+
+
+def _parse_json(text: str) -> dict[str, Any]:
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("视觉模型没有返回 JSON")
+    return json.loads(text[start:end + 1])
+
+
+def judge(
+    audit: dict[str, Any],
+    expected_names: list[str],
+    *,
+    allow_facing_camera: bool = False,
+) -> dict[str, Any]:
+    """按「每个角色恰好出现一次」判定，路人只允许在背景。
+
+    - 角色缺席 / 重复出现 → 错（这是「织雪被画成星瑕」能被抓住的原因）
+    - 路人在前景 → 错（前景不该有来路不明的大头）
+    - 路人在中景/背景 → 允许，只记录，不报错
+    - 有人正对镜头 → 错（除非剧本要求）
+    """
+    problems: list[str] = []
+    notes: list[str] = []
+    people = audit.get("people") or []
+    expected = [str(name) for name in expected_names]
+
+    for name in expected:
+        hits = [person for person in people if person.get("who") == name]
+        if not hits:
+            problems.append(f"{name} 没有出现在画面里")
+        elif len(hits) >= 2:
+            problems.append(f"{name} 出现了 {len(hits)} 次（同一角色被画重复了）")
+
+    unknown = [person for person in people if person.get("who") not in expected]
+    foreground_unknown = [p for p in unknown if p.get("position") == "前景"]
+    if foreground_unknown:
+        problems.append(
+            "前景有来路不明的人：" + "、".join(p.get("desc") or "未描述" for p in foreground_unknown)
+        )
+    background_unknown = [p for p in unknown if p.get("position") != "前景"]
+    if background_unknown:
+        notes.append(f"背景/中景有 {len(background_unknown)} 个路人（允许）")
+
+    if not allow_facing_camera:
+        facing = [person for person in people if person.get("facingCamera")]
+        if facing:
+            problems.append("有人正面直视镜头：" + "、".join(p.get("who") or "?" for p in facing))
+
+    seated = [person for person in people if person.get("seated")]
+    if audit.get("facingEachOther") and len(seated) >= 2:
+        problems.append("两个人隔桌对坐（原文/镜头语言没要求对坐）")
+
+    problems.extend(audit.get("issues") or [])
+    seen: set[str] = set()
+    unique = []
+    for item in problems:
+        if item not in seen:
+            seen.add(item)
+            unique.append(item)
+    return {"ok": not unique, "problems": unique, "notes": notes}

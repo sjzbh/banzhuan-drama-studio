@@ -1,0 +1,708 @@
+[
+ {
+  "file": "01_白眼/01_集体白眼.jpg",
+  "expected": "无语",
+  "acceptable": [
+   "呆滞",
+   "平静",
+   "无语"
+  ],
+  "expected_device": "白眼",
+  "note": "12 人集体白洞眼",
+  "seconds": 12.0,
+  "reply": {
+   "emotion": "呆滞",
+   "intensity": 3,
+   "devices": [
+    "圈圈眼"
+   ],
+   "evidence": "最明显的前排中间人物眼睛被白色圆圈黑点符号替代，嘴角平直无表情。",
+   "confidence": 0.78,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 1316,
+    "total_tokens": 1909,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 1257
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "01_白眼/02_Q版双白眼.jpg",
+  "expected": "惊讶",
+  "acceptable": [
+   "恐惧",
+   "惊讶"
+  ],
+  "expected_device": "白眼,Q版二头身",
+  "note": "Q 版 + 双白眼 + 张嘴",
+  "seconds": 7.7,
+  "reply": {
+   "emotion": "惊讶",
+   "intensity": 5,
+   "devices": [
+    "纸片表情"
+   ],
+   "evidence": "双眼被替换成巨大的白色圆圈，嘴巴张成夸张的W形大口。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 867,
+    "total_tokens": 1460,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 813
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "01_白眼/03_窗边Q版白眼.jpg",
+  "expected": "惊讶",
+  "acceptable": [
+   "呆滞",
+   "惊讶",
+   "疑惑"
+  ],
+  "expected_device": "白眼,Q版二头身",
+  "note": "窗边 Q 版",
+  "seconds": 23.7,
+  "reply": {
+   "error": "no json",
+   "raw": "",
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 2600,
+    "total_tokens": 3193,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 2600
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/01_Q版怒.jpg",
+  "expected": "愤怒",
+  "acceptable": [
+   "愤怒"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "炸毛 Q 版",
+  "seconds": 4.6,
+  "reply": {
+   "emotion": "愤怒",
+   "intensity": 4,
+   "devices": [
+    "Q版二头身",
+    "星星眼",
+    "汗滴问号等符号"
+   ],
+   "evidence": "眼睛变成红色星芒符号且眉毛倒竖紧皱，脸颊有汗滴，嘴巴呈波浪形",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 520,
+    "total_tokens": 1113,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 447
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/02_Q版持枪哭.jpg",
+  "expected": "悲伤",
+  "acceptable": [
+   "恐惧",
+   "悲伤"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "Q 版持枪大哭",
+  "seconds": 2.4,
+  "reply": {
+   "emotion": "悲伤",
+   "intensity": 4,
+   "devices": [
+    "圈圈眼",
+    "Q版二头身"
+   ],
+   "evidence": "人物呈Q版二头身，眼睛变成白色大圆并流下泪水，嘴巴大张呈哭泣状。",
+   "confidence": 0.9,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 227,
+    "total_tokens": 820,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 158
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/03_三只Q版.jpg",
+  "expected": "呆滞",
+  "acceptable": [
+   "呆滞",
+   "平静",
+   "无语"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "三只 Q 版并排",
+  "seconds": 4.3,
+  "reply": {
+   "emotion": "无语",
+   "intensity": 3,
+   "devices": [
+    "Q版二头身"
+   ],
+   "evidence": "居中人物半垂眼、嘴角平直，脸颊带竖线状红晕/阴影，显得无奈无语。",
+   "confidence": 0.72,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 356,
+    "total_tokens": 949,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 300
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/04_Q版呆住.jpg",
+  "expected": "呆滞",
+  "acceptable": [
+   "呆滞",
+   "尴尬",
+   "无语"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "Q 版呆住",
+  "seconds": 9.1,
+  "reply": {
+   "emotion": "尴尬",
+   "intensity": 5,
+   "devices": [
+    "Q版二头身",
+    "汗滴问号等符号",
+    "白眼"
+   ],
+   "evidence": "人物双眼睁大呈纯白无瞳孔（白眼），额头和脸颊挂有明显的蓝色汗滴符号，嘴巴微张呈波浪状。",
+   "confidence": 0.9,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 1040,
+    "total_tokens": 1633,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 961
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/05_Q版怒火.jpg",
+  "expected": "愤怒",
+  "acceptable": [
+   "愤怒"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "火焰头 Q 版",
+  "seconds": 6.4,
+  "reply": {
+   "emotion": "愤怒",
+   "intensity": 5,
+   "devices": [
+    "Q版二头身",
+    "白眼"
+   ],
+   "evidence": "眼睛变成发光的白色倒八字，嘴巴大张怒吼，背景有狂躁的火焰符号，人物是Q版二头身形态。",
+   "confidence": 0.98,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 745,
+    "total_tokens": 1338,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 673
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/06_Q版红发哭.jpg",
+  "expected": "悲伤",
+  "acceptable": [
+   "尴尬",
+   "悲伤"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "红发 Q 版掉泪",
+  "seconds": 4.1,
+  "reply": {
+   "emotion": "悲伤",
+   "intensity": 4,
+   "devices": [
+    "Q版二头身"
+   ],
+   "evidence": "眼角挂着明显的泪滴，嘴巴下撇，呈现出委屈哭泣的神情。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 487,
+    "total_tokens": 1080,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 433
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "02_Q版化/07_Q版婴儿哭.jpg",
+  "expected": "悲伤",
+  "acceptable": [
+   "尴尬",
+   "悲伤"
+  ],
+  "expected_device": "Q版二头身",
+  "note": "婴儿 Q 版抹泪",
+  "seconds": 6.1,
+  "reply": {
+   "emotion": "晕眩",
+   "intensity": 3,
+   "devices": [
+    "Q版二头身"
+   ],
+   "evidence": "人物呈Q版二头身，眼睛半闭，嘴角下撇，双手按在头部两侧太阳穴处。",
+   "confidence": 0.85,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 731,
+    "total_tokens": 1324,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 666
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "03_圈圈眼/01_3D蚊香眼.jpg",
+  "expected": "晕眩",
+  "acceptable": [
+   "呆滞",
+   "晕眩",
+   "疑惑"
+  ],
+  "expected_device": "圈圈眼",
+  "note": "3D 蚊香眼",
+  "seconds": 4.0,
+  "reply": {
+   "emotion": "晕眩",
+   "intensity": 4,
+   "devices": [
+    "圈圈眼",
+    "纸片表情",
+    "汗滴"
+   ],
+   "evidence": "眼睛变成螺旋状的圈圈眼，脸颊旁有汗滴，嘴巴呈波浪形。",
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 402,
+    "total_tokens": 995,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 344
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "03_圈圈眼/02_集体蚊香眼.jpg",
+  "expected": "晕眩",
+  "acceptable": [
+   "呆滞",
+   "晕眩"
+  ],
+  "expected_device": "圈圈眼",
+  "note": "四人蚊香眼",
+  "seconds": 4.7,
+  "reply": {
+   "emotion": "无语",
+   "intensity": 5,
+   "devices": [
+    "白眼"
+   ],
+   "evidence": "最前方人物双眼变为全白无瞳仁，嘴巴龇咧咬牙，表现出极度崩溃抓狂的状态。",
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 534,
+    "total_tokens": 1127,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 479
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "04_星星金钱眼/01_星星眼.jpg",
+  "expected": "开心",
+  "acceptable": [
+   "开心",
+   "得意"
+  ],
+  "expected_device": "星星眼",
+  "note": "金色星芒眼",
+  "seconds": 2.5,
+  "reply": {
+   "emotion": "开心",
+   "intensity": 4,
+   "devices": [
+    "星星眼"
+   ],
+   "evidence": "眼睛被黄色的五角星符号替换，嘴巴微张呈期待兴奋状。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 351,
+    "total_tokens": 944,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 298
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "05_符号/01_无语四连.jpg",
+  "expected": "无语",
+  "acceptable": [
+   "尴尬",
+   "无语"
+  ],
+  "expected_device": "汗滴问号等符号",
+  "note": "汗滴+黑线+无语字卡",
+  "seconds": 3.6,
+  "reply": {
+   "emotion": "无语",
+   "intensity": 4,
+   "devices": [
+    "汗滴问号等符号"
+   ],
+   "evidence": "黑发女生半闭眼、嘴角下撇，脸颊有汗滴符号。",
+   "confidence": 0.9,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 419,
+    "total_tokens": 1012,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 369,
+     "safety_tokens": 0
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "05_符号/02_汗滴.jpg",
+  "expected": "尴尬",
+  "acceptable": [
+   "尴尬",
+   "无语",
+   "紧张"
+  ],
+  "expected_device": "汗滴问号等符号",
+  "note": "一颗大汗滴",
+  "seconds": 4.5,
+  "reply": {
+   "emotion": "晕眩",
+   "intensity": 5,
+   "devices": [
+    "圈圈眼",
+    "汗滴问号等符号",
+    "Q版二头身"
+   ],
+   "evidence": "眼睛变成了空心的圈圈眼，头上有一大滴蓝色的汗，嘴巴张开呈惊恐状，双手抱头。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 549,
+    "total_tokens": 1142,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 471
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "05_符号/03_问号环绕.jpg",
+  "expected": "疑惑",
+  "acceptable": [
+   "无语",
+   "疑惑"
+  ],
+  "expected_device": "汗滴问号等符号",
+  "note": "一圈问号",
+  "seconds": 8.7,
+  "reply": {
+   "emotion": "疑惑",
+   "intensity": 5,
+   "devices": [
+    "纸片表情",
+    "汗滴问号等符号"
+   ],
+   "evidence": "眼睛被替换为巨大的白色圆圈纸片，头部周围漂浮着多个问号。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 1305,
+    "total_tokens": 1898,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 1242
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "05_符号/04_双汗滴.jpg",
+  "expected": "尴尬",
+  "acceptable": [
+   "尴尬",
+   "无语"
+  ],
+  "expected_device": "汗滴问号等符号",
+  "note": "两颗汗滴",
+  "seconds": 5.8,
+  "reply": {
+   "emotion": "无语",
+   "intensity": 4,
+   "devices": [
+    "圈圈眼",
+    "汗滴问号等符号",
+    "Q版二头身"
+   ],
+   "evidence": "眼睛变成两个大白圈，脸颊旁有两滴汗，嘴巴呈下撇的短线，显得十分无语。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 859,
+    "total_tokens": 1452,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 784
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "06_颜艺/01_大头表情包.jpg",
+  "expected": "开心",
+  "acceptable": [
+   "平静",
+   "开心",
+   "得意"
+  ],
+  "expected_device": "纸片表情",
+  "note": "纸片笑脸盖 3D 身体",
+  "seconds": 4.4,
+  "reply": {
+   "emotion": "开心",
+   "intensity": 4,
+   "devices": [
+    "Q版二头身",
+    "纸片表情"
+   ],
+   "evidence": "人物被替换为Q版二头身，眼睛呈'> <'状，嘴巴张开大笑，脸颊带有红晕。",
+   "confidence": 1.0,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 603,
+    "total_tokens": 1196,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 533
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "06_颜艺/02_失神白眼.jpg",
+  "expected": "恐惧",
+  "acceptable": [
+   "呆滞",
+   "恐惧",
+   "惊讶"
+  ],
+  "expected_device": "白眼",
+  "note": "3D 脸翻白",
+  "seconds": 8.5,
+  "reply": {
+   "emotion": "惊讶",
+   "intensity": 5,
+   "devices": [
+    "汗滴问号等符号"
+   ],
+   "evidence": "眼睛瞪得极大、瞳孔缩小，额头和脸颊有明显汗滴。",
+   "confidence": 0.9,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 1021,
+    "total_tokens": 1614,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 966
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "06_颜艺/03_怪脸.jpg",
+  "expected": "惊讶",
+  "acceptable": [
+   "恐惧",
+   "惊讶"
+  ],
+  "expected_device": "无",
+  "note": "3D 怪脸",
+  "seconds": 7.5,
+  "reply": {
+   "emotion": "惊讶",
+   "intensity": 5,
+   "devices": [
+    "圈圈眼"
+   ],
+   "evidence": "眼睛被替换为夸张放大的2D大圆眼，嘴巴大张，头顶有表示震惊的黑线。",
+   "confidence": 0.95,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 954,
+    "total_tokens": 1547,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 893
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ },
+ {
+  "file": "06_颜艺/04_怒吼.jpg",
+  "expected": "愤怒",
+  "acceptable": [
+   "愤怒"
+  ],
+  "expected_device": "无",
+  "note": "3D 怒吼",
+  "seconds": 3.9,
+  "reply": {
+   "emotion": "疑惑",
+   "intensity": 3,
+   "devices": [
+    "无"
+   ],
+   "evidence": "眉头微皱，眼神向上看显得迷茫，嘴巴微张，无夸张2D符号。",
+   "confidence": 0.8,
+   "usage": {
+    "prompt_tokens": 593,
+    "completion_tokens": 476,
+    "total_tokens": 1069,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 421
+    },
+    "prompt_cache_hit_tokens": 0,
+    "prompt_cache_miss_tokens": 593
+   }
+  }
+ }
+]

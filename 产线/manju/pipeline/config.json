@@ -1,0 +1,43 @@
+{
+  "project": "我在南塘当营造",
+  "episode": "01",
+  "shotlist": "work/01_script/shotlist.json",
+  "out_dir": "work/pipeline_out",
+  "stages": {
+    "s1_script": {
+      "mode": "skip",
+      "desc": "小说 -> 分集脚本/分镜表",
+      "note": "shotlist.json 已就绪，本步跳过"
+    },
+    "s2_asset": {
+      "mode": "auto",
+      "adapter": "mock_image",
+      "desc": "角色定妆（每角 1 张）",
+      "human_hint": "替换 artifacts/s2_asset/<角色>.png 即可人工接管"
+    },
+    "s3_keyframe": {
+      "mode": "auto",
+      "adapter": "mock_image",
+      "desc": "每镜关键帧",
+      "human_hint": "替换 artifacts/s3_keyframe/S01.png 等文件即可"
+    },
+    "s4_motion": {
+      "mode": "auto",
+      "adapter": "ffmpeg_zoompan",
+      "desc": "运镜/图生视频",
+      "human_hint": "替换 artifacts/s4_motion/S01.mp4 即可（需同规格）"
+    },
+    "s5_voice": {
+      "mode": "auto",
+      "adapter": "mock_tts",
+      "desc": "配音",
+      "human_hint": "替换 artifacts/s5_voice/V01.wav 等"
+    },
+    "s6_compose": {
+      "mode": "auto",
+      "adapter": "ffmpeg_compose",
+      "desc": "合成成片",
+      "human_hint": "最终成片，人工只做取舍不改文件"
+    }
+  }
+}

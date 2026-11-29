@@ -1,0 +1,1059 @@
+"""Volcengine Ark providers: Seedream images and Seedance video tasks.
+
+The browser never receives the API key.  Every upstream request is made here,
+and every generated asset is copied into the local vault before it is shown.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import logging
+import mimetypes
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+from .store import Library
+from .utils import clip_text, now_iso, split_list
+
+LOGGER = logging.getLogger("darkroom.providers")
+
+_OPENERS: dict[str, urllib.request.OpenerDirector] = {}
+_OPENERS_LOCK = threading.Lock()
+
+
+def _opener_for(proxy: str) -> urllib.request.OpenerDirector:
+    """HTTP 会话：默认直连，不继承 Windows 的 IE / 系统代理。
+
+    方舟和 DeepSeek 都是国内接口。Windows 上 Python 的 urllib 会读注册表里
+    的 Internet 选项代理（常见是 Clash / V2Ray 的 127.0.0.1:7890）。那个代理
+    没开的时候，所有请求都会在连接阶段被本机拒绝（WinError 10061），报出来
+    就像"方舟连不上"。所以这里显式传 ProxyHandler({}) = 不走任何代理。
+    确实要经代理时，在设置里填 network_proxy（如 http://127.0.0.1:7890）。
+    """
+    key = (proxy or "").strip()
+    with _OPENERS_LOCK:
+        opener = _OPENERS.get(key)
+        if opener is None:
+            if key:
+                handler = urllib.request.ProxyHandler({"http": key, "https": key})
+            else:
+                handler = urllib.request.ProxyHandler({})
+            opener = urllib.request.build_opener(handler)
+            _OPENERS[key] = opener
+        return opener
+
+
+def _urlopen(
+    request: urllib.request.Request,
+    timeout: float,
+    settings: dict[str, Any] | None = None,
+):
+    proxy = str((settings or {}).get("network_proxy") or "").strip()
+    return _opener_for(proxy).open(request, timeout=timeout)
+
+
+class ProviderError(Exception):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int = 502,
+        detail: str = "",
+        fallback: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.detail = detail
+        # A plan-channel auth/quota error may safely retry with the fallback key.
+        self.fallback = bool(fallback)
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"error": self.message}
+        if self.detail:
+            data["detail"] = self.detail
+        return data
+
+
+class ArkClient:
+    def __init__(self, config: Config, timeout: int | None = None) -> None:
+        self.config = config
+        self.settings = config.load_settings()
+        self.api_key, self.key_source = config.api_key()
+        self.plan_key, self.plan_key_source = config.agent_plan_api_key()
+        self.base_url = str(self.settings["base_url"]).rstrip("/")
+        self.plan_base_url = str(self.settings["plan_base_url"]).rstrip("/")
+        self.prefer_plan = bool(self.settings.get("prefer_plan", True))
+        self.plan_image_model = str(self.settings.get("plan_image_model") or "").strip()
+        self.plan_video_model = str(self.settings.get("plan_video_model") or "").strip()
+        self.timeout = int(timeout or self.settings.get("request_timeout", 300))
+
+    def _require_key(self) -> None:
+        if not self.api_key:
+            raise ProviderError("尚未配置方舟普通 API Key，请先在设置中填写。", status=400)
+
+    def _url(self, path: str, *, base_url: str | None = None) -> str:
+        base = (base_url or self.base_url).rstrip("/")
+        return f"{base}{path if path.startswith('/') else '/' + path}"
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: int | None = None,
+        auth: bool = True,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        channel: str = "ark",
+    ) -> dict[str, Any]:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "PromptDarkroom/0.1 (+local)",
+        }
+        data = None
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if auth:
+            key = (api_key if api_key is not None else self.api_key).strip()
+            if not key:
+                label = "Agent Plan" if channel == "plan" else "方舟"
+                raise ProviderError(f"尚未配置{label} API Key，请先在设置中填写。", status=400)
+            headers["Authorization"] = f"Bearer {key}"
+        request = urllib.request.Request(self._url(path, base_url=base_url), data=data, headers=headers, method=method)
+        try:
+            with _urlopen(request, timeout or self.timeout, self.settings) as response:
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            message, code = _upstream_error(raw)
+            human = _human_http_error(exc.code, message)
+            fallback = channel == "plan" and _plan_fallback_error(exc.code, message, code)
+            raise ProviderError(
+                human,
+                status=502,
+                detail=f"HTTP {exc.code}{(' · ' + code) if code else ''}",
+                fallback=fallback,
+            ) from exc
+        except urllib.error.URLError as exc:
+            reason = str(getattr(exc, "reason", exc))
+            proxy_note = ""
+            if "10061" in reason or "refused" in reason.lower():
+                proxy_note = "（本机代理或端口拒绝连接；方舟是直连接口，可在设置里把网络代理留空）"
+            raise ProviderError(
+                f"无法连接火山方舟接口，请检查网络或接口地址。{proxy_note}",
+                status=502,
+                detail=reason[:500],
+            ) from exc
+        except TimeoutError as exc:
+            raise ProviderError("上游请求超时，请稍后重试。", status=504) from exc
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProviderError("上游返回了无法解析的响应。", status=502, detail=body[:300].decode("utf-8", "replace")) from exc
+        if not isinstance(parsed, dict):
+            raise ProviderError("上游响应格式异常。", status=502)
+        if "error" in parsed and parsed.get("error"):
+            error = parsed["error"]
+            message = error.get("message") if isinstance(error, dict) else str(error)
+            raise ProviderError(message or "上游接口返回错误。", status=502, detail=json.dumps(parsed, ensure_ascii=False)[:500])
+        return parsed
+
+    def _media_channels(self) -> list[tuple[str, str, str]]:
+        """Ordered image/video channels: Agent Plan first, Ark fallback."""
+        channels: list[tuple[str, str, str]] = []
+        if self.plan_key and (self.prefer_plan or not self.api_key):
+            channels.append(("plan", self.plan_base_url, self.plan_key))
+        if self.api_key:
+            channels.append(("ark", self.base_url, self.api_key))
+        return channels
+
+    def _request_media(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: int | None = None,
+        plan_model: str = "",
+    ) -> tuple[dict[str, Any], str]:
+        channels = self._media_channels()
+        if not channels:
+            raise ProviderError(
+                "尚未配置 Agent Plan Key 或方舟普通 API Key，请先在设置中填写图像/视频 Key。",
+                status=400,
+            )
+        last_error: ProviderError | None = None
+        for channel, base_url, key in channels:
+            body = payload
+            if channel == "plan" and plan_model and isinstance(payload, dict):
+                body = dict(payload)
+                body["model"] = plan_model
+            try:
+                response = self._request(
+                    method,
+                    path,
+                    body,
+                    timeout=timeout,
+                    base_url=base_url,
+                    api_key=key,
+                    channel=channel,
+                )
+                return response, channel
+            except ProviderError as exc:
+                if channel == "plan" and exc.fallback:
+                    LOGGER.warning(
+                        "Agent Plan 请求失败，自动回退普通方舟 Key：%s",
+                        exc.message,
+                    )
+                    last_error = exc
+                    continue
+                raise
+        if last_error is not None:
+            raise last_error
+        raise ProviderError("图像/视频 Key 未配置。", status=400)
+
+    def download(self, url: str, *, max_bytes: int = 80 * 1024 * 1024, timeout: int = 180) -> bytes:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in {"http", "https"}:
+            raise ProviderError("上游返回了不支持的资源地址。", status=502)
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "PromptDarkroom/0.1 (+local)", "Accept": "*/*"},
+            method="GET",
+        )
+        try:
+            with _urlopen(request, timeout, self.settings) as response:
+                declared = response.headers.get("Content-Length")
+                if declared and int(declared) > max_bytes:
+                    raise ProviderError("生成文件超出本地保存上限。", status=502)
+                data = response.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ProviderError("生成文件超出本地保存上限。", status=502)
+                return data
+        except urllib.error.HTTPError as exc:
+            raise ProviderError(
+                "生成结果下载失败。",
+                status=502,
+                detail=f"HTTP {exc.code}",
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise ProviderError("生成结果下载失败。", status=502, detail=str(exc.reason)[:300]) from exc
+
+    # ------------------------------------------------------------------
+    # Chat (storyboard analysis)
+    # ------------------------------------------------------------------
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        temperature: float = 0.3,
+        max_tokens: int = 5000,
+    ) -> dict[str, Any]:
+        self._require_key()
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": int(max_tokens),
+        }
+        response = self._request("POST", "/chat/completions", payload, timeout=max(120, self.timeout))
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ProviderError("文本模型没有返回结果。", status=502, detail=json.dumps(response, ensure_ascii=False)[:400])
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ProviderError("文本模型返回了空内容。", status=502)
+        try:
+            return _parse_json_object(content)
+        except ValueError as exc:
+            raise ProviderError(
+                "文本模型没有返回有效 JSON，请重试或更换文本模型。",
+                status=502,
+                detail=str(exc)[:300],
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # Seedream
+    # ------------------------------------------------------------------
+    def generate_image(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        size: str,
+        watermark: bool = False,
+        reference_image_paths: list[Path] | None = None,
+    ) -> list[dict[str, Any]]:
+        prompt = str(prompt or "").strip()
+        if not prompt:
+            raise ProviderError("提示词不能为空。", status=400)
+        if len(prompt) > 6000:
+            raise ProviderError("提示词过长，请控制在 6000 字以内。", status=400)
+        size = str(size or "2048x2048").strip()
+        payload = {
+            "model": model or self.settings["image_model"],
+            "prompt": prompt,
+            "size": size,
+            "response_format": "url",
+            "watermark": bool(watermark),
+        }
+        references = [path for path in (reference_image_paths or []) if path.exists()]
+        if references:
+            payload["image"] = [self._image_data_url(path) for path in references[:10]]
+        response, channel = self._request_media(
+            "POST",
+            "/images/generations",
+            payload,
+            plan_model=self.plan_image_model,
+        )
+        items = response.get("data")
+        if not isinstance(items, list) or not items:
+            raise ProviderError("Seedream 没有返回图片。", status=502, detail=json.dumps(response, ensure_ascii=False)[:400])
+        results: list[dict[str, Any]] = []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            raw = b""
+            if item.get("b64_json"):
+                try:
+                    raw = base64.b64decode(str(item["b64_json"]))
+                except Exception as exc:
+                    raise ProviderError("图片数据解码失败。", status=502) from exc
+            elif item.get("url"):
+                raw = self.download(str(item["url"]), max_bytes=80 * 1024 * 1024)
+            if not raw:
+                continue
+            meta = {
+                "provider": "volcengine-ark",
+                "channel": channel,
+                "requestedModel": model,
+                "returnedModel": response.get("model") or model,
+                "size": item.get("size") or size,
+                "created": response.get("created"),
+                "usage": response.get("usage") if isinstance(response.get("usage"), dict) else {},
+                "index": index,
+            }
+            results.append({"bytes": raw, "meta": meta})
+        if not results:
+            raise ProviderError("Seedream 返回结果中没有可保存的图片。", status=502)
+        return results
+
+    # ------------------------------------------------------------------
+    # Seedance
+    # ------------------------------------------------------------------
+    def _image_data_url(self, path: Path) -> str:
+        mime = mimetypes.guess_type(path.name)[0] or "image/jpeg"
+        if mime not in {"image/jpeg", "image/png", "image/webp"}:
+            mime = "image/jpeg"
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+
+    def create_video_task(
+        self,
+        prompt: str,
+        *,
+        model: str,
+        image_path: Path | None = None,
+        last_frame_path: Path | None = None,
+        reference_image_paths: list[Path] | None = None,
+        duration: int = 5,
+        resolution: str = "720p",
+        ratio: str = "adaptive",
+        generate_audio: bool = False,
+        watermark: bool = False,
+    ) -> dict[str, Any]:
+        prompt = str(prompt or "").strip()
+        if not prompt:
+            raise ProviderError("视频提示词不能为空。", status=400)
+        references = [path for path in (reference_image_paths or []) if path.exists()]
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        if image_path is not None:
+            if not image_path.exists():
+                raise ProviderError("首帧图片不存在。", status=400)
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": self._image_data_url(image_path)},
+                    "role": "first_frame",
+                }
+            )
+        if last_frame_path is not None:
+            if image_path is None:
+                raise ProviderError("给尾帧时必须同时给首帧。", status=400)
+            if last_frame_path.exists():
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": self._image_data_url(last_frame_path)},
+                        "role": "last_frame",
+                    }
+                )
+        # Seedance 2.5：首帧/尾帧 与 参考图 不能在同一请求里混用
+        # （first/last frame content cannot be mixed with reference media content）。
+        # 首帧本身就是拿参考图生成的，身份已锁在图上；这里强制只发帧。
+        if image_path is not None or last_frame_path is not None:
+            references = []
+        # Reference images describe identity/wardrobe and do not lock the opening frame.
+        for path in references[:8]:
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": self._image_data_url(path)},
+                    "role": "reference_image",
+                }
+            )
+        if len(content) == 1:
+            raise ProviderError("至少需要一张首帧图或角色参考图。", status=400)
+        payload = {
+            "model": model or self.settings["video_model"],
+            "content": content,
+            "ratio": ratio,
+            "duration": int(duration),
+            "resolution": resolution,
+            "generate_audio": bool(generate_audio),
+            "watermark": bool(watermark),
+        }
+        if image_path is not None or last_frame_path is not None:
+            # 有首帧/尾帧时，输出比例由图片决定；传具体比例会被上游拒绝
+            # （The parameter ratio specified in the request is not valid）……
+            payload["ratio"] = "adaptive"
+        response, channel = self._request_media(
+            "POST",
+            "/contents/generations/tasks",
+            payload,
+            plan_model=self.plan_video_model,
+        )
+        task_id = str(response.get("id") or "").strip()
+        if not task_id:
+            raise ProviderError("Seedance 未返回任务编号。", status=502, detail=json.dumps(response, ensure_ascii=False)[:400])
+        response["_channel"] = channel
+        return response
+
+    def get_video_task(self, provider_task_id: str, *, channel: str = "ark") -> dict[str, Any]:
+        encoded = urllib.parse.quote(provider_task_id, safe="")
+        use_plan = channel == "plan"
+        base_url = self.plan_base_url if use_plan else self.base_url
+        key = self.plan_key if use_plan else self.api_key
+        if not key:
+            label = "Agent Plan" if use_plan else "方舟普通"
+            raise ProviderError(f"视频任务使用的{label} Key 已不存在，无法轮询。", status=400)
+        return self._request(
+            "GET",
+            f"/contents/generations/tasks/{encoded}",
+            base_url=base_url,
+            api_key=key,
+            channel="plan" if use_plan else "ark",
+        )
+
+    def download_video(self, url: str) -> bytes:
+        return self.download(url, max_bytes=400 * 1024 * 1024, timeout=300)
+
+
+def _parse_json_object(content: str) -> dict[str, Any]:
+    text = content.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    candidates = [text]
+    first = text.find("{")
+    last = text.rfind("}")
+    if first >= 0 and last > first:
+        candidates.append(text[first : last + 1])
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    raise ValueError("无法从模型输出中解析 JSON 对象")
+
+
+def _upstream_error(raw: bytes) -> tuple[str, str]:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return raw[:400].decode("utf-8", "replace"), ""
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            return str(error.get("message") or error.get("code") or "上游错误")[:400], str(error.get("code") or "")
+        if isinstance(error, str):
+            return error[:400], ""
+        for key in ("message", "msg", "detail"):
+            if payload.get(key):
+                return str(payload[key])[:400], str(payload.get("code") or "")
+    return json.dumps(payload, ensure_ascii=False)[:400], ""
+
+
+def _plan_fallback_error(code: int, upstream: str, upstream_code: str = "") -> bool:
+    """Only fall back when Agent Plan auth/quota/rate limits the request."""
+    lower = f"{upstream} {upstream_code}".lower()
+    if code in {401, 402, 403, 404, 429}:
+        return True
+    if code == 400 and any(
+        word in lower
+        for word in (
+            "quota", "insufficient", "balance", "exceeded", "limit",
+            "额度", "配额", "余额", "欠费", "套餐", "用尽",
+            "does not support", "not support", "agent plan", "model",
+            "不支持", "模型",
+        )
+    ):
+        return True
+    return False
+
+
+def _human_http_error(code: int, upstream: str) -> str:
+    lower = upstream.lower()
+    if "does not support the agent plan feature" in lower:
+        message = (
+            "当前 Agent Plan 套餐不支持这个模型。图像可用 doubao-seedream-5.5；"
+            "Seedance 视频只有 Large/Max 套餐支持 `doubao-seedance-2.5`，"
+            "Small/Medium 请回退普通方舟 Key 或升级套餐。"
+        )
+    elif "not activated" in lower or "modelnotopen" in lower:
+        message = "当前火山方舟账号尚未开通这个模型；请先在方舟控制台开通对应模型，再重试。"
+    elif code in {401, 403}:
+        message = "API Key 无效，或当前账号没有该模型的权限。"
+    elif code == 429:
+        message = "请求过于频繁或额度不足，请稍后重试。"
+    elif code == 404:
+        message = "接口地址或模型不存在，请检查设置。"
+    elif code >= 500:
+        message = "火山方舟服务暂时不可用，请稍后重试。"
+    else:
+        message = "生成请求被上游拒绝。"
+    if upstream:
+        message += f" {upstream}"
+    return clip_text(message, 380)
+
+
+class DeepSeekClient:
+    """Minimal OpenAI-compatible client for the official DeepSeek API.
+
+    Only JSON storyboard analysis uses this client; images and videos continue
+    through the Volcengine Ark client above.
+    """
+
+    def __init__(self, config: Config, timeout: int | None = None) -> None:
+        self.config = config
+        self.settings = config.load_settings()
+        self.base_url = str(self.settings["deepseek_base_url"]).rstrip("/")
+        self.key, self.key_source = config.deepseek_api_key()
+        try:
+            configured = int(self.settings["request_timeout"])
+        except (TypeError, ValueError):
+            configured = 300
+        self.timeout = max(60, min(900, int(timeout or configured)))
+
+    def _require_key(self) -> None:
+        if not self.key:
+            raise ProviderError(
+                "还没有配置 DeepSeek API Key。打开设置 → TEXT / DEEPSEEK，填入官方 API Key 后再分析。",
+                status=401,
+            )
+
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        temperature: float = 0.3,
+        max_tokens: int = 5000,
+    ) -> dict[str, Any]:
+        self._require_key()
+        payload = {
+            "model": model or self.settings["deepseek_model"],
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": int(max_tokens),
+            "stream": False,
+        }
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=data,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "PromptDarkroom/0.1",
+            },
+        )
+        try:
+            with _urlopen(request, self.timeout, self.settings) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                upstream = exc.read().decode("utf-8", "replace")
+            except Exception:
+                upstream = ""
+            message, _ = _upstream_error(upstream.encode("utf-8") if upstream else b"")
+            raise ProviderError(_human_deepseek_error(exc.code, message), status=502) from exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
+            raise ProviderError(f"连接 DeepSeek 失败：{exc}", status=502) from exc
+        try:
+            response = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProviderError("DeepSeek 返回了无法解析的响应。", status=502) from exc
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise ProviderError("DeepSeek 没有返回可用结果。", status=502, detail=json.dumps(response, ensure_ascii=False)[:400])
+        finish_reason = choices[0].get("finish_reason") if isinstance(choices[0], dict) else None
+        if finish_reason == "length":
+            raise ProviderError("DeepSeek 输出被截断：推理或 JSON 超出了 max_tokens。请重试，或缩短章节后再分析。", status=502)
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ProviderError("DeepSeek 返回了空内容。", status=502)
+        try:
+            return _parse_json_object(content)
+        except ValueError as exc:
+            raise ProviderError(
+                "DeepSeek 没有返回有效 JSON，请重试或更换文本模型。",
+                status=502,
+                detail=str(exc)[:300],
+            ) from exc
+
+
+def _human_deepseek_error(code: int, upstream: str) -> str:
+    if code in {401, 403}:
+        message = "DeepSeek API Key 无效，或当前账号没有权限。"
+    elif code == 402:
+        message = "DeepSeek 账户余额不足，请充值后重试。"
+    elif code == 429:
+        message = "DeepSeek 请求过于频繁，请稍后重试。"
+    elif code == 404:
+        message = "DeepSeek 模型或接口不存在，请检查模型名与接口地址。"
+    elif code >= 500:
+        message = "DeepSeek 服务暂时不可用，请稍后重试。"
+    else:
+        message = "DeepSeek 拒绝了本次请求。"
+    if upstream:
+        message += f" {upstream}"
+    return clip_text(message, 380)
+
+
+class ImageGenerationService:
+    def __init__(self, library: Library, config: Config) -> None:
+        self.library = library
+        self.config = config
+
+    def generate(
+        self,
+        *,
+        prompt: str,
+        prompt_id: str | None,
+        model: str,
+        size: str,
+        watermark: bool = False,
+        character_id: str | None = None,
+        reference_image_ids: list[str] | None = None,
+        title_suffix: str = "角色图",
+        extra_tags: list[str] | None = None,
+        style_key: str = "",
+        title_override: str = "",
+    ) -> dict[str, Any]:
+        character = self.library.get_character(character_id) if character_id else None
+        if character_id and not character:
+            raise KeyError("人物卡不存在")
+        reference_paths: list[Path] = []
+        reference_ids: list[str] = []
+        for image_id in reference_image_ids or []:
+            image = self.library.get_image(image_id)
+            if image and image_id not in reference_ids:
+                path = self.config.images_dir / image.file
+                if path.exists():
+                    reference_paths.append(path)
+                    reference_ids.append(image_id)
+        client = ArkClient(self.config)
+        results = client.generate_image(
+            prompt,
+            model=model,
+            size=size,
+            watermark=watermark,
+            reference_image_paths=reference_paths,
+        )
+        prompt_obj = self.library.get_prompt(prompt_id) if prompt_id else None
+        if character:
+            title_base = f"{character.name} · {title_suffix or '角色图'}"
+        elif title_override.strip():
+            # 场景空镜之类：用「地点名 · 场景空镜」当标题，资产库里才搜得到地点。
+            title_base = title_override.strip()
+        else:
+            title_base = prompt_obj.title if prompt_obj else clip_text(prompt, 28) or "Seedream 影像"
+        categories: dict[str, list[str]] = dict(prompt_obj.categories) if prompt_obj else {}
+        if character:
+            if character.people:
+                categories["人群"] = list(character.people)
+            categories.setdefault("用途", ["角色设定"])
+        tags = []
+        if prompt_obj:
+            tags.extend(prompt_obj.tags)
+        if character:
+            tags.extend(character.tags)
+        tags.extend(extra_tags or [])
+        tags = list(dict.fromkeys(tags))
+        saved = []
+        for index, result in enumerate(results, start=1):
+            suffix = f" · {index:02d}" if len(results) > 1 else ""
+            provider_meta = dict(result["meta"])
+            if character:
+                provider_meta["characterId"] = character.id
+                provider_meta["identityCode"] = character.identity_code
+                if style_key:
+                    provider_meta["styleKey"] = style_key
+                if reference_ids:
+                    provider_meta["referenceImageIds"] = reference_ids
+            asset = self.library.add_image_bytes(
+                result["bytes"],
+                title=f"{title_base} · Seedream{suffix}",
+                prompt_id=prompt_id,
+                categories=categories,
+                tags=tags,
+                source="seedream",
+                model=str(result["meta"].get("returnedModel") or model),
+                provider_meta=provider_meta,
+                style_key=style_key,
+            )
+            saved.append(asset)
+        character_data = None
+        if character:
+            character_data = self.library.append_character_images(
+                character.id, [asset["id"] for asset in saved]
+            )
+        return {
+            "images": saved,
+            "count": len(saved),
+            "provider": "seedream",
+            "model": results[0]["meta"].get("returnedModel") or model,
+            "remaining": results[0]["meta"].get("usage", {}).get("output_tokens"),
+            "character": character_data,
+        }
+
+
+def _extract_video_url(payload: dict[str, Any]) -> str:
+    content = payload.get("content")
+    if isinstance(content, dict):
+        for key in ("video_url", "url", "download_url"):
+            if content.get(key):
+                return str(content[key])
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict):
+                for key in ("video_url", "url"):
+                    if item.get(key):
+                        return str(item[key])
+    for key in ("video_url", "url", "download_url"):
+        if payload.get(key):
+            return str(payload[key])
+    output = payload.get("output")
+    if isinstance(output, dict):
+        for key in ("video_url", "url"):
+            if output.get(key):
+                return str(output[key])
+    return ""
+
+
+def _normalize_status(payload: dict[str, Any]) -> str:
+    raw = str(payload.get("status") or "").strip().lower()
+    mapping = {
+        "queued": "queued", "pending": "queued", "created": "queued",
+        "running": "running", "processing": "running", "in_progress": "running",
+        "succeeded": "succeeded", "success": "succeeded", "completed": "succeeded",
+        "failed": "failed", "error": "failed", "cancelled": "failed", "canceled": "failed",
+        "expired": "expired",
+    }
+    return mapping.get(raw, raw or "queued")
+
+
+class VideoTaskService:
+    def __init__(self, library: Library, config: Config) -> None:
+        self.library = library
+        self.config = config
+        self._locks_guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, task_id: str) -> threading.Lock:
+        with self._locks_guard:
+            if task_id not in self._locks:
+                self._locks[task_id] = threading.Lock()
+            return self._locks[task_id]
+
+    def create(
+        self,
+        *,
+        image_id: str,
+        prompt: str,
+        model: str,
+        resolution: str = "720p",
+        duration: int = 5,
+        ratio: str = "adaptive",
+        generate_audio: bool = False,
+        watermark: bool = False,
+        last_frame_image_id: str = "",
+    ) -> dict[str, Any]:
+        image = self.library.get_image(image_id)
+        if not image:
+            raise ProviderError("首帧影像不存在。", status=404)
+        image_path = self.library.config.images_dir / image.file
+        last_frame_id = str(last_frame_image_id or "").strip()
+        last_frame_path = None
+        if last_frame_id:
+            last_image = self.library.get_image(last_frame_id)
+            if not last_image:
+                raise ProviderError("尾帧影像不存在。", status=404)
+            candidate = self.library.config.images_dir / last_image.file
+            if candidate.exists():
+                last_frame_path = candidate
+        client = ArkClient(self.config)
+        provider = client.create_video_task(
+            prompt,
+            model=model,
+            image_path=image_path,
+            last_frame_path=last_frame_path,
+            duration=int(duration),
+            resolution=resolution,
+            ratio=ratio,
+            generate_audio=generate_audio,
+            watermark=watermark,
+        )
+        local_id = self.library.new_task_id()
+        now = now_iso()
+        task = {
+            "id": local_id,
+            "providerTaskId": str(provider.get("id")),
+            "providerChannel": str(provider.get("_channel") or "ark"),
+            "status": _normalize_status(provider),
+            "providerStatus": provider.get("status"),
+            "created": now,
+            "updated": now,
+            "imageId": image_id,
+            "lastFrameImageId": last_frame_id,
+            "promptId": image.prompt_id,
+            "prompt": prompt,
+            "model": model,
+            "options": {
+                "resolution": resolution,
+                "duration": int(duration),
+                "ratio": ratio,
+                "generateAudio": generate_audio,
+                "watermark": watermark,
+            },
+            "error": "",
+            "video": None,
+        }
+        self.library.save_task(task)
+        return self.public(task)
+
+    def create_character_reference(
+        self,
+        *,
+        character_id: str,
+        reference_image_ids: list[str],
+        prompt: str,
+        model: str,
+        resolution: str = "720p",
+        duration: int = 5,
+        ratio: str = "16:9",
+        generate_audio: bool = False,
+        watermark: bool = False,
+    ) -> dict[str, Any]:
+        character = self.library.get_character(character_id)
+        if not character:
+            raise ProviderError("人物卡不存在。", status=404)
+        prompt = str(prompt or "").strip()
+        if not prompt:
+            raise ProviderError("视频提示词不能为空。", status=400)
+        selected_ids = []
+        for image_id in reference_image_ids:
+            if image_id in character.image_ids and image_id not in selected_ids:
+                selected_ids.append(image_id)
+        if not selected_ids:
+            raise ProviderError("请至少选择一张属于该人物卡的参考图。", status=400)
+        reference_paths = []
+        for image_id in selected_ids[:8]:
+            image = self.library.get_image(image_id)
+            if image:
+                reference_paths.append(self.library.config.images_dir / image.file)
+        if not reference_paths:
+            raise ProviderError("人物卡参考图文件不存在。", status=400)
+        client = ArkClient(self.config)
+        provider = client.create_video_task(
+            prompt,
+            model=model,
+            reference_image_paths=reference_paths,
+            duration=int(duration),
+            resolution=resolution,
+            ratio=ratio,
+            generate_audio=generate_audio,
+            watermark=watermark,
+        )
+        local_id = self.library.new_task_id()
+        now = now_iso()
+        task = {
+            "id": local_id,
+            "providerTaskId": str(provider.get("id")),
+            "providerChannel": str(provider.get("_channel") or "ark"),
+            "mode": "character_reference",
+            "status": _normalize_status(provider),
+            "providerStatus": provider.get("status"),
+            "created": now,
+            "updated": now,
+            "imageId": None,
+            "promptId": None,
+            "characterId": character.id,
+            "characterName": character.name,
+            "referenceImageIds": selected_ids,
+            "prompt": prompt,
+            "model": model,
+            "options": {
+                "resolution": resolution,
+                "duration": int(duration),
+                "ratio": ratio,
+                "generateAudio": generate_audio,
+                "watermark": watermark,
+            },
+            "error": "",
+            "video": None,
+        }
+        self.library.save_task(task)
+        return self.public(task)
+
+    def refresh(self, task_id: str) -> dict[str, Any]:
+        lock = self._lock_for(task_id)
+        with lock:
+            task = self.library.get_task(task_id)
+            if not task:
+                raise ProviderError("视频任务不存在。", status=404)
+            if task.get("status") in {"succeeded", "failed", "expired"}:
+                return self.public(task)
+            provider_task_id = str(task.get("providerTaskId") or "")
+            if not provider_task_id:
+                task["status"] = "failed"
+                task["error"] = "任务缺少上游编号。"
+                self.library.save_task(task)
+                return self.public(task)
+            client = ArkClient(self.config)
+            try:
+                payload = client.get_video_task(
+                    provider_task_id,
+                    channel=str(task.get("providerChannel") or "ark"),
+                )
+            except ProviderError:
+                raise
+            status = _normalize_status(payload)
+            task["status"] = status
+            task["providerStatus"] = payload.get("status")
+            task["providerRaw"] = {
+                key: payload.get(key)
+                for key in ("id", "status", "created_at", "updated_at", "error", "usage")
+                if key in payload
+            }
+            if status == "succeeded":
+                url = _extract_video_url(payload)
+                if not url:
+                    task["status"] = "failed"
+                    task["error"] = "上游已完成，但没有返回视频地址。"
+                else:
+                    try:
+                        data = client.download_video(url)
+                        if task.get("mode") == "character_reference":
+                            character = self.library.get_character(str(task.get("characterId") or ""))
+                            character_name = character.name if character else str(task.get("characterName") or "角色")
+                            title = f"{character_name} · 场景片段"
+                            video = self.library.add_video_bytes(
+                                data,
+                                title=title,
+                                character_id=character.id if character else str(task.get("characterId") or "") or None,
+                                reference_image_ids=split_list(task.get("referenceImageIds")),
+                                mode="character_reference",
+                                source="seedance",
+                                model=str(task.get("model") or ""),
+                                duration=int(task.get("options", {}).get("duration") or 5),
+                                resolution=str(task.get("options", {}).get("resolution") or "720p"),
+                                ratio=str(task.get("options", {}).get("ratio") or "16:9"),
+                                has_audio=bool(task.get("options", {}).get("generateAudio")),
+                                task_id=task_id,
+                            )
+                        else:
+                            image = self.library.get_image(str(task.get("imageId") or ""))
+                            title = f"{(image.title if image else '影像').replace(' · Seedream', '')} · 动态"
+                            video = self.library.add_video_bytes(
+                                data,
+                                title=title,
+                                image_id=str(task.get("imageId") or "") or None,
+                                prompt_id=task.get("promptId"),
+                                mode="first_frame",
+                                source="seedance",
+                                model=str(task.get("model") or ""),
+                                duration=int(task.get("options", {}).get("duration") or 5),
+                                resolution=str(task.get("options", {}).get("resolution") or "720p"),
+                                ratio=str(task.get("options", {}).get("ratio") or "adaptive"),
+                                has_audio=bool(task.get("options", {}).get("generateAudio")),
+                                task_id=task_id,
+                            )
+                        task["video"] = video
+                        task["error"] = ""
+                    except Exception as exc:
+                        task["status"] = "failed"
+                        task["error"] = f"视频已生成，但保存到本地失败：{exc}"
+            elif status in {"failed", "expired"}:
+                error = payload.get("error")
+                if isinstance(error, dict):
+                    error = error.get("message") or error.get("code")
+                task["error"] = str(error or "视频生成失败。")[:600]
+            self.library.save_task(task)
+            return self.public(task)
+
+    def public(self, task: dict[str, Any]) -> dict[str, Any]:
+        data = {
+            "id": task.get("id"),
+            "status": task.get("status"),
+            "providerStatus": task.get("providerStatus"),
+            "providerTaskId": task.get("providerTaskId"),
+            "providerChannel": task.get("providerChannel", "ark"),
+            "created": task.get("created"),
+            "updated": task.get("updated"),
+            "mode": task.get("mode", "first_frame"),
+            "imageId": task.get("imageId"),
+            "lastFrameImageId": task.get("lastFrameImageId", ""),
+            "promptId": task.get("promptId"),
+            "characterId": task.get("characterId"),
+            "referenceImageIds": task.get("referenceImageIds", []),
+            "prompt": task.get("prompt"),
+            "model": task.get("model"),
+            "options": task.get("options", {}),
+            "error": task.get("error", ""),
+            "video": task.get("video"),
+        }
+        return data
+
+    def get_or_refresh(self, task_id: str) -> dict[str, Any]:
+        return self.refresh(task_id)
