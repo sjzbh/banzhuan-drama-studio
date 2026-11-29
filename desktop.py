@@ -21,12 +21,14 @@ import traceback
 import urllib.request
 from pathlib import Path
 
+from darkroom.config import local_data_root
+
 
 APP_TITLE = "板砖漫剧工坊 · Banzhuan Drama Studio"
 
 
 def _log_dir() -> Path:
-    root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PromptDarkroom"
+    root = local_data_root()
     root.mkdir(parents=True, exist_ok=True)
     return root
 

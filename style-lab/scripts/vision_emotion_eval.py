@@ -23,7 +23,7 @@ from darkroom.config import Config  # noqa: E402
 
 ROOT = Path(r"G:\harness\banzhuan-drama-studio\style-lab\anchors\gag3d\catalog")
 OUT = Path(r"G:\harness\_work\emotion_eval")
-VAULT = Path(os.environ["LOCALAPPDATA"]) / "PromptDarkroom" / "vault"
+VAULT = Path(os.environ["LOCALAPPDATA"]) / "BanzhuanStudio" / "vault"
 config = Config(VAULT)
 settings = config.load_settings()
 KEY, KEY_SOURCE = config.deepseek_api_key()

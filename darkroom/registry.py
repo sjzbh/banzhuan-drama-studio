@@ -995,7 +995,7 @@ class Registry:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="工坊资产注册表（P0）")
-    parser.add_argument("--vault", default=os.environ.get("PROMPT_DARKROOM_VAULT", ""), help="vault 路径")
+    parser.add_argument("--vault", default=os.environ.get("BANZHUAN_VAULT", ""), help="vault 路径")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("import", help="导入现有 vault")
     sub.add_parser("stats", help="统计")

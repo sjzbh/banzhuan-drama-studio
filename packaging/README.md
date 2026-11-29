@@ -66,4 +66,4 @@ ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" banzhuan
 - **手机浏览器连电脑**：电脑上 `python server.py --host 0.0.0.0`，手机同一 Wi-Fi 打开 `http://<电脑IP>:8765/`。注意：服务没有登录系统，只在可信局域网里这么干。
 - **Termux**：在 Android 上装 Python，`pip install -r requirements.txt` 后跑 `python server.py`，用手机浏览器开 `127.0.0.1:8765`。能跑检索/人物卡/出图，ffmpeg 走 `pkg install ffmpeg`。
 
-真要做原生 Android 版，那是另开一个项目的工作量，建议单独排期。
+真要做原生 Android 版，方案、架构与排期已经写好：[技术选型](../docs/ANDROID.md) · [架构设计](../docs/ANDROID-DESIGN.md) · [实施计划](../docs/ANDROID-PLAN.md)（推荐 Chaquopy + WebView + FFmpegKit，约 10 周）。

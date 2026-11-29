@@ -191,7 +191,7 @@ class AppContext:
             "app": {
                 "name": APP_NAME,
                 "version": __version__,
-                "tagline": "为提示词留一间隔绝噪音的暗房。",
+                "tagline": "为提示词留一间隔绝噪音的工作间。",
             },
             "stats": self.library.stats(),
             "taxonomy": self.library.taxonomy_with_usage(),
@@ -211,7 +211,7 @@ class AppContext:
 
 
 class DarkroomHandler(BaseHTTPRequestHandler):
-    server_version = f"PromptDarkroom/{__version__}"
+    server_version = f"BanzhuanStudio/{__version__}"
     protocol_version = "HTTP/1.1"
     context: AppContext
 

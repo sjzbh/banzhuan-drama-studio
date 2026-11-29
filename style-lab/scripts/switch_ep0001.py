@@ -5,7 +5,7 @@ import datetime
 import urllib.request
 
 BASE = "http://127.0.0.1:8765"
-P = os.path.expandvars(r"%LOCALAPPDATA%\PromptDarkroom\vault\episodes\ep0001.json")
+P = os.path.expandvars(r"%LOCALAPPDATA%\BanzhuanStudio\vault\episodes\ep0001.json")
 MAP = {"织雪": "c0016", "红发老师": "c0017"}
 
 
