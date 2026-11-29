@@ -79,7 +79,7 @@ def save_manifest(shot_id: str, m: dict):
 def manifest_path(manifest: dict, kind: str, key: str, sd: Path, suffix: str) -> Path:
     """manifest 里可能记着搬家前的旧绝对路径；找不到就按当前 work 目录回填。
 
-    这份 manifest 是从 ``G:\\harness\\manju_v2`` 搬过来的，路径全都失效了；
+    这份 manifest 是从旧的 manju_v2 目录搬过来的，原来的路径全都失效了；
     素材其实就在 ``work/<shot>/{keyframes,segments}`` 下，回填一次即可。
     """
     recorded = Path(str((manifest.get(kind) or {}).get(key) or ""))

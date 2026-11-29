@@ -1,8 +1,9 @@
+import os
 import json
 import shutil
 import datetime
 
-P = r"C:\Users\30244\AppData\Local\PromptDarkroom\vault\episodes\ep0002.json"
+P = os.path.expandvars(r"%LOCALAPPDATA%\PromptDarkroom\vault\episodes\ep0002.json")
 stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
 bak = P + ".bak-castfix-" + stamp
 shutil.copy2(P, bak)

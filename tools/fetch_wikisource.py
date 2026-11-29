@@ -6,7 +6,7 @@ a 600k-character blob by regex afterwards.
 
 Usage:
   python tools/fetch_wikisource.py --page 綠野仙蹤 --dry-run
-  python tools/fetch_wikisource.py --page 綠野仙蹤 --out G:\\harness\\novels-src\\绿野仙踪
+  python tools/fetch_wikisource.py --page 綠野仙蹤 --out .\\novels-src\\绿野仙踪
   python tools/fetch_wikisource.py --page 封神演義 --out ... --limit 5
 
 The script only reads text via the MediaWiki API (action=query, prop=extracts)

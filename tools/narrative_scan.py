@@ -15,7 +15,7 @@ Design rules:
 
 Usage:
   python tools/narrative_scan.py --src "C:\\path\\to\\novel" --dry-run
-  python tools/narrative_scan.py --src "C:\\path\\to\\novel" --out G:\\harness\\narrative-scan
+  python tools/narrative_scan.py --src "C:\\path\\to\\novel" --out .\\narrative-scan
   python tools/narrative_scan.py --src ... --only season --force
 """
 

@@ -93,7 +93,7 @@ python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --d
 
 1. 可选本地 ComfyUI 后端（LoRA/IP-Adapter/ControlNet）。
 2. 交付 profile 的物理目录隔离。
-3. 大肥鱼的安装包/首次启动/示例项目。
+3. 使用者的安装包/首次启动/示例项目。
 4. 最终文档、验收清单、版本冻结。
 
 
