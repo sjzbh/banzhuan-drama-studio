@@ -15,6 +15,7 @@ release/
 *.msi
 *.bin
 *.spec
+!packaging/**/*.spec
 
 # ---- 备份与临时 ----
 backups/
