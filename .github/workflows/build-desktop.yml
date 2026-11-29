@@ -84,7 +84,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14          # Apple Silicon
+          - runner: macos-latest      # Apple Silicon（macos-14 已停用）
             arch: arm64
           - runner: macos-15-intel    # Intel（拿不到这个 runner 就跳过，不影响 arm64）
             arch: x64
