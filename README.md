@@ -1,5 +1,9 @@
 # 板砖漫剧工坊 · Banzhuan Drama Studio
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+
 一个本地优先的**提示词 × 影像 × 视频 × 人物卡 × 漫剧流水线**工作台。按序号把提示词存成可手改的 Markdown 文件，用多维分类和本地混合检索快速找到它，在中间的纸面上直接修改，然后一键送到 **Seedream** 出图；选一帧影像作为首帧，再把提示词交给 **Seedance** 生成视频。人物卡把同一个角色的脸、服装、表演方式、参考图和提示词留在同一个档案里；流水线则把一章小说拆成角色、分镜、场景视频，最后在本机用 ffmpeg 合成一段漫剧。
 
 当前示例库：**32 条原创示例提示词 · 5 张人物卡 · 20 张程序化占位样张 · 10 个可扩展分类维度**。占位图明确标注 `SAMPLE / 程序化占位`，不是 AI 生成结果，也不是第三方图片。
@@ -33,7 +37,7 @@
 要求：Windows / macOS / Linux，Python **3.10+**，[Pillow](https://python-pillow.org/)（生成缩略图与程序化样张）和 [pypdf](https://pypdf.readthedocs.io/)（解析 PDF；其它文档格式不依赖额外库）。使用“合成漫剧”还需要本机 `ffmpeg` 与 `ffprobe` 在 PATH 中；只使用检索、出图和人物卡不需要 ffmpeg。
 
 ```powershell
-# 克隆到本地后进入项目目录
+git clone https://github.com/sjzbh/banzhuan-drama-studio.git
 cd banzhuan-drama-studio
 python -m pip install -r requirements.txt
 
@@ -145,17 +149,13 @@ python server.py --no-browser                 # 不自动打开浏览器
 
 ![人物卡生成角色图](docs/screenshots/character-generation.png)
 
-![人物卡参考图生成新场景视频](docs/screenshots/character-video-reference.png)
-
 ![人物卡参考图大图预览](docs/screenshots/character-lightbox.png)
 
 ### 05 · 漫剧流水线
 
-![漫剧流水线工作台](docs/screenshots/pipeline-stage-plan.png)
+![漫剧流水线](docs/screenshots/film.png)
 
 把一章小说粘贴进来，或把 **TXT / DOCX / MD / ODT / RTF / HTML / PDF** 文件直接拖进左侧的虚线框。右侧工作台是一张**流程桌面**：八个 **16:9 圆角卡片**按 `00 原文 / 01 拆节拍 / 02 导演计划 / 03 角色资产 / 04 世界资产 / 05 分镜 / 06 视频 / 07 成片` 的顺序铺开，卡片之间用单向箭头标出先后；卡面写着这一步的产物数量和状态，标着「下一步」的那张就是当前该动手的地方。点一张卡，它会放大成一块**独立的浮动窗口**：窗口可以拖动、可以贴到桌面右半屏 / 右上 / 右下（拖动到右侧边缘会出现吸附预览和「右半屏 / 右上 / 右下」提示，标题栏也有同样三档按钮），检查、就地改、重做都在窗口里；关掉窗口，产物回到卡里，不会丢。文件在本地服务里解析成纯文本，不写入 `vault`；旧版二进制 `.doc` 会提示先用 Word 另存为 `.docx`。拖入多个文件会按顺序拼成一章。卡片可以随时收起，收起不丢状态。
-
-![拖入章节文件](docs/screenshots/pipeline-import.png)
 
 **原文仓库**：设置 →「原文仓库 / CHAPTER SOURCE FOLDER」决定点击「拖入章节文件解析」时打开的文件夹。留空时使用数据目录里的 `vault/chapters`；也可以填绝对路径（如 `G:\小说\原文`）或相对 `vault` 的路径。这个路径写在 `vault/settings.json` 里，**不随软件安装位置变化**；拖动文件导入仍然可用，点击则打开原文仓库浏览器，不会把原文复制到安装目录。导入后的正文仍按原来的方式写入 `vault/chapters`，方便追溯。
 
@@ -184,8 +184,6 @@ python server.py --no-browser                 # 不自动打开浏览器
 
 **成片 Take 与映射**：每个镜头和每条成片都有稳定的 12 位数字 ID。一个镜头可以保留多条 Take，其中一条是主成片。镜头卡里可以直接拖动 Take 标签到另一个镜头，改变映射；目标镜头原来的主成片会自动进入废片回收站。拖动镜头左侧的 `⋮⋮` 手柄到回收站，会把镜头连同其成片一起放入回收站；回收站里的条目可以还原。镜头卡之间也可以拖动排序。
 
-![分镜成片与废片回收](docs/screenshots/pipeline-takes-trash.png)
-
 **生成前体检**：点生成前会先跑一次检查：缺参考图、角色不在角色表、台词镜头没绑角色、画面镜头带台词、单镜超过 4 个角色、时长不在 4–15 秒、**角色参考图不是当前画风**都会阻断并说明原因；画风词残留、节拍缺原文、镜头提示词写了别的画风、一次选太多镜（建议先试跑 2–3 镜）只提示不阻断。检查不通过不会创建任何 Seedance 任务，也不花钱。
 
 **镜头语言几何检查**：景别不再按「中近景＝占画面 60% 以上」这种常数写，而是先算机位距离、两人间距、中间物（餐桌/吧台/栏杆/车窗…）和画幅，再推合法景别、头高区间与遮挡预算。两人相距 2.5m 以上还要求中近景同框、双人用近景/特写、吧台后拍特写，都会在**生成前**按 error 拦住；靠文字推断出来的问题只报警告。有问题的镜头在卡片右上角显示「构图 N」徽标，点开就是「镜头语言」抽屉。首帧生成后还会量头高与头顶留白（L1）：偏松、偏紧或切头的关键帧不会被自动选为首帧。规则、阈值与标定方法见 [docs/STAGING.md](docs/STAGING.md)。
@@ -196,17 +194,11 @@ python server.py --no-browser                 # 不自动打开浏览器
 
 **进度与文件**：刷新页面或重启服务后，流水线会自动打开最近一个项目。每场成功的分镜视频保存在 `vault/episodes/<项目>/scene-XX.mp4`，只在流水线项目里播放，不会混进 `vault/videos` 的角色动态；合成后的成片是同一目录下的 `final.mp4`。
 
-![刷新后恢复项目](docs/screenshots/pipeline-resume.png)
-
-![逐页镜头工作台](docs/screenshots/pipeline-stage-shots.png)
-
-![流水线复用已有角色](docs/screenshots/pipeline-reuse.png)
-
 > 章节分析默认走 **DeepSeek 官方 API**（`https://api.deepseek.com`，默认模型 `deepseek-flash`），与方舟的 Seedream / Seedance Key **分开存储**。首次使用在设置里填入 **DeepSeek API Key**；图片和视频仍然使用方舟 Key。也可以把 TEXT PROVIDER 切到“火山方舟文本模型”，但那个模型需要先在方舟控制台开通。流水线不会回退到本地规则假装成 AI 分镜。
 >
 > DeepSeek Key 在 [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) 申请；接口格式见 [DeepSeek API 文档](https://api-docs.deepseek.com/quick_start/your_first_api_call)。
 >
-> ![DeepSeek 设置](docs/screenshots/deepseek-settings.png)
+> ![接口与密钥设置](docs/screenshots/settings.png)
 >
 > **常见报错：生成角色图时提示 “API Key 无效 / The API key format is incorrect”**。人物图走 Seedream、分镜视频走 Seedance，用的是 **ARK API KEY**；DeepSeek 的 `sk-...` Key 不能填到 ARK API KEY 字段。两者必须是两把不同的 Key。如果两把填成同一串，设置页会显示 “KEY CONFLICT”，流水线页也会提示。重新把方舟控制台的 API Key 填到 **ARK API KEY / 图像与视频** 字段即可，DeepSeek Key 保持不动。
 >

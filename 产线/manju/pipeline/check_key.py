@@ -14,7 +14,7 @@ print("  HOST            :", env.get("MINIMAX_API_HOST") or "(默认)")
 print()
 
 if not env.get("MINIMAX_API_KEY"):
-    print("先打开 G:\\harness\\manju\\.env 把 MINIMAX_API_KEY 填上")
+    print("先在本目录把 .env.example 复制成 .env，再填 MINIMAX_API_KEY")
     sys.exit(1)
 
 c = MiniMaxClient()

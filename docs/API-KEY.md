@@ -104,10 +104,7 @@ Invoke-RestMethod http://127.0.0.1:8765/api/settings | ConvertTo-Json
 - `vault/.secrets.json` 是明文文件，注意磁盘权限、备份和截图。
 - 不要把 Key 写进提示词、`taxonomy.json`、图片元数据、README 或任何提交到 git 的文件。
 - 如果 Key 曾经出现在聊天、截图或公开仓库中，请立即在方舟控制台吊销并重新生成。
-- 本应用有独立密钥文件，**不读取** DeepSeek Harness 的 Seedream 插件配置。
-  - 如果你也要配置 Harness 自带的 Seedream 工具，对应文件是：
-    `C:\Users\30244\.dsh\seedream\config.json`
-  - 两个地方的 Key 各自独立；目前该插件也尚未配置。
+- 本应用有独立密钥文件，**不读取**其他工具（各种 Seedream 插件、编辑器插件）的配置；如果你同时在用别的工具，各自的 Key 互相独立，互不影响。
 
 ## 实际调用时花谁的钱？
 

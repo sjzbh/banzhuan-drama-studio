@@ -851,7 +851,7 @@ def _frame(
     sans = _font("sans", max(15, width // 62))
     small = _font("sans", max(13, width // 72))
 
-    draw.text((margin + 20, margin + 24), f"DARKROOM ARCHIVE / SAMPLE {seq:02d}", font=mono,
+    draw.text((margin + 20, margin + 24), f"BANZHUAN STUDIO / SAMPLE {seq:02d}", font=mono,
               fill=(236, 228, 211, 156))
     draw.text((margin + 20, margin + 24 + max(24, width // 55)),
               "PROCEDURAL PLACEHOLDER · 程序化占位", font=small, fill=(236, 228, 211, 106))
