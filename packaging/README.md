@@ -6,9 +6,9 @@
 
 | 平台 | 产物 | 说明 |
 | --- | --- | --- |
-| Windows x64 | `板砖漫剧工坊-<版本>-Windows-x64.zip` | 便携版，解压双击 exe。**内置 ffmpeg** |
-| macOS arm64 | `板砖漫剧工坊-<版本>-macOS-arm64.zip` | 苹果芯片；需要 `brew install ffmpeg` 才能合成漫剧 |
-| macOS x64 | `板砖漫剧工坊-<版本>-macOS-x64.zip` | Intel 芯片，同上 |
+| Windows x64 | `banzhuan-studio-<版本>-Windows-x64.zip` | 便携版，解压双击 exe。**内置 ffmpeg** |
+| macOS arm64 | `banzhuan-studio-<版本>-macOS-arm64.zip` | 苹果芯片；需要 `brew install ffmpeg` 才能合成漫剧 |
+| macOS x64 | `banzhuan-studio-<版本>-macOS-x64.zip` | Intel 芯片，同上 |
 | Android | 暂无 | 见文末说明 |
 
 ## 怎么构建
@@ -26,7 +26,7 @@ python -m PyInstaller --noconfirm --distpath out --workpath work packaging\windo
 # 3) 补说明并打包
 Copy-Item packaging\windows\使用说明.txt out\板砖漫剧工坊\
 Copy-Item LICENSE out\板砖漫剧工坊\LICENSE.txt
-Compress-Archive -Path out\板砖漫剧工坊 -DestinationPath 板砖漫剧工坊-0.1.0-Windows-x64.zip
+Compress-Archive -Path out\板砖漫剧工坊 -DestinationPath banzhuan-studio-0.1.0-Windows-x64.zip
 ```
 
 **macOS**（必须在 macOS 上，PyInstaller 不能交叉编译）：
@@ -37,7 +37,7 @@ python3 -m PyInstaller --noconfirm --distpath out --workpath work packaging/maco
 cp packaging/macos/使用说明.txt "out/板砖漫剧工坊-macOS/使用说明.txt"
 cp LICENSE "out/板砖漫剧工坊-macOS/LICENSE.txt"
 chmod +x "out/板砖漫剧工坊-macOS/BanzhuanStudio"
-ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" 板砖漫剧工坊-0.1.0-macOS-arm64.zip
+ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" banzhuan-studio-0.1.0-macOS-arm64.zip
 ```
 
 **走 GitHub Actions**（推荐，两个平台一次出）：
