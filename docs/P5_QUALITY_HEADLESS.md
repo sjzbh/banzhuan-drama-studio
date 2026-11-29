@@ -1,0 +1,99 @@
+# P5 · 质量门禁 / 交付 / 成本 / Headless 状态
+
+- 状态：已完成（门禁、交付包、成本账本、headless CLI、UI）
+- 日期：2026-11-26
+- 代码：`darkroom/quality.py`、`darkroom/cost.py`、`darkroom/headless.py`
+
+## 质量门禁
+
+八道门 + 交付门（共 9 道）：
+
+1. **项目 / PROFILE**：私用项目、私用角色标签阻断。
+2. **角色身份 / IDENTITY**：人物卡、参考图、旧画风。
+3. **资产 / ASSETS**：场景/道具/角色快照。
+4. **风格 / STYLE**：画风快照、LUT。
+5. **许可 / LICENSE**：参考图/参考组许可；未知许可 preflight 警告，delivery 错误。
+6. **连续性 / CONTINUITY**：首帧/关键帧存在。
+7. **时长 / DURATION**：分镜时长、总时长偏差。
+8. **表情 / EXPRESSION**：喜剧集（gag3d）的表情软检查（只警告，需要视觉模型）。
+
+交付模式额外：
+
+- 每个分镜必须 `succeeded` 且有视频文件。
+- 必须存在最终成片。
+- 未知许可、私用项目直接阻断。
+
+结果：
+
+- `ready`、`errors`、`warnings`、`gates[]`、`issues[]`
+- 报告写入 `vault/quality/<episodeId>.json`
+- 有错误时 API 返回 422，但报告仍返回
+
+## 交付隔离
+
+- 项目 `profile=private/internal/私用` → 阻断。
+- 角色标签含 `private / 私用 / 个人 / 不交付` → 阻断。
+- 未知许可参考图 → delivery 阻断。
+- 交付包只包含：
+  - `final.mp4`
+  - `subtitles.srt`（如有）
+  - `manifest.json`（含质量报告、文件哈希、许可）
+- 输出：`vault/delivery/<episodeId>/` + `<episodeId>.zip`
+- 这是**内容交付包**；软件安装包仍由 `dist`/installer 单独产出，两者不混。
+
+## 成本账本
+
+- `vault/costs/ledger.jsonl`
+- 记录：时间、kind、provider、model、units、episodeId、sceneId、label
+- 接入：
+  - 手动图片
+  - 参数卡图片
+  - Bible 图片
+  - 角色定妆
+  - 关键帧
+  - 分镜视频（批量 + 长镜头）
+- `GET /api/costs?episodeId=` 返回 totals/byProvider/recent。
+- 只记次数，不记价格。
+
+## Headless
+
+```bash
+python -m darkroom.headless --vault <vault> --episode ep0001 --mode preflight --json
+python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --deliver
+```
+
+- 预检未通过退出码 2。
+- 无 UI，适合 cron/脚本。
+
+## UI
+
+漫剧页新增「质量门禁 / 成本」：
+
+- preflight/delivery 切换
+- 九道门状态、错误/警告列表
+- 成本 totals
+- 门禁通过后可生成交付包
+
+## 测试
+
+- `tests/test_quality.py`：preflight/delivery、私用阻断、交付拒绝、成本账本
+- `tests/test_e2e.py::test_09h_quality_and_costs`：API 门禁、成本、交付拒绝
+- 全套 **122 个测试通过**
+
+## 已知限制
+
+- 许可检查依赖 `registry` 已导入；未导入时按 unknown 处理。
+- 视频/关键帧许可默认 own，没有逐帧素材授权链。
+- 连续性检查只查首帧/关键帧是否存在，不做人脸/服装相似度。
+- 交付包只含成片/字幕/manifest，不含角色图、分镜素材或训练数据。
+- 没有远程 API 鉴权；headless/REST 仅限本机。
+- 私用/交付隔离是数据/门禁级，不是物理双 vault；P7 可做独立 profile 目录。
+
+## 下一步 P6/P7
+
+1. 可选本地 ComfyUI 后端（LoRA/IP-Adapter/ControlNet）。
+2. 交付 profile 的物理目录隔离。
+3. 大肥鱼的安装包/首次启动/示例项目。
+4. 最终文档、验收清单、版本冻结。
+
+

@@ -1,0 +1,411 @@
+"""Style preset plumbing: analyze, character sheet, scene prompt, storage."""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from darkroom.config import Config
+from darkroom.pipeline import EpisodeService
+from darkroom.season import SeasonService
+from darkroom.store import Character, Library
+from darkroom.styles import (
+    DEFAULT_STYLE_KEY,
+    STYLE_PRESETS,
+    infer_style_key,
+    normalize_style_key,
+    resolve_style,
+    strip_style_words,
+    style_anchor,
+    style_conflict_words,
+    style_negative,
+    style_options,
+    style_revision,
+    style_scene,
+    style_scene_line,
+    style_visual,
+    style_visual_line,
+    style_words_in,
+)
+
+PLAN = {
+    "episodeTitle": "雨夜站台",
+    "summary": "顾青在雨夜站台等车。",
+    "visualStyle": "",
+    "characters": [
+        {
+            "name": "顾青",
+            "people": ["少女"],
+            "appearance": "十七岁少女，齐肩黑发",
+            "outfit": "灰色外套",
+            "personality": "克制",
+            "tags": [],
+        }
+    ],
+    "beats": [
+        {
+            "title": "等车",
+            "summary": "顾青站在站台边，听见有人叫她。",
+            "characters": ["顾青"],
+            "sentenceStart": 1,
+            "sentenceEnd": 3,
+            "setting": "外景·雨夜·站台",
+            "estimatedShots": 1,
+            "targetDuration": 5,
+        }
+    ],
+}
+
+CHAPTER = "雨下了一整晚，末班车的灯从道路尽头慢慢靠近。顾青站在站台边，雨水沿着棚顶落下来。她没有回头，只是握紧了书包肩带。" * 2
+
+
+class FakeChat:
+    def chat_json(self, messages, **kwargs):
+        return json.loads(json.dumps(PLAN, ensure_ascii=False))
+
+
+class StylePresetTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="darkroom-style-")
+        self.config = Config(Path(self.tmp.name) / "vault")
+        self.library = Library(self.config)
+        self.episodes = EpisodeService(self.config, self.library)
+        self.episodes._text_llm = lambda settings: (FakeChat(), "test-text", "deepseek")
+        self.seasons = SeasonService(self.config, self.library, self.episodes)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_age_and_gender_guards(self):
+        service = self.episodes
+        male = Character(id="c1", seq=1, name="星瑕", people=["少年"], tags=["男主"], appearance="十八岁，清秀，黑色短发")
+        self.assertIn("成年", service._age_guard(male))
+        self.assertIn("男性", service._gender_guard(male))
+        self.assertNotIn("女性形态", service._gender_guard(male))
+        loli = Character(id="c2", seq=2, name="星瑕·变身后", people=["少女"], tags=["女主"], appearance="萝莉形态，银色长发")
+        self.assertIn("女性", service._gender_guard(loli))
+        self.assertIn("萝莉", service._age_guard(loli))
+
+    def test_semi_slot_holds_the_witch_drama_look(self):
+        """semi 槽位 2026-11-28 换成《瞒不住了，绝世魔女竟是个纯爷们》的画风。"""
+        self.assertEqual(style_revision("semi"), 7)
+        preset = resolve_style("semi")
+        self.assertEqual(preset["label"], "2.5D 漫剧半写实")
+        self.assertIn("2.5D", preset["visual"])
+        self.assertIn("不是实拍", preset["visual"])
+        self.assertNotIn("次世代高模", preset["visual"])
+        self.assertIn("手办", preset["negative"])
+        self.assertTrue(style_scene_line("semi").startswith("2.5D 半写实漫剧"))
+
+    def test_cgcine_keeps_option_with_empty_prompt(self):
+        """CG 电影感只留选项、画风提示词清空（待补）。"""
+        preset = resolve_style("cgcine")
+        self.assertEqual(preset["label"], "CG 电影感")
+        for part in ("visual", "character", "scene", "anchor", "negative"):
+            self.assertEqual(str(preset.get(part) or ""), "", part)
+        self.assertTrue(style_options() and any(
+            item["key"] == "cgcine" for item in style_options()
+        ))
+        # 清空的预设不能把人物卡里每个画风词都报成冲突
+        self.assertEqual(style_conflict_words("写实电影感皮肤", "cgcine"), [])
+
+    def test_empty_preset_prompts_stay_clean(self):
+        """画风清空后，提示词里不能留下「画风：。」这种空壳。"""
+        character = Character(
+            id="c0001", seq=1, name="星瑕", appearance="十八岁少年，黑发",
+            style_key="cgcine",
+        )
+        card = self.episodes._character_image_prompt(character, "cgcine")
+        self.assertNotIn("画风：", card)
+        self.assertNotIn("反向约束（画面不要出现）：。", card)
+        self.assertIn("半身像", card)
+
+        episode = {
+            "id": "ep0002",
+            "ratio": "16:9",
+            "settings": {"styleKey": "cgcine"},
+            "cast": [],
+            "scenes": [],
+        }
+        scene = {"id": "s1", "setting": "魔女学院走廊", "videoPrompt": "中景，推近。", "characters": []}
+        keyframe = self.episodes._keyframe_prompt(episode, scene, [])
+        self.assertNotIn("画风：", keyframe)
+
+        asset = self.episodes._scene_asset_prompt(body="魔女学院走廊", style_key="cgcine")
+        self.assertIn("空镜", asset)
+        self.assertNotIn("画风：", asset)
+        self.assertNotIn("反向约束", asset)
+
+    def test_presets_resolve_by_key_label_and_inference(self):
+        # 12 = 11 个旧预设 + gag3d（3D 国漫喜剧，2026-11-28）
+        self.assertEqual(len(STYLE_PRESETS), 12)
+        self.assertEqual(DEFAULT_STYLE_KEY, "semi")
+        self.assertIn("2.5D", style_visual("semi"))
+        self.assertEqual(normalize_style_key("cel"), "cel")
+        self.assertEqual(normalize_style_key("日漫赛璐璐"), "cel")
+        self.assertEqual(normalize_style_key("2.5D 半写实"), "semi")
+        self.assertEqual(infer_style_key("半写实国漫，真人比例"), "semi")
+        self.assertEqual(infer_style_key("写实电影感，低饱和"), "realistic")
+        self.assertEqual(infer_style_key("水墨国风，宣纸质感"), "ink")
+        self.assertEqual(normalize_style_key("不存在"), DEFAULT_STYLE_KEY)
+        self.assertIn("半厚涂", style_visual("guoman"))
+        self.assertIn("赛璐璐", style_visual("cel"))
+        self.assertIn("照片写实", style_negative("guoman"))
+        self.assertIn("水墨", style_scene("ink"))
+
+    def test_analyze_stores_style_key_and_combines_extra_words(self):
+        episode = self.episodes.analyze(
+            title="雨夜站台",
+            chapter=CHAPTER,
+            target_seconds=60,
+            style="低饱和，雨夜冷光",
+            style_key="cel",
+        )
+        self.assertEqual(episode["settings"]["styleKey"], "cel")
+        self.assertIn("赛璐璐", episode["visualStyle"])
+        self.assertIn("低饱和", episode["visualStyle"])
+
+    def test_character_sheet_follows_style(self):
+        character = Character(
+            id="c0001", seq=1, name="顾青", appearance="十七岁少女，齐肩黑发",
+            style_key="guoman",
+        )
+        anime = self.episodes._character_image_prompt(character, "guoman")
+        self.assertIn("国漫半厚涂", anime)
+        self.assertNotIn("真实自然皮肤纹理", anime)
+        realistic = self.episodes._character_image_prompt(character, "realistic")
+        self.assertIn("自然皮肤纹理", realistic)
+
+    def test_scene_prompt_carries_style_and_negative(self):
+        episode = {"settings": {"styleKey": "ink"}, "visualStyle": style_visual("ink"), "cast": []}
+        scene = {"id": "s1", "prompt": "雨夜站台，顾青站在灯牌下。", "dialogue": []}
+        prompt = self.episodes._scene_prompt(episode, scene, [], lean=False)
+        self.assertIn("水墨", prompt)
+        self.assertIn("照片写实", prompt)
+        self.assertNotIn("电影级写实质感", prompt)
+
+    def test_scene_line_puts_medium_anchor_first(self):
+        """场景串必须先说媒材再说材质，否则会被读成摄影简报。"""
+        line = style_scene_line("semi")
+        self.assertTrue(line.startswith("2.5D 半写实漫剧"))
+        self.assertIn("不是实拍", line)
+        self.assertIn("浅景深", line)
+        # 锚点在前，lean 模式截 110 字也截不掉
+        self.assertLess(line.index("不是实拍"), line.index("场景"))
+        self.assertIn("不是实拍", style_visual_line("semi"))
+        # 写实/真人两档本来就要照片感，不许加锚点
+        self.assertEqual(style_anchor("realistic"), "")
+        self.assertEqual(style_anchor("photo"), "")
+        self.assertIn("水墨动画的一帧", style_scene_line("ink"))
+
+    def test_keyframe_prompt_carries_medium_anchor_and_negative(self):
+        episode = {
+            "id": "ep0002",
+            "ratio": "16:9",
+            "settings": {"styleKey": "semi"},
+            "cast": [],
+            "scenes": [],
+        }
+        scene = {
+            "id": "s1",
+            "setting": "外景·星门通道",
+            "videoPrompt": "中景，镜头缓缓推近。",
+            "characters": [],
+        }
+        prompt = self.episodes._keyframe_prompt(episode, scene, [])
+        self.assertIn("不是实拍", prompt)
+        self.assertIn("反向约束", prompt)
+        self.assertIn("手办", prompt)
+
+    def test_scene_asset_prompt_is_empty_shot_with_negative(self):
+        prompt = self.episodes._scene_asset_prompt(
+            body="悬在高空中的巨大环形通道",
+            style_key="semi",
+        )
+        self.assertIn("悬在高空中的巨大环形通道", prompt)
+        self.assertIn("不是实拍", prompt)
+        self.assertIn("空镜", prompt)
+        self.assertIn("反向约束", prompt)
+        # 负向里必须点名「实拍 / 手办」，不然模型兜底成实景板或手游建模
+        self.assertIn("实拍", prompt.split("反向约束")[-1])
+        self.assertIn("手办", prompt.split("反向约束")[-1])
+
+    def test_character_card_style_lock_roundtrip(self):
+        created = self.library.create_character(
+            {"name": "顾青", "appearance": "十七岁少女", "styleKey": "korean"}
+        )
+        self.assertEqual(created.get("styleKey"), "korean")
+        stored = self.library.get_character(created["id"])
+        self.assertEqual(stored.style_key, "korean")
+        self.library.update_character(created["id"], {"styleKey": "cel"})
+        self.assertEqual(self.library.get_character(created["id"]).style_key, "cel")
+
+    def test_season_context_carries_style(self):
+        season = {
+            "id": "se0001",
+            "title": "测试季",
+            "styleKey": "retro",
+            "bible": {"tone": {"visual": "旧纸色"}, "castRoster": [], "props": []},
+        }
+        context = SeasonService._season_context(season)
+        self.assertEqual(context["styleKey"], "retro")
+        self.assertIn("连环画", context["style"])
+        self.assertEqual(context["style"], style_visual("retro"))
+
+
+def _image_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (8, 8), (30, 30, 30)).save(buffer, "JPEG")
+    return buffer.getvalue()
+
+
+class StyleLookTests(unittest.TestCase):
+    """A card may hold several per-style 定妆; the pipeline must pick the right one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="darkroom-style-look-")
+        self.config = Config(Path(self.tmp.name) / "vault")
+        self.library = Library(self.config)
+        self.episodes = EpisodeService(self.config, self.library)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add_image(self, style_key: str, title: str) -> dict:
+        return self.library.add_image_bytes(
+            _image_bytes(), title=title, source="seedream", style_key=style_key
+        )
+
+    def test_reference_image_selects_matching_style(self):
+        realistic = self.add_image("realistic", "写实定妆")
+        cel = self.add_image("cel", "赛璐璐定妆")
+        created = self.library.create_character(
+            {
+                "name": "顾青",
+                "appearance": "十七岁少女",
+                "styleKey": "realistic",
+                "imageIds": [realistic["id"], cel["id"]],
+            }
+        )
+        character = self.library.get_character(created["id"])
+        self.assertIsNotNone(character)
+        self.assertEqual(self.episodes._reference_image(character, "cel")[0], cel["id"])
+        self.assertEqual(self.episodes._reference_image(character, "realistic")[0], realistic["id"])
+        self.assertIsNone(self.episodes._reference_image(character, "ink"))
+
+    def test_legacy_untagged_image_only_matches_card_style(self):
+        legacy = self.add_image("", "旧参考图")
+        created = self.library.create_character(
+            {
+                "name": "顾青",
+                "appearance": "十七岁少女",
+                "styleKey": "realistic",
+                "imageIds": [legacy["id"]],
+            }
+        )
+        character = self.library.get_character(created["id"])
+        self.assertIsNone(self.episodes._reference_image(character, "semi"))
+        self.assertEqual(self.episodes._reference_image(character, "realistic")[0], legacy["id"])
+
+    def test_restyle_tags_legacy_images_with_old_style(self):
+        legacy = self.add_image("", "旧参考图")
+        created = self.library.create_character(
+            {
+                "name": "顾青",
+                "appearance": "十七岁少女",
+                "styleKey": "realistic",
+                "imageIds": [legacy["id"]],
+            }
+        )
+        tagged = self.library.tag_character_untagged_images(created["id"], "realistic")
+        self.assertEqual(tagged, 1)
+        image = self.library.get_image(legacy["id"])
+        self.assertEqual(image.style_key, "realistic")
+        character = self.library.get_character(created["id"])
+        self.assertIsNone(self.episodes._reference_image(character, "semi"))
+        self.assertEqual(self.episodes._reference_image(character, "realistic")[0], legacy["id"])
+
+    def test_style_switch_marks_cast_stale_and_blocks_video(self):
+        image = self.add_image("realistic", "写实定妆")
+        created = self.library.create_character(
+            {
+                "name": "顾青",
+                "appearance": "十七岁少女",
+                "styleKey": "realistic",
+                "imageIds": [image["id"]],
+            }
+        )
+        episode = {
+            "id": "ep0001",
+            "settings": {"styleKey": "realistic"},
+            "visualStyle": style_visual("realistic"),
+            "cast": [
+                {
+                    "name": "顾青",
+                    "characterId": created["id"],
+                    "referenceImageId": image["id"],
+                    "styleKey": "realistic",
+                    "status": "ready",
+                }
+            ],
+            "scenes": [
+                {
+                    "id": "s1",
+                    "selected": True,
+                    "duration": 5,
+                    "lineType": "visual",
+                    "characters": ["顾青"],
+                    "status": "draft",
+                }
+            ],
+        }
+        self.assertFalse(self.episodes._public(episode)["cast"][0]["styleStale"])
+
+        episode["settings"]["styleKey"] = "semi"
+        episode["visualStyle"] = style_visual("semi")
+        self.assertTrue(self.episodes._auto_link_cast(episode))
+        self.assertEqual(episode["cast"][0]["status"], "draft")
+        self.assertEqual(episode["cast"][0]["referenceImageId"], image["id"])
+        public = self.episodes._public(episode)
+        self.assertTrue(public["cast"][0]["styleStale"])
+        report = self.episodes.validate_scenes(episode)
+        self.assertIn(
+            "style_mismatch",
+            {item["code"] for item in report["issues"] if item["level"] == "error"},
+        )
+
+    def test_style_words_are_stripped_from_appearance_prompt(self):
+        self.assertEqual(
+            strip_style_words("十八岁，写实电影感皮肤质感，黑色短发"),
+            "十八岁，皮肤质感，黑色短发",
+        )
+        self.assertEqual(style_words_in("写实电影感，皮肤质感"), ["写实电影感"])
+        self.assertEqual(style_conflict_words("写实电影感皮肤", "semi"), ["写实电影感"])
+        self.assertEqual(style_conflict_words("写实电影感皮肤", "realistic"), [])
+        character = Character(
+            id="c0001",
+            seq=1,
+            name="顾青",
+            appearance="十八岁，写实电影感皮肤质感，黑色短发",
+            style_key="cel",
+        )
+        prompt = self.episodes._character_image_prompt(character, "cel")
+        self.assertIn("赛璐璐", prompt)
+        self.assertIn("反向约束", prompt)
+        self.assertIn("黑色短发", prompt)
+        self.assertNotIn("写实电影感", prompt)
+
+    def test_style_options_expose_character_and_negative(self):
+        options = {item["key"]: item for item in style_options()}
+        self.assertTrue(options["cel"]["character"])
+        self.assertTrue(options["cel"]["negative"])
+        self.assertIn("照片写实", options["cel"]["negative"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,50 @@
+# ---- 本地数据与密钥（绝不入库）----
+vault/
+.secrets.json
+*.secrets.json
+.env
+.env.*
+!.env.example
+
+# ---- 构建、打包与安装包 ----
+build/
+dist/
+dist_pack/
+release/
+*.exe
+*.msi
+*.bin
+*.spec
+
+# ---- 备份与临时 ----
+backups/
+.tmp/
+.tmp-*/
+_work/
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- 作品库（私用素材与成片，不入公开仓库）----
+works/
+
+# ---- 内部交接与工作区说明 ----
+目录说明.md
+docs/交接_拆节拍流程讨论.md
+
+# ---- 流水线：只保留代码与配置，生成物不入库 ----
+产线/**/out/
+产线/**/work/
+产线/**/*.mp4
+产线/**/*.m4a
+产线/**/*.wav
+产线/**/*.mp3
+产线/**/*.jpg
+产线/**/*.png
+产线/**/*.bak
+*.log
+
+# ---- UI 测试与截图产物 ----
+ui-shots*/
+ui-flow-shots*/
+screenshot-*.png

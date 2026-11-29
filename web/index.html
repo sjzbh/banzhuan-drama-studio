@@ -1,0 +1,930 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>板砖漫剧工坊 · 提示词与影像工作台</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261129-wardrobe3">
+</head>
+<body>
+  <div class="page-grain" aria-hidden="true"></div>
+  <div class="app-shell" id="app-shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="板砖漫剧工坊首页">
+        <span class="brand-aperture" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-type">
+          <strong>板砖漫剧工坊</strong>
+          <small>BANZHUAN DRAMA STUDIO <em>/</em> LOCAL 04</small>
+        </span>
+      </a>
+
+      <nav class="view-nav" aria-label="主要视图">
+        <button type="button" class="view-tab is-active" data-view="library">
+          <span class="tab-index">01</span><span>资产库</span>
+        </button>
+        <button type="button" class="view-tab" data-view="film">
+          <span class="tab-index">02</span><span>漫剧流水线</span>
+        </button>
+      </nav>
+
+      <div class="topbar-tools">
+        <div class="library-pulse" title="本地档案状态">
+          <span class="pulse-dot" id="pulse-dot"></span>
+          <span class="pulse-label">LOCAL ARCHIVE</span>
+          <span class="profile-badge" id="profile-badge">LOCAL</span>
+          <b id="global-count">—</b>
+        </div>
+        <button type="button" class="button button-ghost" id="style-bible-btn" title="Style Bible：风格板、色板、负面库、LUT">风格</button>
+        <button type="button" class="button button-ghost" id="registry-btn" title="资产注册表：来源、许可、版本、关系">注册表</button>
+        <button type="button" class="icon-button" id="settings-btn" aria-label="设置" title="设置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.09A1.7 1.7 0 0 0 9 19.36a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.09A1.7 1.7 0 0 0 4.64 9a1.7 1.7 0 0 0-.34-1.88L4.24 7.06 7.07 4.23l.06.06A1.7 1.7 0 0 0 9 4.63a1.7 1.7 0 0 0 1.03-1.56V3h4v.09A1.7 1.7 0 0 0 15 4.64a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06.06A1.7 1.7 0 0 0 19.37 9a1.7 1.7 0 0 0 1.56 1.03H21v4h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+        </button>
+        <button type="button" class="button button-accent new-button" id="new-prompt-btn">
+          <span>新提示词</span><kbd>N</kbd>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-stage">
+      <nav class="library-nav" id="library-nav" aria-label="资产库分区" hidden>
+        <button type="button" class="library-tab is-active" data-library-tab="desk">检索台</button>
+        <button type="button" class="library-tab" data-library-tab="archive">图片库</button>
+        <button type="button" class="library-tab" data-library-tab="videos">影像库</button>
+        <button type="button" class="library-tab" data-library-tab="cast">人物卡</button>
+        <button type="button" class="library-tab" data-library-tab="source">原著文字库</button>
+        <button type="button" class="library-tab" data-library-tab="assets">资产卡</button>
+      </nav>
+      <!-- ============================ WORKBENCH ============================ -->
+      <section class="view view-desk is-active" id="view-desk" data-view-panel="desk">
+        <aside class="panel facets-panel desk-facets" id="desk-facets" aria-label="档案分类筛选">
+          <div class="panel-heading facets-heading">
+            <div>
+              <p class="eyebrow">INDEX <span class="eyebrow-slash">/</span> 01</p>
+              <h2>档案索引</h2>
+            </div>
+            <button type="button" class="panel-close" id="desk-facets-close" aria-label="关闭筛选">×</button>
+          </div>
+          <div class="facets-scroll">
+            <div class="quick-filters" data-filter-scope="desk">
+              <button type="button" class="quick-filter is-active" data-quick="all">全部档案 <span>01</span></button>
+              <button type="button" class="quick-filter" data-quick="favorite">收藏夹 <span>☆</span></button>
+              <button type="button" class="quick-filter" data-quick="image">已有影像 <span>◎</span></button>
+            </div>
+            <div class="facet-groups" id="desk-facet-groups"><div class="skeleton-lines"></div></div>
+            <div class="facets-note">
+              <p>分类来自本地词典，可自由生长。</p>
+              <button type="button" class="text-link" data-go-view="taxonomy">编辑分类词典 <span>↗</span></button>
+            </div>
+          </div>
+        </aside>
+        <div class="filter-backdrop" data-close-facets="desk" hidden></div>
+
+        <section class="panel results-panel" aria-label="检索结果">
+          <header class="search-header">
+            <div class="library-search-box">
+              <input type="search" id="library-search" placeholder="搜全库：人物卡、资产、图片、影像、原著、提示词…" autocomplete="off" aria-label="检索资产库">
+              <span class="library-search-meta" id="library-search-meta"></span>
+            </div>
+            <div class="library-results" id="library-results" hidden></div>
+            <div class="search-kicker-row">
+              <p class="eyebrow">QUICK FIND <span class="eyebrow-slash">/</span> 快速检索</p>
+              <span class="retrieval-chip" id="desk-retrieval">BM25 + VECTOR</span>
+            </div>
+            <div class="search-field">
+              <span class="search-glyph" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg>
+              </span>
+              <input type="search" id="desk-search" placeholder="雨夜 · 女性青年 · 霓虹" autocomplete="off" aria-label="快速检索提示词">
+              <button type="button" class="search-clear" id="desk-search-clear" aria-label="清空搜索" hidden>×</button>
+              <kbd class="search-shortcut">/</kbd>
+            </div>
+            <div class="search-meta-row">
+              <p><b id="desk-result-count">—</b> 条结果 <span class="meta-sep">·</span> <span id="desk-result-time">等待索引</span></p>
+              <div class="meta-tools">
+                <button type="button" class="filter-open" id="desk-facets-open">筛选 <span>≡</span></button>
+                <label class="select-wrap">
+                  <span class="sr-only">排序</span>
+                  <select id="desk-sort">
+                    <option value="relevance">相关度</option>
+                    <option value="newest">最新创建</option>
+                    <option value="updated">最近修改</option>
+                    <option value="oldest">按序号</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="active-filter-strip" id="desk-active-filters"></div>
+          </header>
+          <div class="result-list" id="desk-results" role="listbox" aria-label="提示词搜索结果">
+            <div class="loading-panel"><span class="spinner"></span><p>正在为索引显影…</p></div>
+          </div>
+          <footer class="retrieval-footer">
+            <span class="signal-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+            <span>本地混合检索 · 无请求离开这台电脑</span>
+            <span class="retrieval-version" id="index-version">INDEX —</span>
+          </footer>
+        </section>
+
+        <article class="panel editor-panel" id="editor-panel" aria-label="提示词编辑台">
+          <div class="editor-empty" id="editor-empty">
+            <div class="empty-aperture" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <p class="eyebrow">PROMPT SHEET <span class="eyebrow-slash">/</span> 等待显影</p>
+            <h2>从左侧选一条<br>喜欢的提示词</h2>
+            <p>在中间这张纸上修改，按 <kbd>⌘</kbd><kbd>S</kbd> 保存。也可以新建一张空白的。</p>
+            <button type="button" class="button button-ghost" id="empty-new-btn">＋ 新建提示词</button>
+          </div>
+          <div class="editor-content" id="editor-content" hidden>
+            <header class="editor-top">
+              <div class="editor-ident">
+                <span class="eyebrow">PROMPT SHEET</span>
+                <span class="serial-tag" id="ed-seq">No. 0000</span>
+              </div>
+              <div class="editor-tools">
+                <button type="button" class="icon-button small" id="btn-fav" aria-label="收藏提示词" title="收藏">
+                  <span class="heart">♡</span>
+                </button>
+                <button type="button" class="icon-button small" id="btn-copy" aria-label="复制提示词" title="复制提示词">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="12" rx="1.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v10A1.5 1.5 0 0 0 5.5 17H8"/></svg>
+                </button>
+                <button type="button" class="icon-button small danger-hover" id="btn-delete" aria-label="删除提示词" title="删除">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5"/></svg>
+                </button>
+              </div>
+            </header>
+
+            <div class="title-editor">
+              <span class="ghost-serial" id="ed-serial">01</span>
+              <div class="title-input-wrap">
+                <label class="sr-only" for="ed-title">提示词标题</label>
+                <input id="ed-title" class="title-input" type="text" maxlength="120" placeholder="给这条提示词一个名字">
+                <p class="title-meta"><span id="ed-source">示例库</span><span>·</span><span id="ed-updated">从未修改</span></p>
+              </div>
+            </div>
+
+            <div class="category-row">
+              <span class="mini-label">CLASSIFICATION</span>
+              <div class="category-chips" id="ed-categories"></div>
+              <button type="button" class="add-chip" id="btn-add-category">＋ 分类</button>
+            </div>
+            <div class="editor-character-row" id="ed-characters" hidden></div>
+
+            <div class="prompt-sheet">
+              <div class="sheet-ruler" aria-hidden="true"><span>01</span><span>02</span><span>03</span><span>04</span><span>05</span><span>06</span><span>07</span><span>08</span><span>09</span><span>10</span></div>
+              <div class="sheet-heading">
+                <span>PROMPT / 提示词</span>
+                <span id="ed-language">CN / EN MIXED</span>
+              </div>
+              <label class="sr-only" for="ed-prompt">提示词正文</label>
+              <textarea id="ed-prompt" class="prompt-textarea" spellcheck="false" placeholder="从主体、动作、环境、镜头、光线、材质开始写…"></textarea>
+              <div class="sheet-footer">
+                <span id="ed-charcount">0 字</span>
+                <span class="sheet-dot">·</span>
+                <span id="ed-tokencount">≈ 0 tokens</span>
+                <span class="sheet-hint">可直接编辑，自动保存会替你留住修改</span>
+              </div>
+            </div>
+
+            <div class="under-sheet">
+              <details class="extra-details" id="ed-extra">
+                <summary>
+                  <span>反向提示词与拍摄备注</span>
+                  <span class="details-indicator">＋</span>
+                </summary>
+                <div class="extra-fields">
+                  <label>
+                    <span class="mini-label">NEGATIVE / 反向提示词</span>
+                    <textarea id="ed-negative" rows="3" spellcheck="false" placeholder="画面里不要出现的内容"></textarea>
+                  </label>
+                  <label>
+                    <span class="mini-label">NOTES / 备注</span>
+                    <textarea id="ed-notes" rows="2" spellcheck="false" placeholder="画幅建议、模型偏好、踩坑记录"></textarea>
+                  </label>
+                </div>
+              </details>
+
+              <div class="tag-editor">
+                <span class="mini-label">TAGS</span>
+                <div class="tag-list" id="ed-tags"></div>
+                <label class="tag-input-wrap">
+                  <span class="sr-only">添加标签</span>
+                  <input type="text" id="ed-tag-input" placeholder="＋ 标签，回车确认" maxlength="40">
+                </label>
+              </div>
+            </div>
+
+            <footer class="editor-footer">
+              <div class="save-state" id="save-state"><span class="save-dot"></span><span>选择一条提示词</span></div>
+              <div class="editor-footer-actions">
+                <button type="button" class="text-button" id="btn-rag"><span class="rag-spark">✳</span> RAG 参考 <span class="arrow">↗</span></button>
+                <button type="button" class="button button-paper" id="btn-save">保存 <kbd>⌘S</kbd></button>
+              </div>
+            </footer>
+
+            <section class="rag-drawer" id="rag-drawer" hidden aria-label="检索增强参考">
+              <div class="rag-heading">
+                <div>
+                  <p class="eyebrow">REFERENCE PACK <span class="eyebrow-slash">/</span> RAG</p>
+                  <h3>同一卷底片上的邻近画面</h3>
+                </div>
+                <button type="button" class="panel-close" id="rag-close" aria-label="关闭参考">×</button>
+              </div>
+              <div class="rag-list" id="rag-list"><div class="inline-loading">正在从本地索引取回参考…</div></div>
+            </section>
+          </div>
+        </article>
+
+        <aside class="panel exposure-panel" aria-label="出图与视频工作区">
+          <div class="panel-heading exposure-heading">
+            <div>
+              <p class="eyebrow">EXPOSURE <span class="eyebrow-slash">/</span> 出图台</p>
+              <h2>让它显影</h2>
+            </div>
+            <span class="provider-state" id="provider-state" title="API 配置状态"><span class="provider-dot"></span><span>ARK</span></span>
+          </div>
+          <div class="exposure-scroll">
+            <div class="exposure-frame" id="exposure-frame">
+              <div class="frame-corner tl"></div><div class="frame-corner tr"></div>
+              <div class="frame-corner bl"></div><div class="frame-corner br"></div>
+              <div class="exposure-media" id="exposure-media">
+                <div class="exposure-empty">
+                  <span class="empty-lens" aria-hidden="true"></span>
+                  <p>尚未曝光</p>
+                  <small>生成之后，影像会归档在这里</small>
+                </div>
+              </div>
+              <div class="exposure-caption" id="exposure-caption"></div>
+            </div>
+
+            <div class="linked-section">
+              <div class="section-line">
+                <span class="mini-label">LINKED FRAMES / 关联影像</span>
+                <div class="section-actions">
+                  <span id="linked-count">0</span>
+                  <button type="button" class="text-link" id="btn-upload-image">上传</button>
+                </div>
+              </div>
+              <div class="mini-strip" id="linked-images"><p class="mini-empty">还没有关联影像</p></div>
+            </div>
+
+            <div class="ref-section">
+              <div class="section-line">
+                <span class="mini-label">REFERENCE / 参考图（图生图）</span>
+                <div class="section-actions">
+                  <span id="gen-ref-count">0</span>
+                  <button type="button" class="text-link" id="btn-gen-ref-clear">清空</button>
+                </div>
+              </div>
+              <div class="ref-strip" id="gen-ref-strip"><p class="mini-empty">从关联影像里点选，作为身份与画风参考</p></div>
+            </div>
+
+            <div class="generation-controls">
+              <label class="field">
+                <span class="mini-label">MODEL</span>
+                <span class="select-wrap full"><select id="gen-model"></select></span>
+              </label>
+              <label class="field">
+                <span class="mini-label">CANVAS</span>
+                <span class="select-wrap full"><select id="gen-size">
+                  <option value="2048x2048">1:1 · 2048</option>
+                  <option value="1728x2304">3:4 · 1728 × 2304</option>
+                  <option value="2304x1728">4:3 · 2304 × 1728</option>
+                  <option value="2560x1440">16:9 · 2560 × 1440</option>
+                  <option value="1440x2560">9:16 · 1440 × 2560</option>
+                  <option value="2K">2K · 自动</option>
+                  <option value="4K">4K · 自动</option>
+                </select></span>
+              </label>
+            </div>
+            <label class="check-line"><input type="checkbox" id="gen-watermark"> <span>添加“AI 生成”水印</span></label>
+
+            <button type="button" class="expose-button" id="btn-generate">
+              <span class="expose-index">→</span>
+              <span class="expose-label"><b>生成影像</b><small>SEEDREAM / ARK</small></span>
+              <span class="expose-arrow">↗</span>
+            </button>
+            <div class="gen-status" id="gen-status" role="status" aria-live="polite"></div>
+
+            <div class="motion-section">
+              <div class="motion-head">
+                <p class="eyebrow">MOTION PICTURE <span class="eyebrow-slash">/</span> 动起来</p>
+                <span class="motion-mark">SEEDANCE</span>
+              </div>
+              <p>选一帧影像作为首帧，把提示词送进 Seedance，生成 5–10 秒片段。</p>
+              <button type="button" class="button button-outline full-width" id="btn-seedance" disabled>用首帧生成视频 <span>↗</span></button>
+            </div>
+
+            <div class="exposure-footnote">
+              <span>密钥仅保存在本机服务端</span>
+              <button type="button" class="text-link" id="open-settings-inline">接口设置</button>
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <!-- ============================ IMAGE ARCHIVE ============================ -->
+      <section class="view view-archive" id="view-archive" data-view-panel="archive">
+        <aside class="panel facets-panel archive-facets" id="archive-facets" aria-label="影像分类筛选">
+          <div class="panel-heading facets-heading">
+            <div>
+              <p class="eyebrow">IMAGE INDEX <span class="eyebrow-slash">/</span> 02</p>
+              <h2>影像索引</h2>
+            </div>
+            <button type="button" class="panel-close" id="archive-facets-close" aria-label="关闭筛选">×</button>
+          </div>
+          <div class="facets-scroll">
+            <div class="quick-filters" data-filter-scope="archive">
+              <button type="button" class="quick-filter is-active" data-quick="all">全部影像 <span>◎</span></button>
+              <button type="button" class="quick-filter" data-quick="favorite">收藏影像 <span>☆</span></button>
+              <button type="button" class="quick-filter" data-quick="video">含视频 <span>▷</span></button>
+            </div>
+            <div class="facet-groups" id="archive-facet-groups"><div class="skeleton-lines"></div></div>
+            <div class="facets-note">
+              <p>影像与提示词共享一套分类坐标。</p>
+              <button type="button" class="text-link" data-go-view="taxonomy">编辑分类词典 <span>↗</span></button>
+            </div>
+          </div>
+        </aside>
+        <div class="filter-backdrop" data-close-facets="archive" hidden></div>
+
+        <section class="panel archive-main" aria-label="图片库">
+          <header class="archive-header">
+            <div class="archive-title-line">
+              <div>
+                <p class="eyebrow">IMAGE LIBRARY <span class="eyebrow-slash">/</span> 全部图片</p>
+                <h1>图片库</h1>
+              </div>
+              <div class="archive-head-actions">
+                <button type="button" class="button button-ghost" id="btn-upload-archive">＋ 上传影像</button>
+                <button type="button" class="filter-open" id="archive-facets-open">筛选 <span>≡</span></button>
+              </div>
+            </div>
+            <div class="archive-search-row">
+              <div class="search-field compact">
+                <span class="search-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg>
+                </span>
+                <input type="search" id="archive-search" placeholder="在影像与关联提示词中搜索" autocomplete="off" aria-label="搜索影像">
+                <button type="button" class="search-clear" id="archive-search-clear" aria-label="清空影像搜索" hidden>×</button>
+              </div>
+              <label class="select-wrap">
+                <span class="sr-only">影像排序</span>
+                <select id="archive-sort">
+                  <option value="relevance">相关度</option>
+                  <option value="newest" selected>最新入库</option>
+                  <option value="oldest">最早入库</option>
+                </select>
+              </label>
+              <p class="archive-count"><b id="archive-count">—</b> 帧 <span id="archive-time"></span></p>
+            </div>
+            <div class="active-filter-strip" id="archive-active-filters"></div>
+          </header>
+          <div class="contact-grid" id="archive-grid">
+            <div class="loading-panel"><span class="spinner"></span><p>正在打开片盒…</p></div>
+          </div>
+          <footer class="retrieval-footer">
+            <span>CLICK A FRAME TO INSPECT <span class="dot-sep">·</span> 影像与提示词一起工作</span>
+            <span class="retrieval-version" id="archive-total">—</span>
+          </footer>
+        </section>
+
+        <aside class="panel archive-detail" id="archive-detail" aria-label="影像详情">
+          <div class="detail-empty">
+            <span class="detail-mark">▣</span>
+            <p class="eyebrow">FRAME INSPECTOR</p>
+            <h2>选一帧影像</h2>
+            <p>查看关联提示词、画幅与来源。也可以直接以它为首帧生成视频。</p>
+          </div>
+        </aside>
+      </section>
+
+      <!-- ============================ TAXONOMY ============================ -->
+      <section class="view view-videos" id="view-videos" data-view-panel="videos">
+        <section class="panel video-library">
+          <header class="film-board-head">
+            <div>
+              <p class="eyebrow">VIDEO LIBRARY <span class="eyebrow-slash">/</span> 影像库</p>
+              <h2>成片与分镜视频</h2>
+              <p>角色场景视频、分镜片段与合成成片都在这里；图片仍归图片库，人物卡独立分类。</p>
+            </div>
+            <div class="film-board-actions">
+              <span class="film-status-badge" id="video-count">—</span>
+            </div>
+          </header>
+          <div class="video-library-scroll">
+            <div class="video-library-grid" id="video-grid"><div class="film-empty"><span class="empty-glyph">▷</span><p class="eyebrow">NO VIDEO YET</p><h3>还没有影像</h3><p>在人物卡生成场景视频，或在漫剧流水线合成成片后，会出现在这里。</p></div></div>
+          </div>
+        </section>
+      </section>
+
+      <section class="view view-taxonomy" id="view-taxonomy" data-view-panel="taxonomy">
+        <div class="taxonomy-page">
+          <header class="taxonomy-hero">
+            <div class="taxonomy-hero-copy">
+              <p class="eyebrow">SYSTEM <span class="eyebrow-slash">/</span> 03 <span class="eyebrow-slash">/</span> TAXONOMY</p>
+              <h1>分类不是格子，<br><em>是可生长的坐标。</em></h1>
+              <p class="hero-lede">人群、画风、镜头、光线、情绪……一条提示词可以同时落在多个维度里。新增维度会立刻出现在检索台的筛选中，不需要改代码。</p>
+              <div class="hero-actions">
+                <button type="button" class="button button-accent" id="btn-add-dimension">＋ 新增分类维度</button>
+                <button type="button" class="text-button" id="btn-reindex">重建检索索引 <span>↻</span></button>
+              </div>
+            </div>
+            <div class="taxonomy-hero-stats">
+              <div class="huge-stat"><span id="taxonomy-prompt-count">—</span><small>PROMPTS</small></div>
+              <div class="stat-pair">
+                <div><b id="taxonomy-dimension-count">—</b><span>维度</span></div>
+                <div><b id="taxonomy-value-count">—</b><span>分类值</span></div>
+                <div><b id="taxonomy-image-count">—</b><span>影像</span></div>
+              </div>
+              <p class="hero-note">“少女”与“女性青年”可以并存——分类是描述，不是牢笼。</p>
+            </div>
+          </header>
+
+          <div class="taxonomy-layout">
+            <div class="taxonomy-main">
+              <div class="taxonomy-section-head">
+                <div>
+                  <p class="eyebrow">DIMENSIONS <span class="eyebrow-slash">/</span> 分类维度</p>
+                  <h2>现有坐标</h2>
+                </div>
+                <span class="section-note">悬停卡片，补充分类值</span>
+              </div>
+              <div class="taxonomy-grid" id="taxonomy-grid"></div>
+            </div>
+
+            <aside class="storage-panel">
+              <div class="storage-head">
+                <p class="eyebrow">STORAGE <span class="eyebrow-slash">/</span> 本地文件</p>
+                <span class="storage-light" aria-hidden="true"></span>
+              </div>
+              <h3>一切都在磁盘上</h3>
+              <p>提示词是可手改的 <code>.md</code>，影像与元数据在编号文件夹中。删掉缓存也不会丢内容。</p>
+              <div class="storage-path"><code id="vault-path">—</code><button type="button" class="icon-button small" id="btn-copy-path" aria-label="复制数据路径" title="复制路径">⧉</button></div>
+              <dl class="storage-list">
+                <div><dt>PROMPTS</dt><dd><span id="storage-prompts">—</span> 个 .md</dd></div>
+                <div><dt>CHARACTERS</dt><dd><span id="storage-characters">—</span> 张人物卡</dd></div>
+                <div><dt>IMAGES</dt><dd><span id="storage-images">—</span> 张图</dd></div>
+                <div><dt>VIDEOS</dt><dd><span id="storage-videos">—</span> 段视频</dd></div>
+                <div><dt>RETRIEVAL</dt><dd>BM25 + 字符向量</dd></div>
+                <div><dt>API KEY</dt><dd id="storage-key">未配置</dd></div>
+              </dl>
+              <div class="storage-actions">
+                <button type="button" class="button button-ghost full-width" id="settings-from-taxonomy">接口与密钥设置</button>
+                <a class="text-link" href="/api" target="_blank" rel="noreferrer">查看本地 API 索引 <span>↗</span></a>
+              </div>
+              <p class="storage-footnote">数据目录默认在项目下的 <code>vault/</code>。也可以直接编辑 <code>taxonomy.json</code>，刷新后会重新索引。</p>
+            </aside>
+          </div>
+
+          <footer class="taxonomy-footer">
+            <span>BANZHUAN DRAMA STUDIO / LOCAL-FIRST</span>
+            <span>文字可以失败，分类不必。</span>
+          </footer>
+        </div>
+      </section>
+
+      <!-- ============================ CHARACTER CARDS ============================ -->
+      <section class="view view-cast" id="view-cast" data-view-panel="cast">
+        <section class="panel cast-main" aria-label="人物卡档案">
+          <header class="cast-header">
+            <div class="cast-title-line">
+              <div>
+                <p class="eyebrow">CAST <span class="eyebrow-slash">/</span> 04 <span class="eyebrow-slash">/</span> CHARACTER CARDS</p>
+                <h1>人物卡</h1>
+              </div>
+              <button type="button" class="button button-accent" id="cast-new">＋ 新建人物卡</button>
+              <button type="button" class="button button-ghost" id="cast-template">＋ 从模板建卡</button>
+            </div>
+            <p class="cast-lede">把同一个人的脸、衣服、说话方式和世界留在这里。参考图只负责锁定身份，剧情画面由新场景提示词决定——不把人物图当首帧。</p>
+            <div class="cast-toolbar">
+              <div class="search-field compact">
+                <span class="search-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg>
+                </span>
+                <input type="search" id="cast-search" placeholder="搜名字、标签、外观、背景…" autocomplete="off" aria-label="搜索人物卡">
+                <button type="button" class="search-clear" id="cast-search-clear" aria-label="清空人物卡搜索" hidden>×</button>
+              </div>
+              <p class="cast-count"><b id="cast-count">—</b> 张人物卡</p>
+            </div>
+            <div class="cast-people-filter" id="cast-people-filter"></div>
+          </header>
+          <div class="cast-grid" id="cast-grid">
+            <div class="loading-panel"><span class="spinner"></span><p>正在翻阅人物档案…</p></div>
+          </div>
+          <footer class="retrieval-footer">
+            <span>CASTING FILE <span class="dot-sep">·</span> 人物卡是描述，不是限制</span>
+            <span class="retrieval-version" id="cast-index-version">CHARACTER INDEX —</span>
+          </footer>
+        </section>
+
+        <aside class="panel cast-detail" id="cast-detail" aria-label="人物卡编辑">
+          <div class="detail-empty">
+            <span class="detail-mark">◒</span>
+            <p class="eyebrow">CHARACTER INSPECTOR</p>
+            <h2>选一个人物</h2>
+            <p>姓名、外貌、服装、表演方式与参考图会一起保存在本地。也可以从这里直接生成一条角色提示词。</p>
+          </div>
+        </aside>
+      </section>
+
+      <!-- ============================ EPISODE PIPELINE ============================ -->
+      <section class="view view-film view-assets" id="view-assets" data-view-panel="assets">
+        <aside class="panel film-script">
+          <div class="film-script-scroll">
+            <header class="film-hero">
+              <p class="eyebrow">ASSET WAREHOUSE <span class="eyebrow-slash">/</span> 05</p>
+              <h1>脸、发、衣、物<br><em>都编成号</em></h1>
+              <p class="film-hero-copy">把脸型、发型、体型、服装、色板和道具做成可复用的资产卡。人物卡只挂编号，出图和分镜时自动展开成同一段描述——跨集、跨季、跨画风都不再靠手抄。</p>
+            </header>
+            <div class="film-form">
+              <label class="film-field"><span>SEARCH / 检索</span><input id="asset-search" maxlength="60" placeholder="搜编号、名称、参数，如 FACE-0001 / 瓜子脸"></label>
+              <div class="asset-cats" id="asset-cats"></div>
+              <button type="button" class="film-analyze-button" id="asset-new"><span class="expose-index">＋</span><span class="expose-label"><b>新建资产卡</b><small>编号自动生成 / 人物卡可引用</small></span><span class="expose-arrow">↗</span></button>
+            </div>
+            <div class="film-history-wrap">
+              <div class="film-section-head"><span class="mini-label">ASSETS / 资产</span><span class="film-section-count" id="asset-count">—</span></div>
+              <div class="asset-list" id="asset-list"><p class="film-history-empty">还没有资产卡。</p></div>
+            </div>
+          </div>
+        </aside>
+        <section class="panel film-board">
+          <header class="film-board-head">
+            <div>
+              <p class="eyebrow">ASSET SHEET <span class="eyebrow-slash">/</span> 资产卡</p>
+              <h2 id="asset-board-title">选一个资产</h2>
+              <p id="asset-board-summary">资产按类别顺序编号；人物卡挂上编号后，参考图和分镜会引用同一段描述。</p>
+            </div>
+            <div class="film-board-actions">
+              <span class="film-status-badge" id="asset-code-badge">EMPTY</span>
+              <button type="button" class="button button-ghost" id="asset-mode-edit">资产编辑</button>
+              <button type="button" class="button button-ghost" id="asset-mode-work">人物工作台</button>
+              <button type="button" class="button button-ghost" id="asset-copy" disabled>复制编号</button>
+              <button type="button" class="button button-ghost" id="asset-delete" disabled>删除</button>
+            </div>
+          </header>
+          <div class="source-board-scroll" id="asset-detail">
+            <div class="film-empty"><span class="empty-glyph">⌗</span><p class="eyebrow">FACE · HAIR · BODY · COST · PAL · PROP</p><h3>先建一张资产卡</h3><p>脸型定骨相，发型定识别度，服装和色板定季风，道具定跨集记忆点。编号一旦被人物卡引用，就别随便删。</p></div>
+          </div>
+        </section>
+      </section>
+
+      <section class="view view-film view-source" id="view-source" data-view-panel="source">
+        <aside class="panel film-script source-side">
+          <div class="film-script-scroll">
+            <header class="film-hero">
+              <p class="eyebrow">SOURCE SCAN <span class="eyebrow-slash">/</span> 06</p>
+              <h1>先读原著<br><em>再定一季</em></h1>
+              <p class="film-hero-copy">整季章节拖进来，先出章卡、弧卡和季书：人物造型、贯穿道具、揭示节奏、分集表。确认后再按集建剧集，进入原来的节拍—分镜—成片流水线。</p>
+            </header>
+            <div class="film-form">
+              <label class="film-field"><span>SEASON TITLE / 季名</span><input id="source-title" maxlength="80" placeholder="例如：仙路余烬·第一季"></label>
+              <div class="film-dropzone" id="source-dropzone" role="button" tabindex="0" aria-label="拖入整季章节文件">
+                <input type="file" id="source-file-input" accept=".txt,.text,.md,.markdown,.docx,.docm,.odt,.rtf,.html,.htm,.pdf,.doc" multiple hidden>
+                <span class="film-drop-icon">⇩</span>
+                <span class="film-drop-copy"><strong>拖入整季章节文件</strong><small>一章一个文件，按文件名排序<br>TXT · DOCX · MD · ODT · RTF · HTML · PDF</small></span>
+                <span class="film-drop-status" id="source-drop-status"></span>
+              </div>
+              <div class="source-file-list" id="source-files"></div>
+              <label class="film-field"><span>STYLE / 画风预设</span><select id="source-style-key"></select></label>
+              <label class="film-checkbox-line" title="季级默认：新拆出的分集自动继承。喜剧变形是能力，默认关闭。"><input type="checkbox" id="source-gag-option"> <span>本季分集默认开启喜剧变形能力 / GAG</span></label>
+              <label class="film-field"><span>SCAN MODEL / 扫描模型</span><select id="source-model">
+                <option value="deepseek-chat" selected>deepseek-chat（快，推荐扫描）</option>
+                <option value="deepseek-flash">deepseek-flash（细，慢，古典长篇易截断）</option>
+              </select></label>
+              <button type="button" class="film-analyze-button" id="source-scan"><span class="expose-index">→</span><span class="expose-label"><b>扫描章节 · 生成季书</b><small id="source-scan-hint">只调用文本模型 / 不出图</small></span><span class="expose-arrow">↗</span></button>
+              <p class="film-form-hint" id="source-status">扫描是后台任务，可以离开这一页；回来会接着显示进度。</p>
+            </div>
+            <div class="film-history-wrap">
+              <div class="film-section-head"><span class="mini-label">SEASONS / 季项目</span></div>
+              <div class="film-history" id="source-seasons"><p class="film-history-empty">还没有季项目。拖入整季章节开始。</p></div>
+            </div>
+            <div class="film-history-wrap">
+              <div class="film-section-head"><span class="mini-label">EPISODES / 剧集原文</span></div>
+              <div class="film-history" id="source-episodes"><p class="film-history-empty">还没有剧集项目。</p></div>
+            </div>
+          </div>
+        </aside>
+        <section class="panel film-board">
+          <header class="film-board-head">
+            <div>
+              <p class="eyebrow">SEASON BIBLE <span class="eyebrow-slash">/</span> 季书</p>
+              <h2 id="source-board-title">等待一批章节</h2>
+              <p id="source-board-summary">扫描完成后，人物表、道具、揭示时间表和分集表会出现在这里；确认后按集建剧集。</p>
+            </div>
+            <div class="film-board-actions">
+              <span class="film-status-badge" id="source-status-badge">EMPTY</span>
+              <button type="button" class="button button-ghost" id="source-cancel" hidden>取消扫描</button>
+              <button type="button" class="button button-accent" id="source-build" disabled>按分集建剧集</button>
+            </div>
+          </header>
+          <div class="source-board-scroll" id="source-detail">
+            <div class="film-empty" id="source-empty">
+              <span class="empty-glyph">▤</span>
+              <p class="eyebrow">CHAPTERS → CARDS → ARCS → SEASON</p>
+              <h3>先扫描一季的量</h3>
+              <p>一章一次调用，先出章卡，再按 8 章合成弧卡，最后汇总成季书。原文没写的外形会标成 placeholder，建剧集时不会让模型编脸。</p>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section class="view view-film" id="view-film" data-view-panel="film">
+        <aside class="panel film-script">
+          <div class="film-script-scroll">
+            <header class="film-hero">
+              <p class="eyebrow">STORY PIPELINE <span class="eyebrow-slash">/</span> 07</p>
+              <h1>从一章小说<br><em>到一支漫剧</em></h1>
+              <p class="film-hero-copy">文本模型只负责拆解与选角；角色图、分镜视频、成片各是一道人工闸门。每一步产生什么，都先让你看见。</p>
+            </header>
+            <div class="film-form">
+              <label class="film-field"><span>CHAPTER TITLE / 章节名</span><input id="film-title" maxlength="80" placeholder="例如：雨夜末班车"></label>
+              <div class="film-dropzone" id="film-dropzone" role="button" tabindex="0" aria-label="拖入章节文件">
+                <input type="file" id="film-file-input" accept=".txt,.text,.md,.markdown,.docx,.docm,.odt,.rtf,.html,.htm,.pdf,.doc" multiple hidden>
+                <span class="film-drop-icon">⇩</span>
+                <span class="film-drop-copy"><strong>拖入章节文件解析</strong><small>点击从「原文仓库」选择，也可以直接拖入文件<br>TXT · DOCX · MD · ODT · RTF · HTML · PDF · 旧版 .doc 请先另存为 .docx</small><span class="text-link" id="film-file-pick" role="button" tabindex="0">从电脑选择单个/多个文件 ↗</span></span>
+                <span class="film-drop-status" id="film-drop-status"></span>
+              </div>
+              <label class="film-field"><span>CHAPTER TEXT / 章节正文 <b id="film-chapter-count">0</b></span><textarea id="film-chapter" rows="9" placeholder="粘贴一章小说，或把 TXT / Word 文件拖到上方。建议 3,000–12,000 字，最多 30,000 字符。"></textarea></label>
+              <div class="film-options">
+                <label class="film-field"><span>TARGET / 目标时长</span><select id="film-target"><option value="90">90 秒</option><option value="120" selected>120 秒</option><option value="180">180 秒</option><option value="240">240 秒</option><option value="300">300 秒</option></select></label>
+                <label class="film-field"><span>DURATION / 单镜基准</span><select id="film-duration"><option value="4">4 秒</option><option value="5" selected>5 秒</option><option value="6">6 秒</option><option value="8">8 秒</option><option value="10">10 秒</option><option value="12">12 秒</option><option value="15">15 秒</option></select></label>
+                <label class="film-field"><span>RATIO / 画幅</span><select id="film-ratio"><option value="16:9" selected>16:9 横屏</option><option value="9:16">9:16 竖屏</option></select></label>
+              </div>
+              <div class="film-options">
+                <label class="film-field"><span>STYLE / 画风预设</span><select id="film-style-key"></select></label>
+                <label class="film-field"><span>EXTRA / 补充风格词（可选）</span><input id="film-style" maxlength="160" placeholder="例如：低饱和、雨夜冷光"></label>
+              </div>
+              <label class="film-field"><span>SETTING NOTES / 改编设定 <b>可选 · 形态变化写这里</b></span><textarea id="film-notes" rows="2" maxlength="2000" placeholder="例：主角星瑕喝下魔法药水后会变成女生；变身前是黑发少年，变身后形象待定。原文没写到的形态，靠这句才会进角色表。"></textarea></label>
+              <label class="film-checkbox-line" title="默认开启：新生成的分镜会请求 Seedance 生成环境声音与对白；已有片段仍需重新生成"><input type="checkbox" id="film-audio-option" checked> <span>新分镜生成环境声音 / 对白（默认）</span></label>
+              <label class="film-checkbox-line" title="软开关，默认关闭：这是喜剧能力，不是每部漫剧都要。打开后才会注入「缩小 / 方块头 / 2D 白眼」等演出，并在体检里跑表情复核。"><input type="checkbox" id="film-gag-option"> <span>喜剧变形能力 / GAG（默认关闭）</span></label>
+              <button type="button" class="film-analyze-button" id="film-analyze"><span class="expose-index">→</span><span class="expose-label"><b>分析章节 · 生成分镜</b><small id="film-text-model-hint">DEEPSEEK / 只分析，不出图</small></span><span class="expose-arrow">↗</span></button>
+              <p class="film-form-hint is-error" id="film-key-warning" hidden></p>
+              <p class="film-form-hint" id="film-analyze-status">分析默认调用 DeepSeek 官方 API；需在设置里填入 DeepSeek API Key。图片与视频仍走方舟。</p>
+            </div>
+            <div class="film-history-wrap">
+              <div class="film-section-head"><span class="mini-label">EPISODES / 项目</span><button type="button" class="text-link" id="film-new">＋ 新项目</button></div>
+              <div class="film-history" id="film-history"><p class="film-history-empty">还没有漫剧项目。</p></div>
+            </div>
+          </div>
+        </aside>
+
+        <section class="panel film-board">
+          <header class="film-board-head">
+            <div>
+              <p class="eyebrow">PRODUCTION DESK <span class="eyebrow-slash">/</span> 流程桌面</p>
+              <h2 id="film-board-title">等待一章小说</h2>
+              <p id="film-board-summary">每一步一张卡：点开卡片能看到这一步的产物，检查、改、重做都在这张卡里。</p>
+            </div>
+            <div class="film-board-actions">
+              <span class="film-status-badge" id="film-status-badge">EMPTY</span>
+              <button type="button" class="button button-ghost" id="film-board-chapter" hidden>本章原文 ↗</button>
+              <button type="button" class="button button-ghost" id="film-save" disabled>保存分镜</button>
+            </div>
+          </header>
+          <div class="film-style-notice" id="film-style-notice" hidden>
+            <span>画风已切换为 <b id="film-style-notice-label">—</b>。已有节拍、镜头和<b>角色参考图</b>仍按旧画风；角色需要在「03 角色资产」卡里按新画风重做参考图。</span>
+            <button type="button" class="button button-accent" id="film-style-replan">按新画风重做节拍 ↗</button>
+          </div>
+          <div class="film-board-scroll">
+            <div class="film-empty" id="film-empty">
+              <span class="empty-glyph">▤</span>
+              <p class="eyebrow">CHAPTER → BEATS → DIRECTOR → CAST → WORLD → SHOTS → VIDEO → CUT</p>
+              <h3>先给工坊一章小说</h3>
+              <p>流水线拆成八张 16:9 的流程卡。点一张卡，它会放大成一块独立的浮动窗口——可以拖、可以贴到桌面右半 / 右上 / 右下——检查、就地改、重做都在窗口里。关掉窗口，产物回到卡里，不会丢。</p>
+            </div>
+            <div class="flow-desktop" id="film-workspace" hidden>
+              <div class="flow-tiles" id="film-tiles">
+                <div class="flow-tiles-inner" id="film-tiles-inner">
+                  <svg class="flow-links" id="film-links" aria-hidden="true"></svg>
+                  <article class="flow-tile" data-flow-card="chapter">
+                    <button type="button" class="flow-tile-face" data-flow-open="chapter">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">00</span><span class="flow-pill" id="flow-pill-chapter">待开始</span></span>
+                      <span class="flow-tile-name"><b>原文</b><small>CHAPTER · 章节正文与分段</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-chapter">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="chapter">
+                  <div class="flow-card-tools">
+                    <p class="flow-card-note" id="flow-chapter-note">章节原文存在 vault/chapters，重做节拍不用再拖一次文件。</p>
+                    <div class="flow-card-actions"><button type="button" class="text-link" id="film-view-chapter">查看全文 ↗</button></div>
+                  </div>
+                  <pre class="flow-card-reader" id="flow-chapter-preview">展开这张卡时读取章节原文。</pre>
+                </div>
+              </article>
+
+              <!-- 01 · 节拍 -->
+                  <article class="flow-tile" data-flow-card="beats">
+                    <button type="button" class="flow-tile-face" data-flow-open="beats">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">01</span><span class="flow-pill" id="flow-pill-beats">待开始</span></span>
+                      <span class="flow-tile-name"><b>拆节拍</b><small>BEATS · 原文 → 可确认的叙事节拍表</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-beats">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="beats">
+                  <div class="flow-card-tools">
+                    <span class="film-section-count" id="film-plan-summary">—</span>
+                    <div class="flow-card-actions">
+                      <button type="button" class="button button-accent" id="film-auto">自动叙事 + 拆镜</button>
+                      <button type="button" class="text-link" id="film-narrative">叙事重构 ↗</button>
+                      <button type="button" class="button button-outline" id="film-scan-sources">补原文段落 ↗</button>
+                      <button type="button" class="button button-outline" id="film-replan">按当前画风重做节拍 ↗</button>
+                      <button type="button" class="button button-outline" id="film-split">按节拍切集 ↗</button>
+                    </div>
+                  </div>
+                  <div class="film-beat-list" id="film-beats"></div>
+                  <p class="film-plan-note" id="film-plan-note">这一步只调用文本模型；确认节拍后再拆镜头。固定数量是工作台每页 6 个镜头，不是整章上限。</p>
+                </div>
+              </article>
+
+              <!-- 02 · 导演计划 -->
+                  <article class="flow-tile" data-flow-card="director">
+                    <button type="button" class="flow-tile-face" data-flow-open="director">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">02</span><span class="flow-pill" id="flow-pill-director">待开始</span></span>
+                      <span class="flow-tile-name"><b>导演计划</b><small>DIRECTOR · 每拍 coverage / mustNotDo</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-director">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="director">
+                  <div class="flow-card-tools">
+                    <span class="flow-card-note">先定空间与信息顺序，再谈镜头；一张卡一拍的 coverage。逐拍不满意可以只重做那一拍。</span>
+                    <div class="flow-card-actions">
+                      <button type="button" class="text-link" id="film-director-kb">导演知识库 ↗</button>
+                      <button type="button" class="button button-accent" id="film-direct">生成导演计划 ↗</button>
+                    </div>
+                  </div>
+                  <div class="flow-director-list" id="film-directors"></div>
+                </div>
+              </article>
+
+              <!-- 03 · 角色资产 -->
+                  <article class="flow-tile" data-flow-card="cast">
+                    <button type="button" class="flow-tile-face" data-flow-open="cast">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">03</span><span class="flow-pill" id="flow-pill-cast">待开始</span></span>
+                      <span class="flow-tile-name"><b>角色资产</b><small>CAST · 身份码与定妆参考图</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-cast">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="cast">
+                  <div class="flow-card-tools">
+                    <span class="flow-card-note">已有角色按身份码匹配，优先复用参考图；AI 漏掉的角色可以手动补。</span>
+                    <div class="flow-card-actions">
+                      <span class="film-section-count" id="film-cast-count">—</span>
+                      <button type="button" class="film-cast-add-open" id="film-cast-add-open">＋ 手动添加角色</button>
+                      <button type="button" class="button button-outline" id="film-prepare">准备/重做角色参考</button>
+                    </div>
+                  </div>
+                  <div class="film-cast-add" id="film-cast-add" hidden>
+                    <div class="film-cast-add-grid">
+                      <label class="film-field"><span>角色名 *</span><input id="film-cast-add-name" maxlength="80" placeholder="例如：星瑕"></label>
+                      <label class="film-field"><span>人群</span><select id="film-cast-add-people"></select></label>
+                      <label class="film-field"><span>形态（可选）</span><input id="film-cast-add-form" maxlength="40" placeholder="例如：变身后"></label>
+                      <label class="film-field"><span>本名（形态卡填）</span><input id="film-cast-add-formof" maxlength="80" placeholder="例如：星瑕"></label>
+                      <label class="film-field"><span>脸 FACE</span><input id="film-cast-add-face" maxlength="300" placeholder="脸型、五官、肤色；只写可见特征"></label>
+                      <label class="film-field"><span>头发 HAIR</span><input id="film-cast-add-hair" maxlength="300" placeholder="发色、长度、发型"></label>
+                      <label class="film-field"><span>身材 BODY</span><input id="film-cast-add-body" maxlength="300" placeholder="身高、体型、体态"></label>
+                      <label class="film-field"><span>服饰 WARDROBE</span><textarea id="film-cast-add-outfit" rows="2" placeholder="常态固定服装与配饰；不要写情景状态"></textarea></label>
+                      <label class="film-field film-field-wide"><span>一句话 / 背景</span><textarea id="film-cast-add-background" rows="2" placeholder="这个角色在本章的身份和目的；不进定妆图"></textarea></label>
+                    </div>
+                    <div class="film-cast-add-actions">
+                      <span class="film-cast-add-hint">添加后出现在下方角色表，点「准备角色参考」即可生成参考图；填了形态会自动合并到同一角色的形态组。</span>
+                      <button type="button" class="button button-ghost" id="film-cast-add-cancel">取消</button>
+                      <button type="button" class="button button-accent" id="film-cast-add-save">添加到角色表</button>
+                    </div>
+                  </div>
+                  <div class="film-cast-grid" id="film-cast"></div>
+                </div>
+              </article>
+
+              <!-- 04 · 世界资产 -->
+                  <article class="flow-tile" data-flow-card="world">
+                    <button type="button" class="flow-tile-face" data-flow-open="world">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">04</span><span class="flow-pill" id="flow-pill-world">待开始</span></span>
+                      <span class="flow-tile-name"><b>世界资产</b><small>WORLD · 场景卡 / 道具卡 / 空镜底图</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-world">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="world">
+                  <div class="flow-card-tools">
+                    <span class="flow-card-note">手头这张空镜是整场所有机位的母版：先场景，后入人，背景才不会变。</span>
+                    <div class="flow-card-actions"><span class="film-section-count" id="film-world-count">—</span></div>
+                  </div>
+                  <div class="film-world-grid" id="film-locations"></div>
+                  <div class="film-world-grid" id="film-props"></div>
+                </div>
+              </article>
+
+              <!-- 05 · 分镜 -->
+                  <article class="flow-tile" data-flow-card="shots">
+                    <button type="button" class="flow-tile-face" data-flow-open="shots">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">05</span><span class="flow-pill" id="flow-pill-shots">待开始</span></span>
+                      <span class="flow-tile-name"><b>分镜</b><small>SHOTS · 镜头语言、提示词与关键帧</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-shots">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="shots">
+                  <div class="flow-card-tools">
+                    <span class="film-section-count" id="film-scene-count-label">—</span>
+                    <div class="flow-card-actions">
+                      <button type="button" class="button button-outline" id="film-breakdown">按导演计划拆镜头 ↗</button>
+                      <span class="film-scene-tools"><button type="button" class="film-page-button" id="film-select-all" title="选中全部镜头">全选</button><button type="button" class="film-page-button" id="film-select-none" title="取消全部镜头选择">取消全选</button><button type="button" class="film-page-button" id="film-page-prev" aria-label="上一页">← 上一页</button><span class="film-page-label" id="film-page-label">1 / 1</span><button type="button" class="film-page-button" id="film-page-next" aria-label="下一页">下一页 →</button><button type="button" class="text-link" id="film-scriptify">LLM 剧本化 ↗</button></span>
+                    </div>
+                  </div>
+                  <div class="film-scene-list" id="film-scenes"></div>
+                  <div class="film-trash" id="film-trash">
+                    <div class="film-trash-head"><span>废片回收站 / TRASH</span><span id="film-trash-count">0</span></div>
+                    <div class="film-trash-list" id="film-trash-list"><p>把成片拖到这里，或把镜头拖到这里丢弃。</p></div>
+                  </div>
+                </div>
+              </article>
+
+              <!-- 06 · 视频 -->
+                  <article class="flow-tile" data-flow-card="video">
+                    <button type="button" class="flow-tile-face" data-flow-open="video">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">06</span><span class="flow-pill" id="flow-pill-video">待开始</span></span>
+                      <span class="flow-tile-name"><b>视频</b><small>VIDEO · Seedance 生成与成片条</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-video">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="video">
+                  <div class="flow-card-tools">
+                    <p class="flow-card-note" id="film-video-note">只生成「已勾选且未完成」的镜头；每条都会产生 Seedance 调用费用。失败的那一条可以在行内单独重试。</p>
+                    <div class="flow-card-actions">
+                      <button type="button" class="button button-ghost" id="film-video-refresh">刷新生成状态 ↻</button>
+                      <button type="button" class="button button-accent" id="film-generate">生成待生成 <span>↗</span></button>
+                    </div>
+                  </div>
+                  <div class="flow-video-list" id="film-video-board"></div>
+                </div>
+              </article>
+
+              <!-- 07 · 成片 -->
+                  <article class="flow-tile" data-flow-card="final">
+                    <button type="button" class="flow-tile-face" data-flow-open="final">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">07</span><span class="flow-pill" id="flow-pill-final">待开始</span></span>
+                      <span class="flow-tile-name"><b>成片</b><small>FINAL · 本地合成与质量门禁</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-final">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="final">
+                  <div class="flow-card-tools">
+                    <span class="film-section-count" id="film-final-duration">—</span>
+                    <div class="flow-card-actions">
+                      <button type="button" class="button button-ghost" id="film-quality">质量门禁 / 成本</button>
+                      <button type="button" class="button button-paper" id="film-compose">合成漫剧</button>
+                    </div>
+                  </div>
+                  <div class="flow-quality-summary" id="film-quality-summary"></div>
+                  <div class="film-final-player" id="film-final-player"></div>
+                </div>
+              </article>
+
+            </div>
+                </div>
+              </div>
+              <div class="flow-window-layer" id="film-window-layer"></div>
+              <div class="flow-snap-preview" id="film-snap-preview" hidden></div>
+              <div class="flow-snap-chip" id="film-snap-chip" hidden></div>
+            </div>
+          </div>
+          <footer class="film-stagebar" id="film-stagebar" hidden>
+            <div class="film-stage-progress" id="film-progress">准备开始</div>
+            <div class="film-stage-actions">
+              <label class="film-audio-toggle" title="只影响之后创建的分镜；已有片段需要重新生成"><input type="checkbox" id="film-audio-toggle"> <span>声音</span></label>
+              <label class="film-audio-toggle" title="生成/合成的目标清晰度；已有片段按原清晰度保留">清晰度 <select id="film-resolution"><option value="720p">720p</option><option value="1080p">1080p</option></select></label>
+              <label class="film-audio-toggle" title="合成时按分镜台词烧录字幕（本地 ffmpeg，不额外收费）"><input type="checkbox" id="film-subtitles-toggle" checked> <span>字幕</span></label>
+            </div>
+          </footer>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <div class="boot-screen" id="boot-screen">
+    <div class="boot-aperture" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <p class="eyebrow">BANZHUAN DRAMA STUDIO</p>
+    <h1>正在为索引显影</h1>
+    <p class="boot-copy" id="boot-message">打开本地档案…</p>
+  </div>
+
+  <div class="category-popover" id="category-popover" hidden></div>
+  <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp" hidden>
+  <div id="modal-root"></div>
+  <div class="toast-stack" id="toast-root" role="status" aria-live="polite"></div>
+
+  <script src="/assets/app.js?v=20261129-wardrobe3" defer></script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,7 @@
+.env
+work/pipeline_out/
+*.mp4
+*.part
+*.c[0-9]*
+work/_probe/*.log
+work/_probe/*.json

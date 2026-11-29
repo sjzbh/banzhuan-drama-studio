@@ -1,0 +1,45 @@
+{
+  "schema": 2,
+  "flow": {
+    "default": "v2_keyframe",
+    "available": {
+      "v2_keyframe": {
+        "label": "关键帧驱动（新）",
+        "runner": "run_pipeline.py"
+      },
+      "v1_linear": {
+        "label": "首帧+文字（旧，工坊原流程）",
+        "runner": "legacy.md"
+      }
+    }
+  },
+  "ark": {
+    "image_endpoint": "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+    "video_endpoint": "https://ark.cn-beijing.volces.com/api/plan/v3/contents/generations/tasks",
+    "image_model": "doubao-seedream-5-5-261028",
+    "video_model": "doubao-seedance-2-5-flash-261115",
+    "image_size": "2560x1440",
+    "video_resolution": "720p",
+    "video_duration": 5,
+    "video_watermark": false
+  },
+  "darkroom": {
+    "base": "http://127.0.0.1:8765",
+    "exe": "",
+    "vault_arg": "%LOCALAPPDATA%\\PromptDarkroom\\vault"
+  },
+  "media": {
+    "ffmpeg": "ffmpeg",
+    "ffprobe": "ffprobe",
+    "font": "C:\\Windows\\Fonts\\msyh.ttc",
+    "out_size": "1280x720",
+    "fps": 24
+  },
+  "paths": {
+    "root": ".",
+    "assets": "assets",
+    "shots": "shots",
+    "work": "work",
+    "out": "out"
+  }
+}
