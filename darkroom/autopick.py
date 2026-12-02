@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from .staging import staging_from_scene
+from .looks import look_text
 from .vision import judge as judge_vision
 
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "F": 3, "": 4}
@@ -101,7 +102,7 @@ def auto_select_first_frame(
     cast_brief = [
         {
             "name": name,
-            "look": str((cast_by_name.get(name) or {}).get("appearance") or "")[:120],
+            "look": str(look_text(cast_by_name.get(name) or {}))[:120],
         }
         for name in names
     ]

@@ -241,6 +241,22 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
             "并 bump STYLE_REVISIONS，让旧图自动标成待重做。"
         ),
     },
+    # 图生图专用：没有自己的提示词，画风完全交给参考图。它不能出现在
+    # 项目/剧集的画风下拉里（那些地方要求一个可复现的预设），所以 hidden。
+    "original": {
+        "label": "原图画风",
+        "visual": "",
+        "character": "",
+        "scene": "",
+        "anchor": "",
+        "negative": "",
+        "palette": [],
+        "hidden": True,
+        "note": (
+            "仅用于图生图：不追加任何画风词，保持参考图的线条、上色、材质、"
+            "光影和渲染方式；没有参考图时不可用。"
+        ),
+    },
 }
 
 
@@ -258,6 +274,20 @@ def style_options() -> list[dict[str, Any]]:
             "palette": preset.get("palette", []),
         }
         for key, preset in STYLE_PRESETS.items()
+        if not preset.get("hidden")
+    ]
+
+
+def img2img_style_options() -> list[dict[str, Any]]:
+    """Styles that only make sense when a reference image is supplied."""
+    return [
+        {
+            "key": key,
+            "label": preset["label"],
+            "note": preset.get("note", ""),
+        }
+        for key, preset in STYLE_PRESETS.items()
+        if preset.get("hidden") and key == "original"
     ]
 
 
@@ -466,6 +496,18 @@ _COMPOSITION_PHRASES = (
     "不要全身和鞋子",
     "半身像",
     "不要全身",
+    # Background/light instructions belong to a text-to-image character sheet;
+    # they fight the reference image in img2img.
+    "干净中性灰或奶油背景",
+    "干净浅灰或奶油背景",
+    "干净的中性灰背景",
+    "干净中性灰背景",
+    "浅灰或奶油背景",
+    "奶油背景",
+    "柔和暖棚光加轮廓光",
+    "柔和棚光加轮廓光",
+    "柔和棚拍光",
+    "干净背景",
 )
 
 # 共享的人体比例约束。半身像与全身像共用一套「不要大头」的硬约束：

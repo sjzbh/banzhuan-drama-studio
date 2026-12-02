@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>板砖漫剧工坊 · 提示词与影像工作台</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=20261129-wardrobe3">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261201-shorts1">
 </head>
 <body>
   <div class="page-grain" aria-hidden="true"></div>
@@ -27,6 +27,9 @@
         <button type="button" class="view-tab" data-view="film">
           <span class="tab-index">02</span><span>漫剧流水线</span>
         </button>
+        <a class="view-tab" href="/shorts" title="短视频工坊：选题 → 脚本 → 短片 → 发布">
+          <span class="tab-index">03</span><span>短视频工坊</span>
+        </a>
       </nav>
 
       <div class="topbar-tools">
@@ -55,6 +58,7 @@
         <button type="button" class="library-tab" data-library-tab="cast">人物卡</button>
         <button type="button" class="library-tab" data-library-tab="source">原著文字库</button>
         <button type="button" class="library-tab" data-library-tab="assets">资产卡</button>
+        <button type="button" class="library-tab" data-library-tab="poses">骨架</button>
       </nav>
       <!-- ============================ WORKBENCH ============================ -->
       <section class="view view-desk is-active" id="view-desk" data-view-panel="desk">
@@ -490,13 +494,16 @@
           <header class="cast-header">
             <div class="cast-title-line">
               <div>
-                <p class="eyebrow">CAST <span class="eyebrow-slash">/</span> 04 <span class="eyebrow-slash">/</span> CHARACTER CARDS</p>
+                <p class="eyebrow">CAST / 04</p>
                 <h1>人物卡</h1>
               </div>
-              <button type="button" class="button button-accent" id="cast-new">＋ 新建人物卡</button>
-              <button type="button" class="button button-ghost" id="cast-template">＋ 从模板建卡</button>
+              <div class="cast-title-actions">
+                <button type="button" class="button button-accent" id="cast-new">＋ 新建人物卡</button>
+                <button type="button" class="button button-ghost" id="cast-new-img2img">＋ 图生图建卡</button>
+                <button type="button" class="button button-ghost" id="cast-template">＋ 从模板建卡</button>
+              </div>
             </div>
-            <p class="cast-lede">把同一个人的脸、衣服、说话方式和世界留在这里。参考图只负责锁定身份，剧情画面由新场景提示词决定——不把人物图当首帧。</p>
+            <p class="cast-lede">脸、服装、表演、参考图，一个人一张卡。参考图只锁身份，不锁画面。默认只展示 <b>莉娜 / 织雪 / 如花</b> 三张精选；搜索或人群筛选会显示全部人物卡。</p>
             <div class="cast-toolbar">
               <div class="search-field compact">
                 <span class="search-glyph" aria-hidden="true">
@@ -533,9 +540,9 @@
         <aside class="panel film-script">
           <div class="film-script-scroll">
             <header class="film-hero">
-              <p class="eyebrow">ASSET WAREHOUSE <span class="eyebrow-slash">/</span> 05</p>
+              <p class="eyebrow">ASSETS / 05</p>
               <h1>脸、发、衣、物<br><em>都编成号</em></h1>
-              <p class="film-hero-copy">把脸型、发型、体型、服装、色板和道具做成可复用的资产卡。人物卡只挂编号，出图和分镜时自动展开成同一段描述——跨集、跨季、跨画风都不再靠手抄。</p>
+              <p class="film-hero-copy">人物卡只挂编号，出图时展开成同一段描述。</p>
             </header>
             <div class="film-form">
               <label class="film-field"><span>SEARCH / 检索</span><input id="asset-search" maxlength="60" placeholder="搜编号、名称、参数，如 FACE-0001 / 瓜子脸"></label>
@@ -553,12 +560,12 @@
             <div>
               <p class="eyebrow">ASSET SHEET <span class="eyebrow-slash">/</span> 资产卡</p>
               <h2 id="asset-board-title">选一个资产</h2>
-              <p id="asset-board-summary">资产按类别顺序编号；人物卡挂上编号后，参考图和分镜会引用同一段描述。</p>
+              <p id="asset-board-summary">资产按类别编号；人物卡挂编号后，出图和分镜引用同一段描述。</p>
             </div>
             <div class="film-board-actions">
               <span class="film-status-badge" id="asset-code-badge">EMPTY</span>
               <button type="button" class="button button-ghost" id="asset-mode-edit">资产编辑</button>
-              <button type="button" class="button button-ghost" id="asset-mode-work">人物工作台</button>
+              <button type="button" class="button button-accent" id="asset-mode-work">工作台</button>
               <button type="button" class="button button-ghost" id="asset-copy" disabled>复制编号</button>
               <button type="button" class="button button-ghost" id="asset-delete" disabled>删除</button>
             </div>
@@ -569,6 +576,29 @@
         </section>
       </section>
 
+      <!-- ============================ POSES ============================ -->
+      <section class="view view-poses" id="view-poses" data-view-panel="poses">
+        <section class="panel pose-library">
+          <header class="film-board-head">
+            <div>
+              <p class="eyebrow">ASSET LIBRARY / 骨架分类</p>
+              <h2>骨架</h2>
+              <p>从漫剧里抽出来的姿态，选一个就能出图。</p>
+            </div>
+            <div class="film-board-actions">
+              <span class="film-status-badge" id="pose-count">—</span>
+              <span class="pose-comfy" id="pose-comfy">ComfyUI —</span>
+              <button type="button" class="button button-ghost" id="pose-refresh">刷新</button>
+            </div>
+          </header>
+          <div class="pose-toolbar">
+            <input type="search" id="pose-search" placeholder="搜 ID、来源 BV、标签…" autocomplete="off">
+          </div>
+          <div class="pose-scroll">
+            <div class="pose-grid" id="pose-grid"><div class="film-empty"><span class="empty-glyph">⌘</span><h3>还没有姿势</h3><p>跑一次采集脚本，或者手动存一个。</p></div></div>
+          </div>
+        </section>
+      </section>
       <section class="view view-film view-source" id="view-source" data-view-panel="source">
         <aside class="panel film-script source-side">
           <div class="film-script-scroll">
@@ -653,6 +683,9 @@
               </div>
               <div class="film-options">
                 <label class="film-field"><span>STYLE / 画风预设</span><select id="film-style-key"></select></label>
+                <label class="film-field"><span>TONE / 基调</span><select id="film-tone-key"></select></label>
+              </div>
+              <div class="film-options">
                 <label class="film-field"><span>EXTRA / 补充风格词（可选）</span><input id="film-style" maxlength="160" placeholder="例如：低饱和、雨夜冷光"></label>
               </div>
               <label class="film-field"><span>SETTING NOTES / 改编设定 <b>可选 · 形态变化写这里</b></span><textarea id="film-notes" rows="2" maxlength="2000" placeholder="例：主角星瑕喝下魔法药水后会变成女生；变身前是黑发少年，变身后形象待定。原文没写到的形态，靠这句才会进角色表。"></textarea></label>
@@ -678,6 +711,8 @@
             </div>
             <div class="film-board-actions">
               <span class="film-status-badge" id="film-status-badge">EMPTY</span>
+              <button type="button" class="button button-ghost" id="film-voice-btn" hidden>配音</button>
+              <button type="button" class="button button-ghost" id="film-tone-btn" hidden>基调</button>
               <button type="button" class="button button-ghost" id="film-board-chapter" hidden>本章原文 ↗</button>
               <button type="button" class="button button-ghost" id="film-save" disabled>保存分镜</button>
             </div>
@@ -767,11 +802,12 @@
                     </button>
                 <div class="flow-tile-body" data-flow-body="cast">
                   <div class="flow-card-tools">
-                    <span class="flow-card-note">已有角色按身份码匹配，优先复用参考图；AI 漏掉的角色可以手动补。</span>
+                    <span class="flow-card-note">按身份码复用参考图；漏掉的角色可以补。</span>
                     <div class="flow-card-actions">
                       <span class="film-section-count" id="film-cast-count">—</span>
-                      <button type="button" class="film-cast-add-open" id="film-cast-add-open">＋ 手动添加角色</button>
-                      <button type="button" class="button button-outline" id="film-prepare">准备/重做角色参考</button>
+                      <button type="button" class="film-cast-add-open" id="film-cast-pick">按特征选人</button>
+                      <button type="button" class="film-cast-add-open" id="film-cast-add-open">＋ 手动添加</button>
+                      <button type="button" class="button button-outline" id="film-prepare">准备角色参考</button>
                     </div>
                   </div>
                   <div class="film-cast-add" id="film-cast-add" hidden>
@@ -912,14 +948,9 @@
   <div id="modal-root"></div>
   <div class="toast-stack" id="toast-root" role="status" aria-live="polite"></div>
 
-  <script src="/assets/app.js?v=20261129-wardrobe3" defer></script>
+  <script src="/assets/app.js?v=20261129-voice6" defer></script>
 </body>
 </html>
-
-
-
-
-
 
 
 

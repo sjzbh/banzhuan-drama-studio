@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>板砖漫剧工坊 · 短视频工坊</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261201-shorts1">
+  <link rel="stylesheet" href="/assets/shorts.css?v=20261201-shorts1">
+</head>
+<body class="shorts-page">
+  <div class="page-grain" aria-hidden="true"></div>
+  <div class="shorts-shell">
+    <header class="shorts-topbar">
+      <a class="shorts-brand" href="/" title="回到工作台">
+        <span class="brand-aperture" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="shorts-brand-type">
+          <strong>板砖漫剧工坊</strong>
+          <small>SHORT VIDEO WORKSHOP <em>/</em> 03</small>
+        </span>
+      </a>
+      <div class="shorts-topbar-title">
+        <p class="eyebrow">SHORT VIDEO WORKSHOP <span class="eyebrow-slash">/</span> 短视频工坊</p>
+        <h1>从一句选题<br><em>到一条能发的短片</em></h1>
+      </div>
+      <div class="shorts-topbar-actions">
+        <span class="shorts-channel-chip" id="channel-chip">发布通道 · 读取中</span>
+        <button class="button button-accent" type="button" data-action="toggle-new">＋ 新建短片</button>
+      </div>
+    </header>
+
+    <nav class="shorts-view-nav" aria-label="主要视图">
+      <a class="view-tab" href="/"><span class="tab-index">01</span><span>资产库</span></a>
+      <a class="view-tab" href="/#film"><span class="tab-index">02</span><span>漫剧流水线</span></a>
+      <a class="view-tab is-active" href="/shorts" aria-current="page"><span class="tab-index">03</span><span>短视频工坊</span></a>
+    </nav>
+
+    <main class="shorts-layout">
+      <aside class="shorts-sidebar">
+        <section class="shorts-new panel" id="new-panel" hidden>
+          <header class="shorts-new-head">
+            <div>
+              <p class="eyebrow">NEW SHORT <span class="eyebrow-slash">/</span> 建组</p>
+              <h2>先说这一条要干嘛</h2>
+            </div>
+            <button class="text-link" type="button" data-action="toggle-new">收起</button>
+          </header>
+          <div class="shorts-form">
+            <label class="shorts-field">
+              <span>选题 / 故事梗概 <b>必填</b></span>
+              <textarea id="new-topic" rows="4" maxlength="500" placeholder="例：一个社恐第一次在便利店开口说话，发现店员比他还紧张。"></textarea>
+            </label>
+            <label class="shorts-field">
+              <span>标题 <b>可空 · 模型会补</b></span>
+              <input id="new-title" maxlength="60" placeholder="例：社恐的第一次开口">
+            </label>
+            <div class="shorts-form-row">
+              <label class="shorts-field">
+                <span>类型</span>
+                <select id="new-kind"></select>
+              </label>
+              <label class="shorts-field">
+                <span>画幅</span>
+                <select id="new-ratio"></select>
+              </label>
+            </div>
+            <div class="shorts-form-row">
+              <label class="shorts-field">
+                <span>目标时长</span>
+                <select id="new-duration">
+                  <option value="15">15 秒</option>
+                  <option value="30" selected>30 秒</option>
+                  <option value="45">45 秒</option>
+                  <option value="60">60 秒</option>
+                  <option value="90">90 秒</option>
+                </select>
+              </label>
+              <label class="shorts-field">
+                <span>画面风格</span>
+                <select id="new-style"></select>
+              </label>
+            </div>
+            <div class="shorts-field">
+              <span>发布到 <b>可后改</b></span>
+              <div class="shorts-check-row">
+                <label class="shorts-check"><input type="checkbox" id="new-platform-bilibili" checked> <span>B 站</span></label>
+                <label class="shorts-check"><input type="checkbox" id="new-platform-douyin" checked> <span>抖音</span></label>
+              </div>
+            </div>
+            <button class="button button-accent shorts-wide-button" type="button" data-action="create-project">建立短片 · 拆脚本 →</button>
+            <p class="shorts-hint" id="new-hint">只建项目不花钱；接下来生成脚本会调用一次文本模型。</p>
+          </div>
+        </section>
+
+        <section class="shorts-history">
+          <header class="shorts-history-head">
+            <span>PROJECTS / 短片</span>
+            <b id="project-count">0</b>
+          </header>
+          <div class="shorts-project-list" id="project-list">
+            <p class="shorts-list-empty">还没有短片项目。</p>
+          </div>
+        </section>
+
+        <footer class="shorts-sidebar-foot">
+          <span>共用通道</span>
+          <p>Seedream 出首帧 · Seedance 出镜头 · 本机 ffmpeg 合成。短视频不锁角色身份，所以一致性检查比漫剧轻。</p>
+        </footer>
+      </aside>
+
+      <section class="shorts-work" id="work">
+        <div class="shorts-empty" id="empty-state">
+          <span class="shorts-empty-glyph">▷</span>
+          <p class="eyebrow">IDEA → SCRIPT → FRAMES → CUT → PUBLISH</p>
+          <h2>先给短视频一条<br><em>真想拍的选题</em></h2>
+          <p>一条 30 秒的短片拆 5–6 个镜头。先写脚本，再逐镜出首帧、出视频，最后合成、生成发布包。每一步都能单独重做，不喜欢的镜头不会拖累整条片。</p>
+          <button class="button button-accent" type="button" data-action="toggle-new">＋ 新建第一条短片</button>
+        </div>
+        <div class="shorts-work-body" id="work-body" hidden></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="shorts-modal-layer" id="modal-layer" hidden>
+    <div class="shorts-modal-backdrop" data-close-modal="1"></div>
+    <div class="shorts-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="shorts-modal-head">
+        <div>
+          <p class="eyebrow" id="modal-kicker">ACTION</p>
+          <h2 id="modal-title">操作</h2>
+        </div>
+        <button class="shorts-modal-close" type="button" data-close-modal="1" aria-label="关闭">×</button>
+      </header>
+      <div class="shorts-modal-body" id="modal-body"></div>
+      <footer class="shorts-modal-foot" id="modal-foot"></footer>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="/assets/qrcode.js"></script>
+  <script src="/assets/shorts.js?v=20261201-shorts1"></script>
+</body>
+</html>

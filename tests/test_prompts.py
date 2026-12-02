@@ -85,6 +85,30 @@ class PromptShapeTests(unittest.TestCase):
         self.assertNotIn("刚高中毕业", prompt)
         self.assertNotIn("入室抢劫", prompt)
 
+    def test_source_look_is_kept_for_review_but_not_sent_to_image_model(self):
+        created = self.library.create_character(
+            {
+                "name": "莉娜",
+                "people": ["少女"],
+                "face": "漂亮清冷，身高178，身材瘦，胸有D罩杯，眼睛细长",
+                "hair": "深棕色长发",
+                "body": "",
+                "outfitTop": "白色女仆装",
+                "appearance": "原文：漂亮清冷，身高178，身材瘦，胸有D罩杯。",
+                "styleKey": "gag3d",
+            }
+        )
+        character = self.library.get_character(created["id"])
+        assert character is not None
+        self.assertEqual(character.appearance, "原文：漂亮清冷，身高178，身材瘦，胸有D罩杯。")
+        self.assertEqual(character.face, "漂亮清冷，眼睛细长")
+        self.assertIn("身高178", character.body)
+        self.assertNotIn("身高178", character.face)
+        prompt = self.service._character_image_prompt(character, "gag3d")
+        self.assertNotIn("原文：", prompt)
+        self.assertIn("身高178", prompt)
+        self.assertIn("眼睛细长", prompt)
+
     def test_beat_brief_hides_source_text(self):
         beat = {
             "title": "绑架式招生",
@@ -126,6 +150,7 @@ class PromptShapeTests(unittest.TestCase):
                     "hair": "黑色短发",
                     "body": "身高178cm",
                     "outfit": "浅色短袖衬衫、深色休闲长裤、旧帆布鞋",
+                    "appearance": "原文：清秀，眉眼温和；黑色短发；浅色短袖衬衫、深色休闲长裤、旧帆布鞋。",
                     "personality": "表面怂、反应真实",
                     "background": "刚高中毕业",
                     "tags": ["男主"],
@@ -186,7 +211,7 @@ class PromptShapeTests(unittest.TestCase):
         self.assertEqual(member["body"], "身高178cm")
         self.assertEqual(
             member["appearance"],
-            "黑色短发，浅色短袖衬衫、深色休闲长裤、旧帆布鞋，清秀，眉眼温和。身高178cm",
+            "原文：清秀，眉眼温和；黑色短发；浅色短袖衬衫、深色休闲长裤、旧帆布鞋。",
         )
         beat = episode["beats"][0]
         self.assertIn("权力关系", beat["intent"])

@@ -84,6 +84,28 @@ class LabParameterTests(unittest.TestCase):
         self.assertIn("男性", fields["face"])
         self.assertNotIn("长发", fields["hair"])
 
+    def test_base_source_stays_out_of_prompt_and_body_moves_out_of_face(self):
+        base = Character(
+            id="c0036",
+            seq=36,
+            name="莉娜",
+            face="漂亮清冷，身高178，身材瘦，胸有D罩杯，眼睛细长",
+            body="",
+            hair="深棕色长发",
+            outfit="白色女仆装",
+            appearance="原文：漂亮清冷，身高178，身材瘦，胸有D罩杯。深棕色长发，白色女仆装。",
+        )
+        fields = compose_fields(base, normalize_params({}), "莉娜·参数")
+        # The source paragraph is kept for verification only; it must not be
+        # concatenated with the parameter fragments.
+        self.assertEqual(fields["appearance"], base.appearance)
+        self.assertNotIn("原文：", fields["face"])
+        self.assertNotIn("身高178", fields["face"])
+        self.assertNotIn("胸有D罩杯", fields["face"])
+        self.assertNotIn("漂亮清冷", fields["face"])
+        self.assertIn("身高178", fields["body"])
+        self.assertIn("胸有D罩杯", fields["body"])
+
     def test_normalize_params_ignores_unknown_and_out_of_range(self):
         values = normalize_params({"browThickness": 9, "unknown": 1, "hairColor": "3"})
         self.assertNotEqual(values["browThickness"], 9)

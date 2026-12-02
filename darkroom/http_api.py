@@ -7,7 +7,9 @@ import binascii
 import json
 import logging
 import math
+import os
 import re
+import subprocess
 import time
 import urllib.parse
 from http import HTTPStatus
@@ -20,6 +22,9 @@ from .documents import DocumentError, SUPPORTED_EXTENSIONS, extract_document
 from .lab import PARAMETER_GROUPS, DEFAULTS, PRESETS, compose_fields, default_name, normalize_params, prompt_suffix
 from .automation import AutomationService
 from .bible import CharacterBibleService, EXPRESSION_SLOTS, OUTFIT_SLOTS, VIEW_SLOTS
+from .lora import LoraService
+from .comfy import ComfyClient
+from .poses import PoseService
 from .director import RULES, action_plan_for_beat, rules_for
 from .narrative import STRATEGIES, NarrativeService
 from .onboarding import OnboardingService
@@ -28,15 +33,20 @@ from .quality import DeliveryService, QualityGateService
 from .style_bible import StyleBibleService
 from .taste import TasteStore
 from .pipeline import EpisodeService
+from .shorts import KINDS, RATIOS, ShortVideoService
+from .publish import BilibiliPublisher, DouyinPublisher
 from .assets import AssetService
 from .looks import face_hair_body_text, look_text
 from .wardrobe import design_look, scene_catalog
 from .registry import Registry
 from .season import SeasonService
+from . import tone as tone_layer
+from . import voice as voice_layer
 from .styles import (
     DEFAULT_STYLE_KEY,
     PROPORTION_FULL,
     PROPORTION_HALF,
+    img2img_style_options,
     normalize_style_key,
     resolve_style,
     strip_composition,
@@ -48,7 +58,7 @@ from .styles import (
 from .providers import ImageGenerationService, ProviderError, VideoTaskService
 from .search import SearchService
 from .store import Character, Library
-from .utils import clip_text, now_iso, parse_bool, split_list
+from .utils import clip_text, now_iso, parse_bool, read_json, split_list
 
 LOGGER = logging.getLogger("darkroom.http")
 MAX_BODY_BYTES = 38 * 1024 * 1024
@@ -67,13 +77,40 @@ STATIC_MIME = {
     ".woff2": "font/woff2",
     ".json": "application/json; charset=utf-8",
     ".mp4": "video/mp4",
+    ".srt": "text/plain; charset=utf-8",
 }
+def _open_local_path(path: Path) -> None:
+    """在系统文件管理器里打开一个目录（只由本机用户主动触发）。"""
+    if os.name == "nt":
+        os.startfile(str(path))  # type: ignore[attr-defined]
+        return
+    subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _open_url(url: str) -> None:
+    """用系统默认浏览器打开发布页；不要在应用窗口里塞一个投稿后台。"""
+    if os.name == "nt":
+        os.startfile(url)  # type: ignore[attr-defined]
+        return
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 API_INDEX = {
     "name": APP_NAME,
     "version": __version__,
     "auth": "local only; API key is held server-side",
     "endpoints": [
         "GET  /api/bootstrap",
+        "GET  /api/workbench",
+        "GET  /api/loras",
+        "POST /api/loras/scan",
+        "POST /api/loras/import",
+        "GET|PUT /api/loras/settings",
+        "GET  /api/loras/jobs",
+        "GET|PUT|DELETE /api/loras/{id}",
+        "POST|DELETE /api/characters/{id}/lora",
+        "POST /api/characters/{id}/lora/dataset",
+        "POST /api/characters/{id}/lora/train",
         "POST /api/documents/extract",
         "GET  /api/sources?path=",
         "POST /api/sources/import",
@@ -117,6 +154,30 @@ API_INDEX = {
         "POST /api/episodes/{id}/scenes/generate",
         "POST /api/episodes/{id}/scenes/poll",
         "POST /api/episodes/{id}/compose",
+        "GET  /api/shorts",
+        "POST /api/shorts",
+        "GET  /api/shorts/meta",
+        "GET|PUT|DELETE /api/shorts/{id}",
+        "POST /api/shorts/{id}/script",
+        "POST /api/shorts/{id}/cast",
+        "DELETE /api/shorts/{id}/cast/{castId}",
+        "POST /api/shorts/{id}/cast/{castId}/candidates",
+        "POST /api/shorts/{id}/cast/{castId}/select",
+        "POST /api/shorts/{id}/shots/{shotId}/image",
+        "POST /api/shorts/{id}/shots/{shotId}/video",
+        "POST /api/shorts/{id}/poll",
+        "POST /api/shorts/{id}/compose",
+        "POST /api/shorts/{id}/publish/prepare",
+        "POST /api/shorts/{id}/publish/bilibili",
+        "POST /api/shorts/{id}/publish/douyin",
+        "POST /api/shorts/{id}/publish/open-folder",
+        "GET  /api/publish/status",
+        "POST /api/publish/bilibili/login/start",
+        "POST /api/publish/bilibili/login/poll",
+        "POST /api/publish/bilibili/logout",
+        "PUT  /api/publish/douyin",
+        "POST /api/publish/douyin/logout",
+        "POST /api/publish/open-page",
         "GET  /api/prompts?q=&f=人群:少女&sort=relevance&limit=80",
         "POST /api/prompts",
         "GET|PUT|DELETE /api/prompts/{id}",
@@ -168,7 +229,14 @@ class AppContext:
         self.search = SearchService(library)
         self.image_generation = ImageGenerationService(library, config)
         self.video_tasks = VideoTaskService(library, config)
+        self.shorts = ShortVideoService(
+            config, library, image_service=self.image_generation, video_service=self.video_tasks
+        )
+        self.bilibili = BilibiliPublisher(config)
+        self.douyin = DouyinPublisher(config)
         self.bibles = CharacterBibleService(config, library)
+        self.loras = LoraService(config, library, bibles=self.bibles)
+        self.poses = PoseService(config, library)
         self.style_bible = StyleBibleService(config)
         self.taste = TasteStore(config)
         self.episodes = EpisodeService(
@@ -197,6 +265,8 @@ class AppContext:
             "taxonomy": self.library.taxonomy_with_usage(),
             "settings": self.config.public_settings(),
             "styles": style_options(),
+            "tones": tone_layer.options(),
+            "voiceEngines": voice_layer.available_engines(self.config),
             "assets": self.assets.summary(),
             "registry": self.registry.stats(),
             "styleBible": self.style_bible.summary(),
@@ -250,6 +320,9 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method: str) -> None:
+        # HTTP/1.1 keep-alive reuses this handler instance for every request on
+        # the connection.  The body cache must be per-request, not per-socket.
+        self._body_cache = None
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
         try:
@@ -259,6 +332,12 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             if path.startswith("/media/"):
                 if method == "GET":
                     self._serve_media(path)
+                else:
+                    self._json({"error": "Method not allowed"}, status=405)
+                return
+            if path.startswith("/shorts-media/"):
+                if method == "GET":
+                    self._serve_shorts_media(path)
                 else:
                     self._json({"error": "Method not allowed"}, status=405)
                 return
@@ -304,17 +383,63 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 "font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
             )
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_body_bytes(self) -> bytes:
+        """Read the request body once.
+
+        Every API handler may call this, but some routes (``bilibili/login/start``
+        and friends) don't need the JSON at all.  Those routes still have to
+        drain the body, otherwise HTTP/1.1 keep-alive reuses the socket with
+        ``{}`` still in front of the next request line and the server reports
+        ``Unsupported method ('{}POST')``.
+        """
+        cached = getattr(self, "_body_cache", None)
+        if cached is not None:
+            return cached
+        transfer = str(self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in transfer:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                line = self.rfile.readline(65537)
+                if not line:
+                    break
+                try:
+                    size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+                except ValueError as exc:
+                    raise ValueError("分块请求体格式无效") from exc
+                if size <= 0:
+                    # Consume trailers up to the blank line.
+                    while True:
+                        trailer = self.rfile.readline(65537)
+                        if trailer in {b"", b"\r\n", b"\n"}:
+                            break
+                    break
+                total += size
+                if total > MAX_BODY_BYTES:
+                    raise ValueError("请求体过大（上限 38 MB）")
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)  # trailing CRLF
+            body = b"".join(chunks)
+            self._body_cache = body
+            return body
         raw_length = self.headers.get("Content-Length") or "0"
         try:
             length = int(raw_length)
         except ValueError as exc:
             raise ValueError("请求长度无效") from exc
         if length <= 0:
-            return {}
+            self._body_cache = b""
+            return b""
         if length > MAX_BODY_BYTES:
             raise ValueError("请求体过大（上限 38 MB）")
         body = self.rfile.read(length)
+        self._body_cache = body
+        return body
+
+    def _read_json(self) -> dict[str, Any]:
+        body = self._read_body_bytes()
+        if not body:
+            return {}
         try:
             data = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -343,6 +468,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             return
         if path in {"/", "/index.html"}:
             target = self.app.config.web_root / "index.html"
+        elif path in {"/shorts", "/shorts/", "/shorts.html"}:
+            target = self.app.config.web_root / "shorts.html"
         elif path == "/favicon.svg":
             target = self.app.config.web_root / "favicon.svg"
         elif path.startswith("/assets/"):
@@ -376,6 +503,29 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._send_video(target)
         else:
             self._send_file(target, content_type=mime)
+
+    def _serve_shorts_media(self, path: str) -> None:
+        prefix = "/shorts-media/"
+        relative = path[len(prefix):]
+        parts = relative.split("/", 2)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            self._serve_404()
+            return
+        project_id, filename = parts
+        if not re.match(r"^sv\d{4,}$", project_id) or "/" in filename or "\\" in filename:
+            self._serve_404()
+            return
+        root = (self.app.config.shorts_dir / project_id).resolve()
+        target = (root / filename).resolve()
+        if root not in target.parents or not target.is_file():
+            self._serve_404()
+            return
+        if target.suffix.lower() == ".mp4":
+            self._send_video(target)
+        elif target.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".srt"}:
+            self._send_file(target, content_type=STATIC_MIME.get(target.suffix.lower(), "application/octet-stream"))
+        else:
+            self._serve_404()
 
     def _serve_404(self) -> None:
         body = b"404 / not found"
@@ -460,6 +610,10 @@ class DarkroomHandler(BaseHTTPRequestHandler):
     # API routing
     # ------------------------------------------------------------------
     def _handle_api(self, method: str, path: str, query: dict[str, list[str]]) -> None:
+        # Drain the body before routing.  A route that doesn't parse JSON still
+        # must consume what the client sent, or keep-alive gets out of sync.
+        if method != "GET":
+            self._read_body_bytes()
         if path == "/api" or path == "/api/":
             self._json(API_INDEX)
             return
@@ -478,6 +632,9 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         if method == "GET" and route == ["taxonomy"]:
             self._json(self.app.library.taxonomy_with_usage())
             return
+        if method == "GET" and route == ["tones"]:
+            self._json({"tones": tone_layer.options()})
+            return
         if method == "GET" and route == ["wardrobe", "scenes"]:
             self._json(scene_catalog())
             return
@@ -494,6 +651,259 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         if method == "POST" and route == ["reindex"]:
             self.app.library.reload(force=True)
             self._json({"ok": True, "stats": self.app.library.stats()})
+            return
+
+        # ------------------------------------------------------------------
+        # short-video pipeline
+        # ------------------------------------------------------------------
+        if route == ["shorts", "meta"] and method == "GET":
+            self._json(
+                {
+                    "kinds": [
+                        {"key": key, "label": value["label"], "guide": value["guide"]}
+                        for key, value in KINDS.items()
+                    ],
+                    "ratios": [
+                        {
+                            "key": key,
+                            "label": value["label"],
+                            "imageSize": value["imageSize"],
+                            "width": value["width"],
+                            "height": value["height"],
+                        }
+                        for key, value in RATIOS.items()
+                    ],
+                    "styles": style_options(),
+                    "platforms": [
+                        {"key": "bilibili", "label": "B 站"},
+                        {"key": "douyin", "label": "抖音"},
+                    ],
+                    "defaults": {
+                        "kind": "drama",
+                        "ratio": "9:16",
+                        "targetDuration": 30,
+                        "styleKey": DEFAULT_STYLE_KEY,
+                    },
+                }
+            )
+            return
+        if route == ["shorts"]:
+            if method == "GET":
+                self._json({"items": self.app.shorts.list()})
+                return
+            if method == "POST":
+                data = self._read_json()
+                project = self.app.shorts.create(data)
+                self._json({"project": project}, status=201)
+                return
+        if len(route) >= 2 and route[0] == "shorts":
+            project_id = route[1]
+            if len(route) == 2:
+                if method == "GET":
+                    self._json({"project": self.app.shorts.get(project_id)})
+                    return
+                if method == "PUT":
+                    data = self._read_json()
+                    self._json({"project": self.app.shorts.update(project_id, data)})
+                    return
+                if method == "DELETE":
+                    self._json(self.app.shorts.delete(project_id))
+                    return
+            if len(route) == 3 and route[2] == "script" and method == "POST":
+                data = self._read_json()
+                project = self.app.shorts.generate_script(
+                    project_id,
+                    model=str(data.get("model") or ""),
+                    force=parse_bool(data.get("force"), False),
+                )
+                self._json({"project": project})
+                return
+            if len(route) == 3 and route[2] == "poll" and method == "POST":
+                self._json({"project": self.app.shorts.poll(project_id)})
+                return
+            if len(route) == 3 and route[2] == "compose" and method == "POST":
+                data = self._read_json()
+                project = self.app.shorts.compose(
+                    project_id, subtitles=parse_bool(data.get("subtitles"), True)
+                )
+                self._json({"project": project})
+                return
+            if len(route) == 3 and route[2] == "cast" and method == "POST":
+                data = self._read_json()
+                self._json({"project": self.app.shorts.add_cast_member(project_id, data)}, status=201)
+                return
+            if (
+                len(route) == 4
+                and route[2] == "cast"
+                and method == "DELETE"
+            ):
+                self._json({"project": self.app.shorts.remove_cast_member(project_id, route[3])})
+                return
+            if (
+                len(route) == 5
+                and route[2] == "cast"
+                and route[4] == "references"
+                and method == "POST"
+            ):
+                data = self._read_json()
+                self._json(
+                    {
+                        "project": self.app.shorts.update_cast_references(
+                            project_id, route[3], data.get("referenceImageIds") or []
+                        )
+                    }
+                )
+                return
+            if (
+                len(route) == 5
+                and route[2] == "cast"
+                and route[4] == "candidates"
+                and method == "POST"
+            ):
+                data = self._read_json()
+                project = self.app.shorts.generate_cast_candidates(
+                    project_id, route[3], count=int(data.get("count") or 4)
+                )
+                self._json({"project": project})
+                return
+            if (
+                len(route) == 5
+                and route[2] == "cast"
+                and route[4] == "select"
+                and method == "POST"
+            ):
+                data = self._read_json()
+                project = self.app.shorts.select_cast_candidate(
+                    project_id, route[3], str(data.get("imageId") or "")
+                )
+                self._json({"project": project})
+                return
+            if (
+                len(route) == 5
+                and route[2] == "shots"
+                and route[4] == "image"
+                and method == "POST"
+            ):
+                project = self.app.shorts.generate_shot_image(project_id, route[3])
+                self._json({"project": project})
+                return
+            if (
+                len(route) == 5
+                and route[2] == "shots"
+                and route[4] == "video"
+                and method == "POST"
+            ):
+                project = self.app.shorts.start_shot_video(project_id, route[3])
+                self._json({"project": project})
+                return
+            if len(route) == 4 and route[2] == "publish" and route[3] == "prepare" and method == "POST":
+                self._json(self.app.shorts.prepare_publish(project_id))
+                return
+            if len(route) == 4 and route[2] == "publish" and route[3] == "bilibili" and method == "POST":
+                data = self._read_json()
+                if not parse_bool(data.get("confirm"), False):
+                    raise ValueError("投稿前请确认：这是用当前 B 站账号发布到公开投稿。")
+                project = self.app.shorts.get(project_id)
+                if not project.get("finalUrl"):
+                    raise ValueError("还没有合成成片")
+                media_dir = self.app.config.shorts_dir / project_id
+                final = media_dir / str(project.get("finalFile") or "final.mp4")
+                if not final.is_file():
+                    raise ValueError("成片文件不存在，请重新合成")
+                cover = media_dir / str(project.get("coverBiliFile") or "cover_bili.jpg")
+                if not cover.is_file():
+                    candidate = media_dir / str(project.get("coverFile") or "cover.jpg")
+                    cover = candidate if candidate.is_file() else None
+                texts = self.app.shorts.publish_texts(project)
+                title = str(data.get("title") or texts["title"]).strip()
+                description = str(data.get("description") or texts["description"]).strip()
+                tags = split_list(data.get("tags")) or list(texts["tags"])
+                result = self.app.bilibili.upload(
+                    video=final,
+                    title=title,
+                    description=description,
+                    tags=tags,
+                    cover=cover,
+                    tid=int(data.get("tid") or 0),
+                )
+                self.app.shorts.record_publish(project_id, "bilibili", result)
+                self._json({"ok": True, "result": result, "project": self.app.shorts.get(project_id)})
+                return
+            if len(route) == 4 and route[2] == "publish" and route[3] == "douyin" and method == "POST":
+                data = self._read_json()
+                if not parse_bool(data.get("confirm"), False):
+                    raise ValueError("发布前请确认：这是用当前抖音开放平台应用发布作品。")
+                prepared = self.app.shorts.prepare_publish(project_id)
+                package = prepared.get("package") if isinstance(prepared.get("package"), dict) else {}
+                video = str(package.get("video") or "")
+                if not video:
+                    raise ValueError("发布包还没有生成")
+                texts = package.get("texts") if isinstance(package.get("texts"), dict) else {}
+                text = str(data.get("text") or texts.get("douyinText") or texts.get("caption") or "")
+                result = self.app.douyin.publish(video=Path(video), text=text)
+                self.app.shorts.record_publish(project_id, "douyin", result)
+                self._json({"ok": True, "result": result, "project": self.app.shorts.get(project_id)})
+                return
+            if len(route) == 4 and route[2] == "publish" and route[3] == "open-folder" and method == "POST":
+                project = self.app.shorts.get(project_id)
+                folder = Path(str(project.get("packagePath") or ""))
+                root = (self.app.config.shorts_dir / project_id).resolve()
+                if not folder or not folder.is_dir():
+                    raise ValueError("发布包还没有生成")
+                if root not in folder.resolve().parents and folder.resolve() != root:
+                    raise ValueError("发布包路径不在项目目录内")
+                _open_local_path(folder)
+                self._json({"ok": True, "path": str(folder)})
+                return
+
+        # ------------------------------------------------------------------
+        # publishing channels
+        # ------------------------------------------------------------------
+        if route == ["publish", "status"] and method == "GET":
+            self._json(
+                {
+                    "bilibili": self.app.bilibili.status(),
+                    "douyin": self.app.douyin.status(),
+                    "pages": {
+                        "bilibili": "https://member.bilibili.com/platform/upload/video/frame",
+                        "douyin": "https://creator.douyin.com/creator-micro/content/upload",
+                    },
+                }
+            )
+            return
+        if route == ["publish", "bilibili", "login", "start"] and method == "POST":
+            self._json(self.app.bilibili.login_start())
+            return
+        if route == ["publish", "bilibili", "login", "poll"] and method == "POST":
+            data = self._read_json()
+            self._json(self.app.bilibili.login_poll(str(data.get("key") or "")))
+            return
+        if route == ["publish", "bilibili", "logout"] and method == "POST":
+            self._json(self.app.bilibili.clear_login())
+            return
+        if route == ["publish", "douyin"] and method == "PUT":
+            data = self._read_json()
+            self._json(
+                self.app.douyin.save_credentials(
+                    str(data.get("accessToken") or ""), str(data.get("openId") or "")
+                )
+            )
+            return
+        if route == ["publish", "douyin", "logout"] and method == "POST":
+            self._json(self.app.douyin.clear_credentials())
+            return
+        if route == ["publish", "open-page"] and method == "POST":
+            data = self._read_json()
+            platform = str(data.get("platform") or "")
+            pages = {
+                "bilibili": "https://member.bilibili.com/platform/upload/video/frame",
+                "douyin": "https://creator.douyin.com/creator-micro/content/upload",
+            }
+            url = pages.get(platform)
+            if not url:
+                raise ValueError("不支持的发布平台")
+            _open_url(url)
+            self._json({"ok": True, "url": url})
             return
 
         if route == ["prompts"]:
@@ -778,6 +1188,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 arc_size=int(data.get("arcSize") or 8),
                 style_key=str(data.get("styleKey") or ""),
                 gag_enabled=parse_bool(data.get("gagEnabled")),
+                tone_key=str(data.get("toneKey") or ""),
+                tone=data.get("tone") if isinstance(data.get("tone"), dict) else None,
             )
             self._json({"season": season}, status=201)
             return
@@ -797,6 +1209,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 season = self.app.seasons.update(
                     season_id,
                     gag_enabled=parse_bool(data.get("gagEnabled")) if "gagEnabled" in data else None,
+                    tone_key=str(data.get("toneKey") or "") if "toneKey" in data else None,
+                    tone=data.get("tone") if isinstance(data.get("tone"), dict) else None,
                 )
                 self._json({"season": season})
                 return
@@ -994,6 +1408,40 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             len(route) == 5
             and route[0] == "episodes"
             and route[2] == "scenes"
+            and route[4] == "pose"
+            and method == "POST"
+        ):
+            # 给一镜挂骨架；generate=true 就顺手按这个姿态出首帧并挂上。
+            data = self._read_json()
+            pose_id = str(data.get("poseId") or "")
+            episode = self.app.episodes.set_scene_pose(route[1], route[3], pose_id)
+            result: dict[str, Any] = {"episode": episode}
+            if parse_bool(data.get("generate")):
+                scene = next(
+                    (item for item in (episode.get("scenes") or []) if str(item.get("id")) == str(route[3])),
+                    None,
+                )
+                prompt = str(data.get("prompt") or "").strip()
+                if not prompt and scene:
+                    prompt = str(scene.get("videoPrompt") or scene.get("prompt") or "").strip()
+                if not prompt:
+                    raise ValueError("这一镜没有提示词，先补一句再出图")
+                payload = dict(data)
+                payload["poseId"] = pose_id
+                rendered = self._pose_two_stage(payload, prompt=prompt)
+                cloud_images = (rendered.get("cloud") or {}).get("images") or []
+                if cloud_images:
+                    episode = self.app.episodes.set_keyframe(
+                        route[1], route[3], str(cloud_images[0]["id"]), role="first", event=""
+                    )
+                    rendered["episode"] = episode
+                result = rendered
+            self._json(result, status=201)
+            return
+        if (
+            len(route) == 5
+            and route[0] == "episodes"
+            and route[2] == "scenes"
             and route[4] == "keyframe"
             and method == "POST"
         ):
@@ -1091,6 +1539,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 style_key=str(data.get("styleKey") or ""),
                 generate_audio=parse_bool(data.get("generateAudio")),
                 gag_enabled=parse_bool(data.get("gagEnabled")),
+                tone_key=str(data.get("toneKey") or ""),
+                tone=data.get("tone") if isinstance(data.get("tone"), dict) else None,
                 notes=str(data.get("notes") or ""),
                 chapters=data.get("chapters") if isinstance(data.get("chapters"), list) else None,
             )
@@ -1123,6 +1573,33 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     status=201,
                 )
                 return
+            if len(route) == 4 and route[2] == "voice" and method == "POST":
+                data = self._read_json()
+                if route[3] == "plan":
+                    self._json({"episode": self.app.episodes.voice_plan(episode_id)}, status=201)
+                    return
+                if route[3] == "synthesize":
+                    self._json(
+                        {
+                            "episode": self.app.episodes.voice_synthesize(
+                                episode_id,
+                                engine=str(data.get("engine") or ""),
+                                only_missing=parse_bool(data.get("onlyMissing", True)),
+                            )
+                        }
+                    )
+                    return
+                if route[3] == "performance":
+                    self._json(
+                        {
+                            "episode": self.app.episodes.voice_performance(
+                                episode_id,
+                                lines=data.get("lines") if isinstance(data.get("lines"), list) else [],
+                            )
+                        },
+                        status=201,
+                    )
+                    return
             if len(route) == 2:
                 if method == "GET":
                     self._json({"episode": self.app.episodes.get(episode_id)})
@@ -1292,6 +1769,183 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+        if route == ["voices"]:
+            if method == "GET":
+                self._json({"voices": voice_layer.list_cards(self.app.config)})
+                return
+        if len(route) == 2 and route[0] == "voices":
+            character_id = route[1]
+            if method == "GET":
+                card = voice_layer.load_card(self.app.config, character_id)
+                self._json({"voice": card})
+                return
+            if method in {"PUT", "PATCH", "POST"}:
+                data = self._read_json()
+                card = voice_layer.save_card(self.app.config, character_id, data)
+                self._json({"voice": card})
+                return
+
+        # ---------------- LoRA：登记 / 绑定 / 数据集 / 训练 ----------------
+        if route == ["loras"] and method == "GET":
+            self._json(self.app.loras.list())
+            return
+        if route == ["loras", "scan"] and method == "POST":
+            self._json(self.app.loras.scan())
+            return
+        if route == ["loras", "import"] and method == "POST":
+            data = self._read_json()
+            record = self.app.loras.import_file(
+                str(data.get("path") or ""),
+                name=str(data.get("name") or ""),
+                character_id=str(data.get("characterId") or ""),
+                trigger=str(data.get("trigger") or ""),
+            )
+            self._json({"lora": record}, status=201)
+            return
+        if route == ["loras", "settings"]:
+            if method == "GET":
+                self._json(self.app.loras.trainers())
+                return
+            if method in {"PUT", "POST"}:
+                self._json(self.app.loras.save_trainer_settings(self._read_json()))
+                return
+        if route == ["loras", "jobs"] and method == "GET":
+            self._json({"jobs": self.app.loras.jobs()})
+            return
+        if route == ["workbench"] and method == "GET":
+            self._workbench()
+            return
+        if len(route) == 4 and route[0] == "characters" and route[2] == "lora" and method == "POST":
+            data = self._read_json()
+            if route[3] == "dataset":
+                self._json({"dataset": self.app.loras.dataset(route[1], data)}, status=201)
+                return
+            if route[3] == "train":
+                self._json({"job": self.app.loras.train(route[1], data)}, status=201)
+                return
+        if len(route) == 3 and route[0] == "characters" and route[2] == "lora":
+            if method in {"POST", "PUT"}:
+                data = self._read_json()
+                self._json(
+                    self.app.loras.bind(
+                        route[1],
+                        str(data.get("loraId") or data.get("id") or ""),
+                        data.get("strength"),
+                    )
+                )
+                return
+            if method == "DELETE":
+                self._json(self.app.loras.unbind(route[1]))
+                return
+        if len(route) == 2 and route[0] == "loras":
+            lora_id = route[1]
+            if method == "GET":
+                record = self.app.loras.get(lora_id)
+                if not record:
+                    raise KeyError("LoRA 不存在")
+                self._json({"lora": record})
+                return
+            if method in {"PUT", "PATCH"}:
+                self._json({"lora": self.app.loras.update(lora_id, self._read_json())})
+                return
+            if method == "DELETE":
+                remove_file = parse_bool(
+                    (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("file") or ["0"])[0]
+                )
+                self.app.loras.delete(lora_id, remove_file=remove_file)
+                self._json({"ok": True})
+                return
+
+        # ---------------- 姿势库：骨架 / 出图 ----------------
+        if route == ["poses"]:
+            if method == "GET":
+                self._json(
+                    self.app.poses.list(
+                        query=self._query(query, "q"),
+                        limit=self._int_query(query, "limit", 600, 1, 2000),
+                    )
+                )
+                return
+            if method == "POST":
+                data = self._read_json()
+                pose = data.get("pose")
+                if not isinstance(pose, dict):
+                    raise ValueError("缺少 pose（关节坐标）")
+                self._json(
+                    {
+                        "pose": self.app.poses.save(
+                            name=str(data.get("name") or "手动姿势"),
+                            pose={str(k): v for k, v in pose.items() if isinstance(v, list)},
+                            tags=data.get("tags") if isinstance(data.get("tags"), list) else [],
+                            source={"platform": "manual"},
+                        )
+                    },
+                    status=201,
+                )
+                return
+        if route == ["poses", "status"] and method == "GET":
+            self._json({"comfy": self.app.poses.comfy_status()})
+            return
+        if route == ["comfy", "health"] and method == "GET":
+            self._json({"comfy": ComfyClient(self.app.config).health()})
+            return
+        if route == ["comfy", "launch"] and method == "POST":
+            # 探活；没跑就拉起并等就绪。body {"launch": false} 只探活不拉。
+            data = self._read_json()
+            client = ComfyClient(self.app.config)
+            health = client.ensure_running(launch=bool(data.get("launch", True)))
+            self._json({"comfy": health}, status=200 if health.get("available") else 503)
+            return
+        if route == ["poses", "generate"] and method == "POST":
+            data = self._read_json()
+            settings = self.app.config.load_settings()
+            model = str(settings.get("comfy_ckpt") or "")
+            result = self.app.poses.generate(
+                pose_id=str(data.get("poseId") or ""),
+                prompt=str(data.get("prompt") or ""),
+                negative=str(data.get("negative") or ""),
+                seed=int(data.get("seed") or 0),
+                steps=int(data.get("steps") or 28),
+                cfg=float(data.get("cfg") or 6.5),
+                strength=float(data.get("strength") or 1.0),
+                title=str(data.get("title") or "姿势出图"),
+                ckpt=str(data.get("ckpt") or ""),
+            )
+            self._record_image_cost(len(result.get("images") or []), model=model, label="pose-image")
+            self._json(result, status=201)
+            return
+        if (
+            len(route) == 2
+            and route[0] == "poses"
+            and route[1] not in {"status", "models", "generate", "generate2stage", "score"}
+        ):
+            pose_id = route[1]
+            if method == "GET":
+                record = self.app.poses.get(pose_id)
+                if not record:
+                    raise KeyError("姿势不存在")
+                self._json({"pose": record})
+                return
+            if method == "DELETE":
+                self.app.poses.delete(pose_id)
+                self._json({"ok": True})
+                return
+
+        if route == ["poses", "models"] and method == "GET":
+            self._json(self.app.poses.models())
+            return
+        if route == ["poses", "generate2stage"] and method == "POST":
+            self._json(self._pose_two_stage(self._read_json()), status=201)
+            return
+        if route == ["poses", "score"] and method == "POST":
+            data = self._read_json()
+            image_ids = [str(item) for item in (data.get("imageIds") or []) if str(item).strip()]
+            pose_id = str(data.get("poseId") or "")
+            if not image_ids:
+                raise ValueError("缺少 imageIds")
+            self._json({"ranking": self.app.poses.rank(image_ids, pose_id)})
+            return
+
         if route == ["characters"]:
             if method == "GET":
                 self._list_characters(query)
@@ -1299,6 +1953,10 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             if method == "POST":
                 data = self._read_json()
                 character = self.app.library.create_character(data)
+                lora = self.app.loras.public_record(
+                    str(character.get("loraId") or ""), float(character.get("loraStrength") or 0.8)
+                )
+                character["lora"] = lora
                 self._json({"character": character}, status=201)
                 return
         if route == ["feedback"] and method == "POST":
@@ -1403,6 +2061,109 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 pass
             self._json({"images": images, "prompt": prompt, "count": len(images)})
             return
+        if (
+            len(route) == 3
+            and route[0] == "images"
+            and route[2] == "regenerate"
+            and method == "POST"
+        ):
+            # 「同种子重画」：只改提示词，采样参数沿用原图。本地通道才做得动。
+            data = self._read_json()
+            image = self.app.library.get_image(route[1])
+            if not image:
+                raise KeyError("影像不存在")
+            prompt = str(data.get("prompt") or "").strip() or self._vary_prompt(image)
+            if not prompt:
+                raise ValueError("重画需要一句新的提示词")
+            overrides = {
+                key: data[key]
+                for key in ("seed", "steps", "cfg", "control_strength",
+                            "lora_name", "lora_weight", "negative")
+                if data.get(key) not in (None, "")
+            }
+            service = ImageGenerationService(self.app.library, self.app.config)
+            if not service.controls_from_image(image) and not overrides:
+                raise ValueError(
+                    "这张图是云端出的，没有记种子，没法按原样重画。"
+                    "用「照这张再来」走参考图路线，或者先把出图通道切到本地 ComfyUI。"
+                )
+            result = service.regenerate_from(
+                image.id,
+                prompt=prompt,
+                controls=overrides,
+                model=str(data.get("model") or ""),
+                size=str(data.get("size") or ""),
+            )
+            if result.get("provider") != "comfyui":
+                self._record_image_cost(
+                    int(result.get("count") or 0),
+                    model=str(data.get("model") or ""),
+                    label="image-regenerate",
+                )
+            self._json(result, status=201)
+            return
+        if route == ["images", "best"] and method == "POST":
+            # 本地免费抽卡：渲 N 条 → 打分 → 取最好。云端默认只渲 1 条（省钱闸）。
+            data = self._read_json()
+            prompt = str(data.get("prompt") or "").strip()
+            if not prompt:
+                raise ValueError("提示词不能为空")
+            settings = self.app.config.load_settings()
+            pose_id = str(data.get("poseId") or "").strip()
+            pose_record = self.app.poses.get(pose_id) if pose_id else None
+            if pose_id and not pose_record:
+                raise KeyError("姿势不存在")
+
+            controls: dict[str, Any] = {}
+            if pose_record:
+                controls["control_pose"] = pose_record["pose"]
+                controls["control_strength"] = float(data.get("strength") or 1.0)
+            if data.get("steps"):
+                controls["steps"] = int(data["steps"])
+            if data.get("cfg"):
+                controls["cfg"] = float(data["cfg"])
+            if data.get("loraName"):
+                controls["lora_name"] = str(data["loraName"])
+                controls["lora_weight"] = float(data.get("loraWeight") or 1.0)
+
+            score_fn = None
+            if pose_record:
+
+                def score_fn(image_id: str, _pose: str = pose_id) -> float:
+                    payload = self.app.poses.score(image_id, _pose) or {}
+                    return float(payload.get("score") or 0.0)
+
+            character_id = data.get("characterId")
+            refs = [
+                str(value) for value in (data.get("referenceImageIds") or []) if str(value).strip()
+            ][:4]
+            result = ImageGenerationService(self.app.library, self.app.config).generate_best(
+                rounds=int(data.get("rounds") or 8),
+                threshold=float(data.get("threshold") or 0.85),
+                seed=int(data["seed"]) if data.get("seed") else None,
+                score_fn=score_fn,
+                max_seconds=float(data["maxSeconds"]) if data.get("maxSeconds") else None,
+                controls=controls,
+                allow_paid_rounds=bool(data.get("allowPaidRounds")),
+                prompt=prompt,
+                prompt_id=None,
+                model=str(data.get("model") or settings["image_model"]),
+                size=str(data.get("size") or "768x1344"),
+                watermark=False,
+                character_id=str(character_id).strip() if character_id else None,
+                reference_image_ids=refs,
+                title_suffix="抽卡",
+                extra_tags=["抽卡"],
+                style_key=str(data.get("styleKey") or ""),
+            )
+            if result.get("provider") != "comfyui":
+                self._record_image_cost(
+                    int(result.get("rounds") or 0) or 1,
+                    model=str(data.get("model") or ""),
+                    label="image-best",
+                )
+            self._json(result, status=201)
+            return
         if route == ["taste"] and method == "GET":
             scope = self._query(query, "scope")
             self._json({"taste": self.app.taste.scoped(scope).summary()})
@@ -1478,7 +2239,14 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             return
 
         if route == ["lab", "parameters"] and method == "GET":
-            self._json({"groups": PARAMETER_GROUPS, "defaults": DEFAULTS, "presets": PRESETS})
+            self._json(
+                {
+                    "groups": PARAMETER_GROUPS,
+                    "defaults": DEFAULTS,
+                    "presets": PRESETS,
+                    "img2imgStyles": img2img_style_options(),
+                }
+            )
             return
         if route == ["lab", "preview"] and method == "POST":
             self._lab_preview()
@@ -1546,17 +2314,44 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 character = self.app.library.get_character(character_id)
                 if not character:
                     raise KeyError("人物卡不存在")
-                self._json({"character": self.app.library.character_detail(character)})
+                detail = self.app.library.character_detail(character)
+                detail["lora"] = self.app.loras.resolve(character)
+                self._json({"character": detail})
                 return
             if method == "PUT":
                 data = self._read_json()
                 character = self.app.library.update_character(character_id, data)
+                character["lora"] = self.app.loras.public_record(
+                    str(character.get("loraId") or ""), float(character.get("loraStrength") or 0.8)
+                )
                 self._json({"character": character})
                 return
             if method == "DELETE":
                 self.app.library.delete_character(character_id)
                 self._json({"ok": True})
                 return
+
+        if (
+            len(route) == 3
+            and route[0] == "images"
+            and route[2] == "describe-look"
+            and method == "POST"
+        ):
+            image = self.app.library.get_image(route[1])
+            if not image:
+                raise KeyError("影像不存在")
+            path = self.app.config.images_dir / image.file
+            from .vision import VisualAuditor
+
+            auditor = VisualAuditor(self.app.config)
+            if not auditor.available():
+                raise ValueError("没有配置 DeepSeek Key，无法解析参考图；先到设置里填 Key。")
+            try:
+                look = auditor.describe_look(path)
+            except Exception as exc:  # noqa: BLE001 - 交给 HTTP 层转成可读错误
+                raise ValueError(str(exc)) from exc
+            self._json({"imageId": image.id, "look": look})
+            return
 
         if route == ["images"]:
             if method == "GET":
@@ -1687,11 +2482,150 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         data["coverUrl"] = images[0]["thumbUrl"] if images else None
         return data
 
+    def _pose_two_stage(self, data: dict[str, Any], prompt: str = "") -> dict[str, Any]:
+        """两段式出图：本地骨架保姿势 → 云端重绘保画质 → 两段都量一次姿态分。
+
+        localCount > 1 时先在本地多出几张（免费），挑姿态分最高的那张再去云端（花钱）。
+        """
+        pose_id = str(data.get("poseId") or "")
+        text = str(prompt or data.get("prompt") or "").strip()
+        if not text:
+            raise ValueError("提示词不能为空")
+        settings = self.app.config.load_settings()
+        local_count = max(1, min(4, int(data.get("localCount") or 1)))
+        base_seed = int(data.get("seed") or 0)
+        local_runs: list[dict[str, Any]] = []
+        for index in range(local_count):
+            local = self.app.poses.generate(
+                pose_id=pose_id,
+                prompt=text,
+                negative=str(data.get("negative") or ""),
+                seed=(base_seed + index) if base_seed else 0,
+                steps=int(data.get("steps") or 28),
+                cfg=float(data.get("cfg") or 6.5),
+                strength=float(data.get("strength") or 1.0),
+                title="两段式·本地",
+                ckpt=str(data.get("ckpt") or ""),
+            )
+            images = local.get("images") or []
+            if not images:
+                continue
+            local_runs.append({"image": images[0], "score": self.app.poses.score(images[0]["id"], pose_id)})
+        if not local_runs:
+            raise ValueError("本地出图失败")
+        local_runs.sort(key=lambda row: row["score"].get("score") or 0, reverse=True)
+        best = local_runs[0]
+        cloud = self.app.image_generation.generate(
+            prompt=text,
+            prompt_id=None,
+            model=str(data.get("model") or settings["image_model"]),
+            size=str(data.get("size") or settings["default_image_size"]),
+            watermark=False,
+            character_id=str(data.get("characterId") or "") or None,
+            reference_image_ids=[best["image"]["id"]],
+            title_suffix="两段式·云端",
+            extra_tags=["两段式", pose_id],
+        )
+        cloud_images = cloud.get("images") or []
+        cloud_score = self.app.poses.score(cloud_images[0]["id"], pose_id) if cloud_images else {}
+        self._record_image_cost(len(cloud_images), model=str(data.get("model") or ""), label="pose-2stage")
+        return {
+            "poseId": pose_id,
+            "local": {
+                "images": [row["image"] for row in local_runs],
+                "scores": [row["score"] for row in local_runs],
+                "score": best["score"],
+                "picked": best["image"]["id"],
+            },
+            "cloud": {"images": cloud_images, "score": cloud_score},
+        }
+
+    def _lora_for(self, item: dict[str, Any]) -> dict[str, Any] | None:
+        return self.app.loras.public_record(
+            str(item.get("loraId") or ""), float(item.get("loraStrength") or 0.8)
+        )
+
     def _list_characters(self, query: dict[str, list[str]]) -> None:
         q = self._query(query, "q")
         people = query.get("people", [])
         limit = self._int_query(query, "limit", 200, 1, 500)
-        self._json(self.app.library.search_characters(query=q, people=people, limit=limit))
+        result = self.app.library.search_characters(query=q, people=people, limit=limit)
+        for item in result.get("items") or []:
+            item["lora"] = self._lora_for(item)
+        self._json(result)
+
+    def _workbench(self) -> None:
+        """资产库工作台：一次拿齐人物 / 场景 / 道具的就绪度。"""
+        library = self.app.library
+        loras = self.app.loras
+        config = self.app.config
+        quoted = urllib.parse.quote
+
+        cast: list[dict[str, Any]] = []
+        result = library.search_characters(query="", limit=500)
+        for item in result.get("items") or []:
+            character = library.get_character(str(item.get("id") or ""))
+            if not character:
+                continue
+            dataset_dir = config.lora_datasets_dir / character.id
+            manifest = read_json(dataset_dir / "manifest.json", {}) if dataset_dir.is_dir() else {}
+            manifest = manifest if isinstance(manifest, dict) else {}
+            item["lora"] = loras.resolve(character)
+            item["dataset"] = {
+                "exists": bool(manifest),
+                "count": int(manifest.get("count") or 0),
+                "trigger": str(manifest.get("trigger") or ""),
+                "folder": str(dataset_dir),
+            }
+            cast.append(item)
+
+        def asset_cards(category: str) -> list[dict[str, Any]]:
+            cards = []
+            for asset in self.app.assets.list(category=category):
+                images = [
+                    library.get_image(str(image_id))
+                    for image_id in (asset.get("imageIds") or [])
+                ]
+                images = [image for image in images if image]
+                latest = images[-1] if images else None
+                cards.append(
+                    {
+                        "id": str(asset.get("id") or ""),
+                        "name": str(asset.get("name") or ""),
+                        "summary": str(asset.get("summary") or ""),
+                        "prompt": str(asset.get("prompt") or ""),
+                        "imageCount": len(images),
+                        "imageId": latest.id if latest else "",
+                        "thumbUrl": f"/media/thumbs/{quoted(latest.thumb)}" if latest else "",
+                        "imageUrl": f"/media/images/{quoted(latest.file)}" if latest else "",
+                        "updated": str(asset.get("updated") or ""),
+                    }
+                )
+            return cards
+
+        scenes = asset_cards("scene")
+        props = asset_cards("prop")
+        lora_list = loras.list()
+        self._json(
+            {
+                "cast": cast,
+                "scenes": scenes,
+                "props": props,
+                "loras": lora_list.get("items") or [],
+                "loraStats": lora_list.get("stats") or {},
+                "trainer": loras.trainers(),
+                "jobs": loras.jobs()[:6],
+                "stats": {
+                    "cast": len(cast),
+                    "castWithLora": sum(1 for item in cast if item.get("lora")),
+                    "castWithDataset": sum(1 for item in cast if item["dataset"]["exists"]),
+                    "scenes": len(scenes),
+                    "scenesWithImage": sum(1 for item in scenes if item["imageCount"]),
+                    "props": len(props),
+                    "propsWithImage": sum(1 for item in props if item["imageCount"]),
+                },
+            }
+        )
 
     def _list_images(self, query: dict[str, list[str]]) -> None:
         q = self._query(query, "q")
@@ -1855,12 +2789,18 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         character = self.app.library.get_character(character_id) if character_id else None
         if character_id and not character:
             raise KeyError("人物卡不存在")
+        reference_mode = parse_bool(data.get("referenceMode"))
+        references = self._lab_references(data)
+        if reference_mode and not references:
+            raise ValueError("图生图需要至少一张参考图；先上传或选择参考图。")
         style_key = ""
         preset = None
         if character:
             style_key = normalize_style_key(
                 str(data.get("styleKey") or character.style_key or DEFAULT_STYLE_KEY)
             )
+            if style_key == "original" and not references:
+                raise ValueError("「原图画风」需要至少一张参考图；先上传或选择参考图，再用这个画风。")
             preset = resolve_style(style_key)
             old_style = (
                 normalize_style_key(character.style_key) if character.style_key else ""
@@ -1874,31 +2814,68 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 raise KeyError("提示词不存在")
             prompt_text = prompt.prompt
         if not prompt_text and character and preset is not None:
-            look = look_text(character)
-            asset_text = self.app.assets.describe_character(character.assets)
-            style_suffix = self.app.style_bible.prompt_suffix()
-            style_negative = self.app.style_bible.negative_suffix()
-            negative = self._full_body_negative(preset)
-            if style_negative:
-                negative = "；".join(part for part in (negative, style_negative) if part)
-            style_character = str(preset.get("character") or "").strip()
-            prompt_text = "".join(
-                part for part in (
-                    f"{look}。" if look else "",
-                    asset_text if not look and asset_text else "",
-                    self.app.episodes._age_guard(character),
-                    self.app.episodes._gender_guard(character),
-                    f"{style_character}。" if style_character else "",
-                    f"{style_suffix}。" if style_suffix else "",
-                    PROPORTION_HALF,
-                    "半身像，三分之四侧身，干净的中性灰背景，柔和棚拍光，"
-                    "统一的面部特征与发型，角色参考图，无文字、无水印。",
-                    f"反向约束（画面不要出现）：{negative}。" if negative else "",
-                ) if part
-            )
+            if reference_mode:
+                prompt_text = self.app.episodes._character_reference_prompt(
+                    character,
+                    style_key,
+                    reference_count=len(references),
+                )
+            elif references:
+                prompt_text = self.app.episodes._character_reference_prompt(
+                    character,
+                    style_key,
+                    reference_count=len(references),
+                )
+            else:
+                look = look_text(character)
+                asset_text = self.app.assets.describe_character(character.assets)
+                style_suffix = self.app.style_bible.prompt_suffix()
+                style_negative = self.app.style_bible.negative_suffix()
+                negative = self._full_body_negative(preset)
+                if style_negative:
+                    negative = "；".join(part for part in (negative, style_negative) if part)
+                style_character = str(preset.get("character") or "").strip()
+                prompt_text = "".join(
+                    part for part in (
+                        f"{look}。" if look else "",
+                        asset_text if not look and asset_text else "",
+                        self.app.episodes._age_guard(character),
+                        self.app.episodes._gender_guard(character),
+                        f"{style_character}。" if style_character else "",
+                        f"{style_suffix}。" if style_suffix else "",
+                        PROPORTION_HALF,
+                        "半身像，三分之四侧身，干净的中性灰背景，柔和棚拍光，"
+                        "统一的面部特征与发型，角色参考图，无文字、无水印。",
+                        f"反向约束（画面不要出现）：{negative}。" if negative else "",
+                    ) if part
+                )
         if not prompt_text:
             raise ValueError("提示词不能为空")
-        if character and preset is not None and str(preset["character"]) not in prompt_text:
+        if reference_mode and character:
+            # A hand-edited img2img prompt may have dropped the age/gender
+            # guards; keep them without rebuilding the user's wording.
+            guards = "".join(
+                part
+                for part in (
+                    self.app.episodes._age_guard(character),
+                    self.app.episodes._gender_guard(character),
+                )
+                if part
+            )
+            if guards and guards not in prompt_text:
+                marker = "只生成这一个角色"
+                index = prompt_text.rfind(marker)
+                prompt_text = (
+                    prompt_text[:index] + guards + prompt_text[index:]
+                    if index >= 0
+                    else prompt_text + guards
+                )
+        if (
+            character
+            and preset is not None
+            and not reference_mode
+            and str(preset["character"]) not in prompt_text
+        ):
             # A hand-edited prompt must not silently escape the project's
             # style.  Re-append the lock and the negative words if the user
             # removed them（画风提示词被清空的预设不补，避免"画风锁定：。"）。
@@ -1924,8 +2901,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             size=size,
             watermark=parse_bool(data.get("watermark")),
             character_id=character_id,
-            reference_image_ids=self._lab_references(data),
-            extra_tags=[f"画风:{preset['label']}"] if preset else None,
+            reference_image_ids=references,
+            extra_tags=([f"画风:{preset['label']}"] if preset else []) + (["图生图"] if reference_mode else []),
             style_key=style_key,
         )
         if character and preset is not None:
@@ -1934,7 +2911,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._record_image_cost(len(images), model=str(data.get("model") or ""), label="manual-image")
             current = self.app.library.get_character(character.id)
             patch: dict[str, Any] = {}
-            if current and (set_default or not current.style_key):
+            if current and (set_default or not current.style_key) and style_key != "original":
                 patch["styleKey"] = style_key
             if images and (set_default or not (current.base_image_id if current else "")):
                 patch["baseImageId"] = images[-1]["id"]
@@ -1943,6 +2920,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             result["styleKey"] = style_key
             result["styleLabel"] = preset["label"]
             result["prompt"] = prompt_text
+            result["referenceMode"] = reference_mode
         result["stats"] = self.app.library.stats()
         self._json(result)
 
@@ -1977,22 +2955,37 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 refs.append(image.id)
         return refs[:4]
 
-    def _lab_prompt(self, character: Character, style_key: str, references: list[str]) -> str:
-        prompt = self.app.episodes._character_image_prompt(character, style_key)
+    def _lab_prompt(
+        self,
+        character: Character,
+        style_key: str,
+        references: list[str],
+        *,
+        extra_negative: str = "",
+    ) -> str:
         if references:
-            prompt += (
-                "\n参考图只用于锁定脸型、五官比例、发型、服装和 3D CG 渲染风格；"
-                "生成同一个角色的定妆图，不要复制参考图的背景、文字、水印或多余人物。"
+            return self.app.episodes._character_reference_prompt(
+                character,
+                style_key,
+                reference_count=len(references),
+                extra_negative=extra_negative,
             )
-        return prompt
+        return self.app.episodes._character_image_prompt(character, style_key)
+
+    def _lab_style_key(self, data: dict[str, Any], base: Character, references: list[str]) -> str:
+        style_key = normalize_style_key(
+            str(data.get("styleKey") or base.style_key or DEFAULT_STYLE_KEY)
+        )
+        if style_key == "original" and not references:
+            raise ValueError("「原图画风」需要至少一张参考图；先上传或选择参考图，再用这个画风。")
+        return style_key
 
     def _lab_preview(self) -> None:
         data = self._read_json()
         base, values, name = self._lab_base(data)
         fields = compose_fields(base, values, name or default_name(base, values))
-        style_key = normalize_style_key(
-            str(data.get("styleKey") or base.style_key or DEFAULT_STYLE_KEY)
-        )
+        refs = self._lab_references(data)
+        style_key = self._lab_style_key(data, base, refs)
         preset = resolve_style(style_key)
         temp = Character(
             id="preview",
@@ -2015,11 +3008,18 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             style_key=style_key,
             assets=fields.get("assets") or {},
         )
-        refs = self._lab_references(data)
-        prompt = self._lab_prompt(temp, style_key, refs) + prompt_suffix(fields)
+        prompt = self._lab_prompt(
+            temp,
+            style_key,
+            refs,
+            extra_negative=str(fields.get("negative") or ""),
+        )
+        if not refs:
+            prompt += prompt_suffix(fields)
         self._json(
             {
                 "prompt": prompt,
+                "sourceLook": fields.get("appearance") or "",
                 "fields": {key: value for key, value in fields.items() if key != "render"},
                 "render": fields.get("render") or "",
                 "params": values,
@@ -2033,22 +3033,32 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         data = self._read_json()
         base, values, name = self._lab_base(data)
         fields = compose_fields(base, values, name or default_name(base, values))
-        style_key = normalize_style_key(
-            str(data.get("styleKey") or base.style_key or DEFAULT_STYLE_KEY)
-        )
+        refs = self._lab_references(data)
+        style_key = self._lab_style_key(data, base, refs)
         preset = resolve_style(style_key)
+        # "原图画风" is a generation mode, not a reproducible project style.
+        # Keep the new card's locked style on the base style so later text-only
+        # generations still have a valid preset.
+        card_style_key = base.style_key if style_key == "original" else style_key
         created = self.app.library.create_character(dict(fields))
         character = self.app.library.get_character(str(created["id"]))
         if not character:
             raise ValueError("参数卡创建失败")
-        refs = self._lab_references(data)
-        prompt = self._lab_prompt(character, style_key, refs) + prompt_suffix(fields)
+        prompt = self._lab_prompt(
+            character,
+            style_key,
+            refs,
+            extra_negative=str(fields.get("negative") or ""),
+        )
+        if not refs:
+            prompt += prompt_suffix(fields)
         if parse_bool(data.get("skipImage")):
             self._json(
                 {
                     "character": created,
                     "image": None,
                     "prompt": prompt,
+                    "sourceLook": fields.get("appearance") or "",
                     "fields": {key: value for key, value in fields.items() if key != "render"},
                     "render": fields.get("render") or "",
                     "params": values,
@@ -2088,7 +3098,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 {
                     "imageIds": [image["id"]],
                     "baseImageId": image["id"],
-                    "styleKey": style_key,
+                    "styleKey": card_style_key,
                 },
             )
         except Exception:
@@ -2103,6 +3113,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 "character": updated,
                 "image": image,
                 "prompt": prompt,
+                "sourceLook": fields.get("appearance") or "",
                 "fields": {key: value for key, value in fields.items() if key != "render"},
                 "render": fields.get("render") or "",
                 "params": values,
@@ -2608,11 +3619,12 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         character = self.app.library.get_character(character_id)
         if not character:
             raise KeyError("人物卡不存在")
+        has_structured = bool(character.face or character.hair or character.body)
         removed = list(dict.fromkeys(
             style_words_in(character.face)
             + style_words_in(character.hair)
             + style_words_in(character.body)
-            + style_words_in(character.appearance)
+            + ([] if has_structured else style_words_in(character.appearance))
             + style_words_in(character.outfit)
             + style_words_in(character.outfit_top)
             + style_words_in(character.outfit_bottom)
@@ -2634,7 +3646,11 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 "socks": strip_style_words(character.socks),
                 "shoes": strip_style_words(character.shoes),
                 "accessories": strip_style_words(character.accessories),
-                "appearance": strip_style_words(character.appearance),
+                "appearance": (
+                    strip_style_words(character.appearance)
+                    if not has_structured
+                    else character.appearance
+                ),
                 "outfit": strip_style_words(character.outfit),
             },
         )
@@ -2752,6 +3768,24 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             "chapterSourceDir": "chapter_source_dir",
             "promptMode": "prompt_mode",
             "networkProxy": "network_proxy",
+            # 出图/出视频通道 + 本地 ComfyUI 参数（providers.provider_kind 读这两个）
+            "imageProvider": "image_provider",
+            "videoProvider": "video_provider",
+            "comfyHost": "comfy_host",
+            "comfyCkpt": "comfy_ckpt",
+            "comfyControlnet": "comfy_controlnet",
+            "comfyInputDir": "comfy_input_dir",
+            "comfyIpadapter": "comfy_ipadapter",
+            "comfyClipVision": "comfy_clip_vision",
+            "comfyIpadapterWeight": "comfy_ipadapter_weight",
+            "comfyAutostart": "comfy_autostart",
+            "comfyLaunchBat": "comfy_launch_bat",
+            "comfyLaunchTimeout": "comfy_launch_timeout",
+            "voiceRoot": "voiceRoot",
+            "voiceEngine": "voiceEngine",
+            "voicePython": "voicePython",
+            "voicePythons": "voicePythons",
+            "voiceTakes": "voiceTakes",
         }
         for source, target in mapping.items():
             if source in data:
@@ -2782,4 +3816,6 @@ def make_handler(context: AppContext):
 
     BoundHandler.context = context
     return BoundHandler
+
+
 

@@ -165,6 +165,7 @@ const state = {
   libraryTab: "desk",
   taxonomy: [],
   styles: [],
+  tones: [],
   wardrobe: null,
   settings: null,
   stats: {},
@@ -273,6 +274,28 @@ const state = {
     loaded: false,
     loading: false,
   },
+  poses: {
+    items: [],
+    total: 0,
+    stats: null,
+    comfy: null,
+    q: "",
+    loaded: false,
+    loading: false,
+  },
+  loras: {
+    items: [],
+    stats: {},
+    trainer: null,
+    settings: {},
+    comfyDir: "",
+    dir: "",
+    workbench: null,
+    workbenchError: "",
+    loaded: false,
+    loading: false,
+    jobs: [],
+  },
   videos: {
     items: [],
     loaded: false,
@@ -297,6 +320,20 @@ const ASPECT_TO_SIZE = {
 };
 
 const SEEDREAM_55_MODEL = "doubao-seedream-5-5-261028";
+// Img2img-only style: the reference image owns the look.  Not part of the
+// project style list (the backend hides it from /api/bootstrap).
+const IMG2IMG_STYLE = { key: "original", label: "原图画风" };
+const IMG2IMG_STYLE_NOTE = "只用于图生图：不追加预设画风，线条、上色、材质、光影全部跟随参考图。";
+
+const TONE_AXES = [
+  { key: "bright", label: "明暗", low: "阴郁", high: "明亮" },
+  { key: "energy", label: "能量", low: "静", high: "动" },
+  { key: "control", label: "控制", low: "退让", high: "压迫" },
+  { key: "warmth", label: "温度", low: "冷", high: "暖" },
+  { key: "weight", label: "重量", low: "轻", high: "重" },
+  { key: "stylization", label: "表演", low: "收着", high: "夸张" },
+];
+const TONE_FUNCTIONS = ["建立", "升级", "揭示", "爆发", "喘息", "收束", "钩子"];
 
 const SOURCE_LABEL = {
   seedream: "SEEDREAM",
@@ -351,11 +388,15 @@ function openModal({ kicker = "BANZHUAN DRAMA STUDIO", title, lede = "", body = 
       </section>
     </div>`;
   const layer = $(".modal-layer", root);
-  window.requestAnimationFrame(() => layer.classList.add("is-open"));
+  void layer.offsetWidth;
+  layer.classList.add("is-open");
   state.modalCleanup = typeof onClose === "function" ? onClose : null;
   if (typeof onMount === "function") onMount(layer);
   window.setTimeout(() => {
-    const focusable = $(".modal-body input:not([type=hidden]), .modal-body textarea, .modal-body select, .modal-foot .button", layer);
+    const candidates = Array.from(layer.querySelectorAll(
+      ".modal-body input:not([type=hidden]), .modal-body textarea, .modal-body select, .modal-foot .button"
+    ));
+    const focusable = candidates.find((element) => element.offsetParent !== null);
     if (focusable) focusable.focus();
     else $(".modal-close", layer)?.focus();
   }, 60);
@@ -438,6 +479,7 @@ async function refreshBootstrap() {
   const data = await api("/api/bootstrap");
   state.taxonomy = data.taxonomy?.dimensions || [];
   state.styles = data.styles || [];
+  state.tones = data.tones || [];
   state.settings = data.settings || {};
   const profileBadge = $("#profile-badge");
   if (profileBadge && data.profile) {
@@ -447,6 +489,7 @@ async function refreshBootstrap() {
   }
   state.stats = data.stats || {};
   fillStyleSelects();
+  fillToneSelects();
   renderGlobalStats();
   applySettingsToUI();
   setTimeout(() => maybeShowOnboarding(data.onboarding), 350);
@@ -481,11 +524,15 @@ function maybeShowOnboarding(info) {
 }
 
 function styleLabel(key) {
+  if (key === IMG2IMG_STYLE.key) return IMG2IMG_STYLE.label;
   const found = (state.styles || []).find((item) => item.key === key);
   return found?.label || key || "";
 }
 
 function stylePreset(key) {
+  if (key === IMG2IMG_STYLE.key) {
+    return { key: IMG2IMG_STYLE.key, label: IMG2IMG_STYLE.label, visual: "", character: "", negative: "", note: IMG2IMG_STYLE_NOTE };
+  }
   return (state.styles || []).find((item) => item.key === key) || null;
 }
 
@@ -502,6 +549,38 @@ const STYLE_WORD_MARKERS = [
   "线稿", "平涂", "磨皮", "塑料感", "电影感", "画风",
 ];
 
+// Mirrors darkroom/styles.py _COMPOSITION_PHRASES: a reference-image prompt
+// must not inherit the text-to-image character-sheet staging.
+const COMPOSITION_PHRASES = [
+  "半身像（腰部以上），不要全身和鞋子",
+  "半身像（腰部以上）",
+  "不要全身和鞋子",
+  "半身像",
+  "不要全身",
+  "干净中性灰或奶油背景",
+  "干净浅灰或奶油背景",
+  "干净的中性灰背景",
+  "干净中性灰背景",
+  "浅灰或奶油背景",
+  "奶油背景",
+  "柔和暖棚光加轮廓光",
+  "柔和棚光加轮廓光",
+  "柔和棚拍光",
+  "干净背景",
+];
+
+function stripCompositionText(text) {
+  let value = String(text || "");
+  for (const phrase of COMPOSITION_PHRASES) value = value.split(phrase).join("");
+  return value
+    .replace(/[；;，,]{2,}/g, "，")
+    .replace(/[：:]\s*[，,、；;]/g, "：")
+    .replace(/[，,]\s*。/g, "。")
+    .replace(/[；;]\s*。/g, "。")
+    .replace(/^[\s；;，,。]+|[\s；;，,]+$/g, "")
+    .trim();
+}
+
 function stripStyleWords(text) {
   let value = String(text || "");
   if (!value) return "";
@@ -517,6 +596,40 @@ function cleanLookPart(value) {
   return stripStyleWords(String(value || "")).trim().replace(/^[，,。；; ]+|[，,。；; ]+$/g, "");
 }
 
+// Mirrors darkroom/looks.py normalize_face_body.  The face field must only
+// describe the head; height/body clauses that leaked into it move to `body`.
+const BODY_MARKERS = [
+  "身高", "体重", "体型", "体态", "身材", "三围", "肩宽", "肩膀", "肩背",
+  "胸围", "罩杯", "胸部", "腰围", "腰身", "腰肢", "胯", "臀", "腿长",
+  "大腿", "小腿", "手臂", "胳膊", "手指", "脚", "足", "比例",
+  "高挑", "矮小", "魁梧", "壮硕", "单薄", "清瘦", "纤瘦", "纤细",
+  "丰满", "微胖", "偏瘦", "偏胖", "匀称", "瘦", "胖",
+  "cm", "厘米", "公斤", "kg",
+];
+const FACE_MARKERS = [
+  "脸", "面", "眉", "眼", "鼻", "唇", "嘴", "皮肤", "肤色", "五官",
+  "下巴", "下颌", "颧骨", "额头", "耳朵", "耳垂", "瞳", "牙",
+];
+const IDENTITY_MARKERS = [
+  "少年", "少女", "儿童", "青年", "中年", "老年", "成年", "男性", "女性",
+  "男孩", "女孩", "萝莉", "正太",
+];
+
+function normalizeFaceBody(face, body = "") {
+  const faceParts = [];
+  const bodyParts = [];
+  for (const phrase of String(face || "").split(/[，,；;。]/).map((item) => item.trim()).filter(Boolean)) {
+    const isBody = BODY_MARKERS.some((marker) => phrase.includes(marker));
+    const isFace = FACE_MARKERS.some((marker) => phrase.includes(marker));
+    const isIdentity = IDENTITY_MARKERS.some((marker) => phrase.includes(marker));
+    (isBody && !isFace && !isIdentity ? bodyParts : faceParts).push(phrase);
+  }
+  for (const phrase of String(body || "").split(/[，,；;。]/).map((item) => item.trim()).filter(Boolean)) {
+    if (!bodyParts.includes(phrase) && !faceParts.includes(phrase)) bodyParts.push(phrase);
+  }
+  return { face: faceParts.join("，"), body: bodyParts.join("，") };
+}
+
 // Mirrors darkroom/looks.py: hair, outfit, face. body
 function composeOutfit(card) {
   const parts = [
@@ -530,9 +643,10 @@ function composeOutfit(card) {
 }
 
 function composeLook(card) {
-  const face = cleanLookPart(card?.face);
+  const normalized = normalizeFaceBody(cleanLookPart(card?.face), cleanLookPart(card?.body));
+  const face = normalized.face;
   const hair = cleanLookPart(card?.hair);
-  const body = cleanLookPart(card?.body);
+  const body = normalized.body;
   const outfit = composeOutfit(card);
   if (!face && !hair && !body) return "";
   const head = [hair, outfit, face].filter(Boolean).join("，");
@@ -598,6 +712,30 @@ function fillStyleSelects() {
     )).join("");
     select.value = current && styles.some((item) => item.key === current) ? current : styles[0].key;
   }
+}
+
+function fillToneSelects() {
+  const select = $("#film-tone-key");
+  if (!select) return;
+  const tones = state.tones || [];
+  const current = select.value || state.film.episode?.settings?.toneKey || "";
+  const known = tones.some((item) => item.key === current);
+  const extra = current && !known
+    ? `<option value="${escapeAttr(current)}">自定义基调</option>`
+    : "";
+  select.innerHTML = `<option value="">不启用（旧行为）</option>` + tones.map((item) => (
+    `<option value="${escapeAttr(item.key)}" title="${escapeAttr(item.description || "")}">${escapeHtml(item.label)}</option>`
+  )).join("") + extra;
+  select.value = known || (current && !known) ? current : "";
+}
+
+function toneLabel(key) {
+  const found = (state.tones || []).find((item) => item.key === key);
+  return found?.label || key || "";
+}
+
+function tonePreset(key) {
+  return (state.tones || []).find((item) => item.key === key) || null;
 }
 
 async function refreshStats() {
@@ -736,20 +874,26 @@ function renderLibraryResults(data) {
   </div>`).join("");
 }
 
-const LIBRARY_VIEWS = new Set(["desk", "archive", "videos", "cast", "assets", "source", "taxonomy"]);
+const LIBRARY_VIEWS = new Set(["desk", "archive", "videos", "cast", "assets", "source", "taxonomy", "poses"]);
 
 function isLibraryView(view) {
   return LIBRARY_VIEWS.has(view);
 }
 
 async function setView(view, options = {}) {
-  if (view === "library") view = state.libraryTab || "desk";
+  if (view === "library") {
+    view = LIBRARY_VIEWS.has(state.libraryTab) ? state.libraryTab : "desk";
+  }
   const library = isLibraryView(view);
   if (!library && view !== "film") return;
   if (library) state.libraryTab = view === "taxonomy" ? state.libraryTab || "desk" : view;
   if (state.view === view && state.booted) {
     if (view === "taxonomy") renderTaxonomy();
     if (view === "videos") renderVideos();
+    if (view === "poses") {
+      if (!state.poses.loaded) loadPoses();
+      else renderPoses();
+    }
     if (view === "source") {
       renderSource();
       scheduleSourcePoll(1200);
@@ -842,6 +986,10 @@ async function setView(view, options = {}) {
   if (view === "assets") {
     if (!state.assets.loaded) await loadAssets();
     else renderAssets();
+  }
+  if (view === "poses") {
+    if (!state.poses.loaded) await loadPoses();
+    else renderPoses();
   }
   if (view === "desk" && state.booted && !options.skipReload) {
     await loadPrompts({ silent: true });
@@ -2186,6 +2334,7 @@ const CAST_FIELD_MAP = {
   "cast-face": "face",
   "cast-hair": "hair",
   "cast-body": "body",
+  "cast-source-look": "appearance",
   "cast-outfit-top": "outfitTop",
   "cast-outfit-bottom": "outfitBottom",
   "cast-socks": "socks",
@@ -2196,6 +2345,40 @@ const CAST_FIELD_MAP = {
   "cast-background": "background",
   "cast-notes": "notes",
 };
+
+// Default cast board stays clean: only one card per featured name.  Any
+// search/people filter opens the full archive, and the currently selected
+// card is always shown so a new/hidden card is never invisible while edited.
+const FEATURED_CAST_NAMES = ["莉娜", "织雪", "如花"];
+
+function featuredCastItems(items) {
+  const chosen = [];
+  for (const name of FEATURED_CAST_NAMES) {
+    const exact = items.filter((item) => String(item.name || "").trim() === name);
+    const pool = exact.length
+      ? exact
+      : items.filter((item) => String(item.name || "").trim().startsWith(name));
+    if (!pool.length) continue;
+    pool.sort((a, b) => {
+      const byUpdated = String(b.updated || "").localeCompare(String(a.updated || ""));
+      return byUpdated || (Number(b.seq) || 0) - (Number(a.seq) || 0);
+    });
+    chosen.push(pool[0]);
+  }
+  return chosen;
+}
+
+function visibleCastItems(s = state.cast) {
+  const filtered = Boolean(s.q.trim() || s.peopleFilter.size);
+  if (filtered) return s.items;
+  const featured = featuredCastItems(s.items);
+  if (!featured.length) return s.items;
+  const selected = s.items.find((item) => item.id === s.selectedId);
+  if (selected && !featured.some((item) => item.id === selected.id)) {
+    featured.push(selected);
+  }
+  return featured;
+}
 
 function castQueryParams() {
   const s = state.cast;
@@ -2221,22 +2404,23 @@ async function loadCharacters({ initial = false, silent = false } = {}) {
     s.peopleFacets = data.people || [];
     s.total = data.total || 0;
     s.loaded = true;
-    $("#cast-count").textContent = s.total;
+    const visible = visibleCastItems(s);
+    $("#cast-count").textContent = visible.length;
     $("#cast-search-clear").hidden = !s.q;
-    $("#cast-index-version").textContent = `CAST ${s.items.length} ON FILE · ${data.tookMs ?? 0} MS`;
+    $("#cast-index-version").textContent = `CAST ${visible.length} ON FILE · ${data.tookMs ?? 0} MS`;
     renderCastPeopleFilters();
     renderCastGrid();
-    if (initial && !s.detail && s.items.length) {
-      await selectCharacter(s.items[0].id, { skipSave: true });
+    if (initial && !s.detail && visible.length) {
+      await selectCharacter(visible[0].id, { skipSave: true });
     } else if (
       !initial &&
       s.detail &&
       !s.dirty &&
-      s.items.length &&
-      !s.items.some((item) => item.id === s.selectedId)
+      visible.length &&
+      !visible.some((item) => item.id === s.selectedId)
     ) {
-      await selectCharacter(s.items[0].id, { skipSave: true });
-    } else if (!s.items.length && !s.detail) {
+      await selectCharacter(visible[0].id, { skipSave: true });
+    } else if (!visible.length && !s.detail) {
       renderCastDetail();
     }
     if (s.selectedId) markActiveCharacterCard();
@@ -2269,12 +2453,15 @@ function renderCastPeopleFilters() {
 function renderCastGrid() {
   const s = state.cast;
   const grid = $("#cast-grid");
-  if (!s.items.length) {
+  const visible = visibleCastItems(s);
+  if (!visible.length) {
     const hasFilters = s.q.trim() || s.peopleFilter.size;
     grid.innerHTML = `<div class="char-empty" style="grid-column:1/-1"><span class="empty-glyph">◒</span><h3>${hasFilters ? "没有匹配的角色" : "还没有人物卡"}</h3><p>${hasFilters ? "换个名字、标签，或放宽人群筛选。" : "把第一个角色的脸、衣服和故事留在这里。"}</p><button type="button" class="button button-ghost" data-cast-empty-action="${hasFilters ? "reset" : "new"}">${hasFilters ? "清空筛选" : "＋ 新建人物卡"}</button></div>`;
+    const count = $("#cast-count");
+    if (count) count.textContent = "0";
     return;
   }
-  grid.innerHTML = s.items.map((item, index) => {
+  grid.innerHTML = visible.map((item, index) => {
     const cover = item.coverImage;
     const initial = Array.from(item.name || "?").slice(0, 1).join("");
     const people = item.people?.length ? item.people.join(" · ") : "未分类";
@@ -2283,6 +2470,7 @@ function renderCastGrid() {
         ${cover ? `<img src="${escapeAttr(cover.thumbUrl)}" alt="${escapeAttr(item.name)}" loading="lazy">` : `<span class="cast-avatar"><span>${escapeHtml(initial)}</span><small>NO REFERENCE</small></span>`}
         <span class="cast-card-id">CH.${pad(item.seq, 3)}</span>
         <span class="cast-card-people">${escapeHtml(item.people?.[0] || "人物")}</span>
+        ${item.lora ? `<span class="cast-card-lora" title="身份由 LoRA 承担">LoRA</span>` : ""}
         ${item.favorite ? '<span class="cast-card-fav">♥</span>' : ""}
       </span>
       <span class="cast-card-body">
@@ -2293,6 +2481,8 @@ function renderCastGrid() {
       </span>
     </button>`;
   }).join("");
+  const count = $("#cast-count");
+  if (count) count.textContent = String(visible.length);
   markActiveCharacterCard();
 }
 
@@ -2350,6 +2540,8 @@ async function selectCharacter(characterId, options = {}) {
     s.selectedId = characterId;
     s.dirty = false;
     s.saveTimer && window.clearTimeout(s.saveTimer);
+    const visibleCard = $(`#cast-grid .cast-card[data-character-id="${CSS.escape(characterId)}"]`);
+    if (!visibleCard) renderCastGrid();
     renderCastDetail();
     markActiveCharacterCard();
     const card = $(`#cast-grid .cast-card[data-character-id="${CSS.escape(characterId)}"]`);
@@ -2375,6 +2567,9 @@ function renderCastDetail() {
   }
   for (const value of card.people || []) if (!peopleValues.includes(value)) peopleValues.push(value);
   const cover = card.coverImage;
+  const sourceLook = String(card.appearance || "").trim();
+  const currentLook = composeLook(card);
+  const hasSeparateSource = Boolean(sourceLook && sourceLook !== currentLook);
   container.innerHTML = `
     <div class="character-editor">
       <div class="char-toolbar">
@@ -2432,6 +2627,11 @@ function renderCastDetail() {
           <label class="char-field"><span>背景 / BACKSTORY · 理解用，不进定妆图</span><textarea id="cast-background" rows="3" placeholder="他从哪里来，正在经历什么">${escapeHtml(card.background || "")}</textarea></label>
         </div>
         ${(!card.face && !card.hair && !card.body && card.appearance) ? `<p class="char-hint">旧版外观描述：${escapeHtml(card.appearance)}（填好上面的拆项后会自动替换；旧描述不会进入新的定妆提示词） <button type="button" class="text-link" data-cast-action="split-legacy-look">按旧描述拆项 ↗</button></p>` : ""}
+        <details class="char-source-block"${hasSeparateSource ? " open" : ""}>
+          <summary>原文描述 / SOURCE · 只核对，不进定妆图</summary>
+          <textarea id="cast-source-look" rows="3" placeholder="把原文里的外观描写留在这里，方便核对；它不会进入图像提示词。">${escapeHtml(hasSeparateSource ? card.appearance : "")}</textarea>
+          <p class="char-hint">出图只用上面的脸 / 发 / 身材 / 服装拆项。原文留在这里做对照，不会被拼进定妆或图生图提示词。</p>
+        </details>
         <label class="char-field"><span>备注 / NOTES</span><textarea id="cast-notes" rows="2" placeholder="生成时要注意什么">${escapeHtml(card.notes || "")}</textarea></label>
       </div>
       <div class="char-section">
@@ -2443,8 +2643,9 @@ function renderCastDetail() {
           <label class="char-field"><span>服装 COST（| 分隔）</span><input id="cast-asset-costumes" maxlength="160" value="${escapeAttr((card.assets?.costumes || []).join("|"))}" placeholder="COST-0001|COST-0002"></label>
           <label class="char-field"><span>道具 PROP（| 分隔）</span><input id="cast-asset-props" maxlength="160" value="${escapeAttr((card.assets?.props || []).join("|"))}" placeholder="PROP-0001"></label>
         </div>
-        <p class="char-hint">编号会被展开进角色设定图和分镜提示词；脸/发/体型变化会生成新的身份码，服装和道具不会。</p>
+        <p class="char-hint">编号会展开进定妆图和分镜提示词；脸/发/体型改动会换身份码，服装和道具不会。</p>
       </div>
+      ${castLoraBlock(card)}
       <div class="char-section">
         <div class="char-section-head"><span class="mini-label">LOOKS / 变体卡</span><span class="char-identity-note">${(card.variants || []).length} 张 · 身份 × 发型 × 服饰</span></div>
         <div class="char-variant-strip">
@@ -2526,6 +2727,7 @@ function collectCharacterPayload() {
     face: castValueFromInput("cast-face", card.face),
     hair: castValueFromInput("cast-hair", card.hair),
     body: castValueFromInput("cast-body", card.body),
+    appearance: castValueFromInput("cast-source-look", card.appearance),
     outfitTop: castValueFromInput("cast-outfit-top", card.outfitTop),
     outfitBottom: castValueFromInput("cast-outfit-bottom", card.outfitBottom),
     socks: castValueFromInput("cast-socks", card.socks),
@@ -2627,9 +2829,18 @@ async function createCharacter() {
       input?.select();
     }, 90);
     toast("新人物卡已创建。", "success");
+    return data.character.id;
   } catch (error) {
     toast(error.message, "error");
+    return null;
   }
+}
+
+async function createCharacterWithReference() {
+  const createdId = await createCharacter();
+  if (!createdId || state.cast.detail?.id !== createdId) return;
+  await openCharacterImageGenerator();
+  window.setTimeout(() => $("#cast-gen-ref-upload")?.focus(), 120);
 }
 
 async function deleteCharacter() {
@@ -2764,7 +2975,8 @@ async function cleanCharacterStyleWords() {
 function splitLegacyLook() {
   const card = state.cast.detail;
   if (!card) return;
-  const text = legacyVisual(cleanLookPart(`${card.appearance || ""}，${card.outfit || ""}`));
+  const original = `${card.appearance || ""}，${card.outfit || ""}`;
+  const text = legacyVisual(cleanLookPart(original));
   const buckets = {
     face: [], hair: [], body: [],
     outfitTop: [], outfitBottom: [], socks: [], shoes: [], accessories: [],
@@ -2785,6 +2997,9 @@ function splitLegacyLook() {
     const hit = rules.find(([, pattern]) => pattern.test(value));
     if (hit) buckets[hit[0]].push(value);
   }
+  const normalized = normalizeFaceBody(buckets.face.join("，"), buckets.body.join("，"));
+  buckets.face = normalized.face ? normalized.face.split("，") : [];
+  buckets.body = normalized.body ? normalized.body.split("，") : [];
   const setValue = (id, values) => {
     const input = document.getElementById(id);
     if (input) input.value = [...new Set(values)].join("，");
@@ -2797,8 +3012,12 @@ function splitLegacyLook() {
   setValue("cast-socks", buckets.socks);
   setValue("cast-shoes", buckets.shoes);
   setValue("cast-accessories", buckets.accessories);
+  const sourceInput = document.getElementById("cast-source-look");
+  if (sourceInput && !sourceInput.value.trim()) {
+    sourceInput.value = card.appearance || original;
+  }
   markCastDirty();
-  toast("已按旧描述拆成脸/发/身材/上装/下装/鞋袜/配饰；请检查后再保存。旧描述不会再进入新的定妆提示词。", "success", 6500);
+  toast("已按旧描述拆成脸/发/身材/上装/下装/鞋袜/配饰；原文留在「原文描述」里核对，不会进入提示词。", "success", 6500);
 }
 
 async function createPromptFromCharacter() {
@@ -2866,6 +3085,62 @@ function characterSeedreamPrompt(card, styleKey = "") {
   ].filter(Boolean).join("");
 }
 
+function characterReferencePrompt(card, styleKey = "", referenceCount = 1, details = null) {
+  const key = styleKey || card.styleKey || state.styles?.[0]?.key || "";
+  const preset = stylePreset(key);
+  const source = details || {};
+  const detailValue = (name, fallback = "") => cleanLookPart(
+    source[name] !== undefined ? source[name] : (card?.[name] ?? fallback)
+  );
+  const look = {
+    face: detailValue("face"),
+    hair: detailValue("hair"),
+    body: detailValue("body"),
+    outfitTop: detailValue("outfitTop", card?.outfit || ""),
+    outfitBottom: detailValue("outfitBottom"),
+    socks: detailValue("socks"),
+    shoes: detailValue("shoes"),
+    accessories: detailValue("accessories"),
+  };
+  const detailLines = [];
+  let blankCount = 0;
+  const addDetail = (value, changed, preserved) => {
+    if (value) detailLines.push(changed);
+    else {
+      detailLines.push(preserved);
+      blankCount += 1;
+    }
+  };
+  addDetail(look.face, `脸部改成：${look.face}`, "保留参考图的原脸型、五官比例、肤色与年龄感");
+  addDetail(look.hair, `发型改成：${look.hair}`, "保留参考图的原发型、发色与基础发长");
+  addDetail(look.body, `身材改成：${look.body}`, "保留参考图的原身高、体型与体态");
+  addDetail(look.outfitTop, `上装改成：${look.outfitTop}`, "保留原上装");
+  addDetail(look.outfitBottom, `下装改成：${look.outfitBottom}`, "保留原下装");
+  addDetail(look.socks, `袜子改成：${look.socks}`, "保留原袜子");
+  addDetail(look.shoes, `鞋子改成：${look.shoes}`, "保留原鞋子");
+  addDetail(look.accessories, `配饰/发饰改成：${look.accessories}`, "保留原发饰/配饰");
+  const parts = [
+    `图生图角色卡：以参考图（${Math.max(1, Number(referenceCount) || 1)} 张）为底图，只修改下面明确写出的项目；没有写出的项目保持参考图原样。`,
+    `修改与保留：${detailLines.join("；")}。`,
+    blankCount === detailLines.length
+      ? "这次所有细节都留空：只把参考图重绘成干净的角色设定图，不改变发型、脸型、身材、服装和配饰。"
+      : "",
+    "构图：不要复制参考图的姿势、构图、背景、文字或水印；生成干净的角色设定图。",
+  ];
+  if (key === IMG2IMG_STYLE.key) {
+    parts.push(
+      "画风：完全跟随参考图，保持原图的线条、上色、材质、光影和渲染方式；"
+      + "不要添加、替换或升级成别的画风（例如不要把原图改成写实照片、另一种 3D 渲染或扁平 2D）。"
+    );
+  } else {
+    const styleText = stripCompositionText(preset?.character || "");
+    if (styleText) parts.push(`画风：${styleText}。`);
+    if (preset?.negative) parts.push(`反向约束（画面不要出现）：${preset.negative}。`);
+  }
+  parts.push("只生成这一个角色；不要文字、水印、签名或多余人物。");
+  return parts.filter(Boolean).join("");
+}
+
 function castStyleNote(card, styleKey) {
   const preset = stylePreset(styleKey);
   if (!preset) return "";
@@ -2915,8 +3190,47 @@ async function openCharacterImageGenerator() {
       </div>
       <div>
         <div class="form-grid">
-          <label class="form-field full"><span class="field-label">STYLE / 画风</span><select id="cast-gen-style">${styles.map((item) => `<option value="${escapeAttr(item.key)}"${item.key === defaultStyle ? " selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}</select><span class="field-hint" id="cast-gen-style-note">${escapeHtml(castStyleNote(card, defaultStyle))}</span></label>
-          <label class="form-field full"><span class="field-label">IMAGE PROMPT / 角色图提示词</span><textarea id="cast-gen-prompt" rows="8" spellcheck="false">${escapeHtml(prompt)}</textarea><span class="field-hint">基于人物卡字段与画风预设拼接，可直接修改。切换画风会重写这段提示词；外观/服装里的旧画风词会自动剥离。</span></label>
+          <div class="form-field full cast-gen-ref-block">
+            <span class="field-label">REFERENCE / 参考图（图生图）</span>
+            <div class="ref-strip cast-gen-refs" id="cast-gen-ref-strip"></div>
+            <div class="cast-gen-ref-actions">
+              <div class="cast-gen-ref-buttons">
+                <button type="button" class="text-link" id="cast-gen-ref-upload">上传原图做参考 ↗</button>
+                <button type="button" class="text-link" id="cast-gen-ref-library">从资产库选图 ↗</button>
+                <button type="button" class="text-link" id="cast-gen-ref-adopt" hidden>直接用选中的图建卡（不生成） ↗</button>
+              </div>
+              <span class="field-hint" id="cast-gen-ref-note">不选参考图 = 文生图；选一张后自动切到图生图，并可选择「原图画风」。最多 4 张。</span>
+            </div>
+            <input type="file" id="cast-gen-ref-file" accept="image/png,image/jpeg,image/webp" hidden>
+            <div class="cast-gen-lib" id="cast-gen-lib" hidden>
+              <div class="cast-picker-toolbar">
+                <input id="cast-gen-lib-search" placeholder="搜影像标题、标签…" autocomplete="off">
+                <span class="cast-count" id="cast-gen-lib-count">— 张</span>
+              </div>
+              <div class="cast-picker-grid" id="cast-gen-lib-grid"></div>
+            </div>
+          </div>
+          <div class="form-field full cast-gen-detail" id="cast-gen-detail" hidden>
+            <div class="cast-gen-detail-head">
+              <span class="field-label">DETAILS / 要改的细节（留空 = 保留参考图原样）</span>
+              <div class="cast-gen-detail-actions">
+                <button type="button" class="text-link" id="cast-gen-detail-fill">填入当前人物卡字段 ↗</button>
+                <button type="button" class="text-link" id="cast-gen-detail-analyze">分析参考图补全留空项 ↗</button>
+              </div>
+            </div>
+            <div class="cast-gen-detail-grid">
+              <label class="cast-gen-detail-field"><span>脸部 / FACE</span><textarea id="cast-gen-detail-face" rows="2" placeholder="留空 = 保留原脸型、五官、肤色、年龄感"></textarea></label>
+              <label class="cast-gen-detail-field"><span>头发 / HAIR</span><textarea id="cast-gen-detail-hair" rows="2" placeholder="留空 = 保留原发型、发色、发长"></textarea></label>
+              <label class="cast-gen-detail-field"><span>身材 / BODY</span><textarea id="cast-gen-detail-body" rows="2" placeholder="留空 = 保留原身高、体型、体态"></textarea></label>
+              <label class="cast-gen-detail-field"><span>上装 / TOP</span><textarea id="cast-gen-detail-outfit-top" rows="2" placeholder="留空 = 保留原上装"></textarea></label>
+              <label class="cast-gen-detail-field"><span>下装 / BOTTOM</span><textarea id="cast-gen-detail-outfit-bottom" rows="2" placeholder="留空 = 保留原下装"></textarea></label>
+              <label class="cast-gen-detail-field"><span>鞋袜 / FOOTWEAR</span><input id="cast-gen-detail-shoes" maxlength="200" placeholder="鞋子；留空 = 保留原鞋"><input id="cast-gen-detail-socks" maxlength="200" placeholder="袜子；留空 = 保留原袜"></label>
+              <label class="cast-gen-detail-field"><span>配饰 / ACCESSORIES</span><input id="cast-gen-detail-accessories" maxlength="300" placeholder="发饰、帽子、包、首饰；留空 = 保留原配饰"></label>
+            </div>
+            <p class="field-hint">只填要改的项。留空项会写成「保留原发型 / 原脸型 / 原身材 / 原服装 / 原发饰」；全部留空 = 只把参考图重绘成干净角色设定图。需要沿用当前卡片的描述时点「填入当前人物卡字段」。</p>
+          </div>
+          <label class="form-field full"><span class="field-label">STYLE / 画风</span><select id="cast-gen-style"></select><span class="field-hint" id="cast-gen-style-note">${escapeHtml(castStyleNote(card, defaultStyle))}</span></label>
+          <label class="form-field full"><span class="field-label">IMAGE PROMPT / 角色图提示词</span><textarea id="cast-gen-prompt" rows="8" spellcheck="false">${escapeHtml(prompt)}</textarea><span class="field-hint" id="cast-gen-prompt-note">文生图模式：基于人物卡字段与画风预设拼接，可直接修改。选了参考图会改写成图生图提示词。</span></label>
           <label class="form-field"><span class="field-label">SEEDREAM MODEL</span><select id="cast-gen-model">${models.map((model) => `<option value="${escapeAttr(model)}"${model === SEEDREAM_55_MODEL ? " selected" : ""}>${escapeHtml(model)}</option>`).join("")}</select></label>
           <label class="form-field"><span class="field-label">CANVAS</span><select id="cast-gen-size"><option value="1728x2304" selected>3:4 · 1728 × 2304</option><option value="2048x2048">1:1 · 2048</option><option value="2304x1728">4:3 · 2304 × 1728</option><option value="1440x2560">9:16 · 1440 × 2560</option><option value="2K">2K · 自动</option></select></label>
         </div>
@@ -2933,22 +3247,330 @@ async function openCharacterImageGenerator() {
     wide: true,
     footer: `<span class="foot-note">Seedream 5.5 · 产出会保存到本地影像档案，并自动关联人物卡</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">关闭</button><button type="button" class="button button-accent" id="cast-gen-start">生成角色图 <span>↗</span></button></div>`,
     onMount: (layer) => {
-      $("#cast-gen-start", layer)?.addEventListener("click", () => generateCharacterImage(layer));
-      $("#cast-gen-style", layer)?.addEventListener("change", (event) => {
-        const styleKey = event.target.value;
-        const promptInput = $("#cast-gen-prompt", layer);
-        if (promptInput) promptInput.value = characterSeedreamPrompt(card, styleKey);
-        const note = $("#cast-gen-style-note", layer);
-        if (note) note.textContent = castStyleNote(card, styleKey);
+      const refs = Array.isArray(card.images) ? [...card.images] : [];
+      const selectedRefs = new Set();
+      let styleKey = defaultStyle || state.styles?.[0]?.key || "semi";
+      const styleSelect = $("#cast-gen-style", layer);
+      const promptInput = $("#cast-gen-prompt", layer);
+      const promptNote = $("#cast-gen-prompt-note", layer);
+      const refStrip = $("#cast-gen-ref-strip", layer);
+      const refNote = $("#cast-gen-ref-note", layer);
+      const adoptButton = $("#cast-gen-ref-adopt", layer);
+      const detailBox = $("#cast-gen-detail", layer);
+      const styleNote = $("#cast-gen-style-note", layer);
+      const hasRefs = () => selectedRefs.size > 0;
+      const renderRefs = () => {
+        if (!refStrip) return;
+        refStrip.innerHTML = refs.length
+          ? refs.map((image) => {
+              const on = selectedRefs.has(image.id);
+              return `<button type="button" class="ref-thumb${on ? " is-on" : ""}" data-cast-gen-ref="${escapeAttr(image.id)}" title="${escapeAttr(image.title || "")}">
+                <img src="${escapeAttr(image.thumbUrl || image.imageUrl || "")}" alt="" loading="lazy"><span>${on ? "✓" : ""}</span></button>`;
+            }).join("")
+          : `<p class="mini-empty">还没有参考图。可以上传一张原图，或先用文生图生成一张。</p>`;
+      };
+      const renderStyleOptions = () => {
+        if (!styleSelect) return;
+        const choices = [
+          ...(state.styles || []).map((item) => ({ key: item.key, label: item.label })),
+          { key: IMG2IMG_STYLE.key, label: IMG2IMG_STYLE.label, disabled: !hasRefs() },
+        ];
+        if (!choices.some((item) => item.key === styleKey && !item.disabled)) {
+          styleKey = defaultStyle || (state.styles?.[0]?.key) || "semi";
+          if (!choices.some((item) => item.key === styleKey && !item.disabled)) {
+            styleKey = choices.find((item) => !item.disabled)?.key || "semi";
+          }
+        }
+        styleSelect.innerHTML = choices.map((item) => (
+          `<option value="${escapeAttr(item.key)}"${item.disabled ? " disabled" : ""}${item.key === styleKey ? " selected" : ""}>${escapeHtml(item.label)}${item.disabled ? "（需要参考图）" : ""}</option>`
+        )).join("");
+        styleSelect.value = styleKey;
+        if (styleNote) {
+          styleNote.textContent = styleKey === IMG2IMG_STYLE.key
+            ? IMG2IMG_STYLE_NOTE
+            : castStyleNote(card, styleKey);
+        }
+      };
+      const renderPrompt = () => {
+        if (!promptInput) return;
+        promptInput.value = hasRefs()
+          ? characterReferencePrompt(card, styleKey, selectedRefs.size, collectDetails())
+          : characterSeedreamPrompt(card, styleKey);
+        if (promptNote) {
+          promptNote.textContent = hasRefs()
+            ? "图生图模式：只填要改的细节，留空项会写成「保留原图」；提示词仍可直接修改。"
+            : "文生图模式：基于人物卡字段与画风预设拼接，可直接修改。选了参考图会改写成图生图提示词。";
+        }
+      };
+      const collectDetails = () => collectGeneratorDetails(layer);
+      const updateRefNote = () => {
+        if (!refNote) return;
+        refNote.textContent = hasRefs()
+          ? `图生图：已选 ${selectedRefs.size} 张参考图（最多 4 张）。只填要改的细节，留空项保留原图。`
+          : "不选参考图 = 文生图；选一张后自动切到图生图，并可选择「原图画风」。";
+        if (adoptButton) adoptButton.hidden = !hasRefs();
+        if (detailBox) detailBox.hidden = !hasRefs();
+      };
+      const libraryBox = $("#cast-gen-lib", layer);
+      const libraryGrid = $("#cast-gen-lib-grid", layer);
+      const librarySearch = $("#cast-gen-lib-search", layer);
+      const libraryCount = $("#cast-gen-lib-count", layer);
+      let libraryImages = [];
+      let libraryLoaded = false;
+      const renderLibrary = () => {
+        if (!libraryGrid) return;
+        const query = String(librarySearch?.value || "").trim().toLowerCase();
+        const filtered = libraryImages.filter((image) => {
+          if (!query) return true;
+          const haystack = [
+            image.title || "",
+            ...(image.tags || []),
+            ...Object.values(image.categories || {}).flat(),
+          ].join(" ").toLowerCase();
+          return haystack.includes(query);
+        });
+        if (libraryCount) libraryCount.textContent = `${filtered.length} 张`;
+        libraryGrid.innerHTML = filtered.length
+          ? filtered.map((image) => {
+              const selected = selectedRefs.has(image.id);
+              return `<button type="button" class="cast-picker-card${selected ? " is-added" : ""}" data-cast-gen-lib="${escapeAttr(image.id)}"${selected ? " disabled" : ""}>
+                <img src="${escapeAttr(image.thumbUrl || image.imageUrl || "")}" alt="" loading="lazy">
+                <span>${escapeHtml(image.title || image.id)}</span>
+              </button>`;
+            }).join("")
+          : `<div class="char-links-empty" style="grid-column:1/-1">没有匹配的影像。</div>`;
+      };
+      const toggleLibrary = async () => {
+        if (!libraryBox) return;
+        const opening = libraryBox.hidden;
+        libraryBox.hidden = !opening;
+        if (!opening) return;
+        if (!libraryLoaded) {
+          try {
+            const data = await api("/api/images?limit=300&sort=newest");
+            libraryImages = data.items || [];
+            libraryLoaded = true;
+          } catch (error) {
+            libraryBox.hidden = true;
+            toast(error.message, "error", 5000);
+            return;
+          }
+        }
+        renderLibrary();
+        librarySearch?.focus();
+      };
+      renderRefs();
+      renderStyleOptions();
+      updateRefNote();
+      let detailTimer = 0;
+      detailBox?.addEventListener("input", () => {
+        clearTimeout(detailTimer);
+        detailTimer = window.setTimeout(() => {
+          if (hasRefs()) renderPrompt();
+        }, 120);
       });
+      $("#cast-gen-detail-fill", layer)?.addEventListener("click", () => {
+        const values = {
+          "cast-gen-detail-face": card.face || "",
+          "cast-gen-detail-hair": card.hair || "",
+          "cast-gen-detail-body": card.body || "",
+          "cast-gen-detail-outfit-top": card.outfitTop || card.outfit || "",
+          "cast-gen-detail-outfit-bottom": card.outfitBottom || "",
+          "cast-gen-detail-socks": card.socks || "",
+          "cast-gen-detail-shoes": card.shoes || "",
+          "cast-gen-detail-accessories": card.accessories || "",
+        };
+        for (const [id, value] of Object.entries(values)) {
+          const input = $(`#${id}`, layer);
+          if (input) input.value = value;
+        }
+        if (hasRefs()) renderPrompt();
+        toast(
+          Object.values(values).some(Boolean)
+            ? "已填入当前人物卡字段；要保留参考图原样的项仍然可以清空。"
+            : "当前人物卡字段还是空的；直接填写要改的项，留空项会保留参考图。",
+          "info",
+          4500
+        );
+      });
+      $("#cast-gen-detail-analyze", layer)?.addEventListener("click", async () => {
+        const ids = [...selectedRefs];
+        if (!ids.length) {
+          toast("先在参考图区选一张图，再分析。", "info", 4000);
+          return;
+        }
+        const button = $("#cast-gen-detail-analyze", layer);
+        setBusy(button, true, "分析中…");
+        try {
+          const data = await api(`/api/images/${encodeURIComponent(ids[0])}/describe-look`, {
+            method: "POST",
+            body: {},
+          });
+          const look = data.look || {};
+          const map = {
+            face: "cast-gen-detail-face",
+            hair: "cast-gen-detail-hair",
+            body: "cast-gen-detail-body",
+            outfitTop: "cast-gen-detail-outfit-top",
+            outfitBottom: "cast-gen-detail-outfit-bottom",
+            socks: "cast-gen-detail-socks",
+            shoes: "cast-gen-detail-shoes",
+            accessories: "cast-gen-detail-accessories",
+          };
+          let filled = 0;
+          for (const [key, id] of Object.entries(map)) {
+            const input = $(`#${id}`, layer);
+            if (input && !input.value.trim() && look[key]) {
+              input.value = look[key];
+              filled += 1;
+            }
+          }
+          if (hasRefs()) renderPrompt();
+          toast(
+            filled
+              ? `已补全 ${filled} 项留空细节；请核对后再生成。`
+              : "没有可补全的留空项（可能都已填写，或图里看不清）。",
+            filled ? "success" : "info",
+            6000
+          );
+        } catch (error) {
+          toast(error.message, "error", 7000);
+        } finally {
+          setBusy(button, false);
+        }
+      });
+      styleSelect?.addEventListener("change", () => {
+        styleKey = styleSelect.value;
+        renderStyleOptions();
+        renderPrompt();
+      });
+      refStrip?.addEventListener("click", (event) => {
+        const button = event.target instanceof Element ? event.target.closest("[data-cast-gen-ref]") : null;
+        if (!button) return;
+        const id = button.dataset.castGenRef;
+        if (selectedRefs.has(id)) selectedRefs.delete(id);
+        else if (selectedRefs.size >= 4) {
+          toast("最多选择 4 张参考图。", "info", 3000);
+          return;
+        } else selectedRefs.add(id);
+        renderRefs();
+        renderStyleOptions();
+        updateRefNote();
+        renderPrompt();
+        if (libraryBox && !libraryBox.hidden) renderLibrary();
+      });
+      $("#cast-gen-ref-upload", layer)?.addEventListener("click", () => $("#cast-gen-ref-file", layer)?.click());
+      $("#cast-gen-ref-library", layer)?.addEventListener("click", toggleLibrary);
+      $("#cast-gen-ref-adopt", layer)?.addEventListener("click", async () => {
+        const current = state.cast.detail;
+        const ids = [...selectedRefs];
+        if (!current || !ids.length) return;
+        try {
+          const merged = [...ids, ...(current.imageIds || []).filter((id) => !ids.includes(id))];
+          const details = collectGeneratorDetails(layer);
+          const detailPayload = Object.fromEntries(
+            Object.entries(details).filter(([, value]) => String(value || "").trim())
+          );
+          const data = await api(`/api/characters/${encodeURIComponent(current.id)}`, {
+            method: "PUT",
+            body: { imageIds: merged, baseImageId: ids[0], ...detailPayload },
+          });
+          state.cast.detail = data.character;
+          state.cast.dirty = false;
+          syncCastItemFromDetail();
+          refreshCastGridPreservingScroll();
+          renderCastDetail();
+          closeModal();
+          await refreshStats();
+          toast(`已把 ${ids.length} 张图设为人物卡参考（未生成新图）。`, "success", 5000);
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        }
+      });
+      librarySearch?.addEventListener("input", renderLibrary);
+      libraryGrid?.addEventListener("click", (event) => {
+        const button = event.target instanceof Element ? event.target.closest("[data-cast-gen-lib]") : null;
+        if (!button || button.disabled) return;
+        if (selectedRefs.size >= 4) {
+          toast("最多选择 4 张参考图。", "info", 3000);
+          return;
+        }
+        const id = button.dataset.castGenLib;
+        const image = libraryImages.find((item) => item.id === id);
+        if (!image) return;
+        if (!refs.some((item) => item.id === id)) refs.unshift(image);
+        selectedRefs.add(id);
+        renderRefs();
+        renderStyleOptions();
+        updateRefNote();
+        renderPrompt();
+        renderLibrary();
+      });
+      $("#cast-gen-ref-file", layer)?.addEventListener("change", async (event) => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const uploaded = await api("/api/images/upload", {
+            method: "POST",
+            body: { dataUrl, filename: file.name, title: `角色参考 · ${file.name}` },
+          });
+          if (uploaded.image && !refs.some((item) => item.id === uploaded.image.id)) refs.unshift(uploaded.image);
+          if (uploaded.image && selectedRefs.size < 4) selectedRefs.add(uploaded.image.id);
+          renderRefs();
+          renderStyleOptions();
+          updateRefNote();
+          renderPrompt();
+          if (libraryBox && !libraryBox.hidden) renderLibrary();
+          toast("参考图已加入本次生成。", "success", 3500);
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        } finally {
+          event.target.value = "";
+        }
+      });
+      $("#cast-gen-start", layer)?.addEventListener("click", () => generateCharacterImage(layer));
     },
   });
+}
+
+function collectGeneratorDetails(layer) {
+  return {
+    face: $("#cast-gen-detail-face", layer)?.value.trim() || "",
+    hair: $("#cast-gen-detail-hair", layer)?.value.trim() || "",
+    body: $("#cast-gen-detail-body", layer)?.value.trim() || "",
+    outfitTop: $("#cast-gen-detail-outfit-top", layer)?.value.trim() || "",
+    outfitBottom: $("#cast-gen-detail-outfit-bottom", layer)?.value.trim() || "",
+    socks: $("#cast-gen-detail-socks", layer)?.value.trim() || "",
+    shoes: $("#cast-gen-detail-shoes", layer)?.value.trim() || "",
+    accessories: $("#cast-gen-detail-accessories", layer)?.value.trim() || "",
+  };
+}
+
+async function saveGeneratorDetails(layer, characterId) {
+  try {
+    const details = collectGeneratorDetails(layer);
+    const payload = Object.fromEntries(
+      Object.entries(details).filter(([, value]) => String(value || "").trim())
+    );
+    if (!Object.keys(payload).length) return null;
+    const data = await api(`/api/characters/${encodeURIComponent(characterId)}`, {
+      method: "PUT",
+      body: payload,
+    });
+    return data.character || null;
+  } catch (error) {
+    toast(`图片已生成，但人物卡细节保存失败：${error.message}`, "error", 7000);
+    return null;
+  }
 }
 
 async function generateCharacterImage(layer) {
   const s = state.cast;
   const card = s.detail;
   if (!card) return;
+  const referenceIds = $$("[data-cast-gen-ref].is-on", layer).map((button) => button.dataset.castGenRef).filter(Boolean);
+  const referenceMode = referenceIds.length > 0;
   const prompt = $("#cast-gen-prompt", layer)?.value.trim() || "";
   if (!prompt) {
     toast("角色图提示词不能为空。", "error");
@@ -2961,17 +3583,24 @@ async function generateCharacterImage(layer) {
   const styleName = styleLabel(styleKey);
   if (resultBox) {
     resultBox.hidden = false;
-    resultBox.innerHTML = `<div class="cast-gen-loading"><span class="spinner"></span><span>正在请求 Seedream 5.5 · 通常需要 30–90 秒</span><div class="gen-progress"></div></div>`;
+    resultBox.innerHTML = `<div class="cast-gen-loading"><span class="spinner"></span><span>${referenceMode ? "正在用参考图重建角色图" : "正在请求 Seedream 5.5"} · 通常需要 30–90 秒</span><div class="gen-progress"></div></div>`;
   }
   setBusy(button, true, "正在生成…");
   let nextButtonLabel = null;
   try {
+    if (referenceMode) {
+      // Write the filled detail fields before generation so the server-side
+      // age/gender guards read the new card, not the empty card.
+      await saveGeneratorDetails(layer, card.id);
+    }
     const data = await api("/api/generate/image", {
       method: "POST",
       body: {
         characterId: card.id,
         prompt,
         styleKey,
+        referenceMode,
+        referenceImageIds: referenceMode ? referenceIds : [],
         setDefault,
         model: $("#cast-gen-model", layer)?.value || SEEDREAM_55_MODEL,
         size: $("#cast-gen-size", layer)?.value || "1728x2304",
@@ -2991,7 +3620,7 @@ async function generateCharacterImage(layer) {
       resultBox.hidden = false;
       resultBox.innerHTML = `
         <div class="cast-gen-success">
-          <div class="cast-gen-success-head"><span class="mini-label">GENERATED / 已归档</span><span class="cast-gen-model">${escapeHtml(data.model || "")}</span></div>
+          <div class="cast-gen-success-head"><span class="mini-label">${referenceMode ? "IMG2IMG / 图生图" : "GENERATED / 已归档"}</span><span class="cast-gen-model">${escapeHtml(data.model || "")}</span></div>
           <div class="cast-gen-images">${images.map((image) => `<button type="button" class="cast-gen-image" data-cast-gen-image="${escapeAttr(image.id)}"><img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title)}"><span>${escapeHtml(image.title)}</span></button>`).join("")}</div>
           <p>已自动加入「${escapeHtml(card.name)}」的 <b>${escapeHtml(styleName)}</b> 定妆，不覆盖其他画风的参考图。${setDefault ? "主画风和封面已切到这张。" : "需要改封面时可在“管理参考图”里调整。"}</p>
           <div class="cast-gen-result-actions">
@@ -3027,7 +3656,7 @@ async function generateCharacterImage(layer) {
         }
       });
     }
-    toast(`角色图已生成：「${styleName}」定妆已加入人物卡。`, "success", 4200);
+    toast(`${referenceMode ? "图生图" : "角色图"}已生成：「${styleName}」定妆已加入人物卡。`, "success", 4200);
     nextButtonLabel = "再生成一张 <span>↗</span>";
   } catch (error) {
     if (resultBox) {
@@ -3210,6 +3839,10 @@ async function openCharacterLab(card = null, options = {}) {
   const groups = schema.groups || [];
   const defaults = schema.defaults || {};
   const presets = schema.presets || {};
+  const img2imgStyles = Array.isArray(schema.img2imgStyles) && schema.img2imgStyles.length
+    ? schema.img2imgStyles
+    : [IMG2IMG_STYLE];
+  let styleKey = base.styleKey || (state.styles?.[0]?.key) || "semi";
   const presetName = template
     ? (presets["青年男性"] ? "青年男性" : "")
     : (String(base.name || "").includes("织雪") && presets["原剧织雪"] ? "原剧织雪" : "");
@@ -3228,6 +3861,7 @@ async function openCharacterLab(card = null, options = {}) {
           <section class="lab-group"><h4>${escapeHtml(group.label)}</h4><div class="lab-grid">${(group.params || []).map((param) => labParamControl(param, values)).join("")}</div></section>`).join("")}</div>
         <div class="lab-options">
           <label class="lab-field lab-name"><span>新卡名 / NAME</span><input id="lab-name" maxlength="60" placeholder="${template ? "先给新角色起名，如 沈砚·少年-冷面剑客" : "留空自动命名；建议写明参数，如 织雪·细眉圆眼·棕发双丸子"}"></label>
+          <label class="lab-field"><span>画风 / STYLE</span><select id="lab-style"></select><span class="field-hint" id="lab-style-note">有参考图时可选「原图画风」；选了它就不再追加预设画风词。</span></label>
           <label class="lab-field"><span>画布 / CANVAS</span><select id="lab-size"><option value="2048x2048" selected>1:1 · 2048</option><option value="1728x2304">3:4 · 1728×2304</option><option value="1440x2560">9:16 · 1440×2560</option></select></label>
           <label class="checkbox-field lab-skip"><input type="checkbox" id="lab-skip-image"> <span>只建卡，不生成图（不消耗图片额度）</span></label>
           <label class="lab-field"><span>参考图 / REFERENCE</span><div class="lab-refs" id="lab-refs">${refsHtml()}</div><button type="button" class="text-link" id="lab-ref-upload">上传原图做参考 ↗</button><input type="file" id="lab-ref-file" accept="image/png,image/jpeg,image/webp" hidden></label>
@@ -3236,6 +3870,11 @@ async function openCharacterLab(card = null, options = {}) {
       <aside class="lab-side">
         <div class="lab-side-head"><span class="mini-label">PROMPT PREVIEW</span><button type="button" class="text-link" id="lab-copy-prompt">复制</button></div>
         <pre class="lab-preview" id="lab-preview">正在组合参数…</pre>
+        <details class="lab-source-block" open>
+          <summary>基础卡原文 / 旧描述 · 只核对，不进提示词</summary>
+          <pre id="lab-source-look">—</pre>
+          <p class="field-hint">原文只在这里对照；图像提示词只用上面的参数拆项。旧描述里混进脸部的身材句子会自动归到身材。</p>
+        </details>
         <p class="field-hint">每次“生成并建卡”消耗一次 Seedream 图片额度；新卡会保存进人物库，参数记录在备注里，方便复现。</p>
         <div class="lab-result" id="lab-result"></div>
       </aside>
@@ -3251,15 +3890,41 @@ async function openCharacterLab(card = null, options = {}) {
     footer: `<span class="foot-note">参数卡会复制基础卡的故事字段，只替换脸/发/服饰</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">关闭</button><button type="button" class="button button-accent" id="lab-generate">生成并建卡 <span>↗</span></button></div>`,
     onMount: (layer) => {
       let previewTimer = 0;
+      const styleSelect = $("#lab-style", layer);
+      const styleNote = $("#lab-style-note", layer);
+      const sourceLook = $("#lab-source-look", layer);
       const collect = () => {
         const params = {};
         for (const select of $$("[data-lab-param]", layer)) params[select.dataset.labParam] = Number(select.value);
         return params;
       };
       const collectRefs = () => [...selectedRefs];
+      const renderStyleOptions = () => {
+        if (!styleSelect) return;
+        const hasRefs = selectedRefs.size > 0;
+        const choices = [
+          ...(state.styles || []).map((item) => ({ key: item.key, label: item.label })),
+          ...img2imgStyles.map((item) => ({ ...item, disabled: !hasRefs })),
+        ];
+        if (!choices.some((item) => item.key === styleKey && !item.disabled)) {
+          styleKey = base.styleKey || (state.styles?.[0]?.key) || "semi";
+        }
+        styleSelect.innerHTML = choices.map((item) => (
+          `<option value="${escapeAttr(item.key)}"${item.disabled ? " disabled" : ""}${item.key === styleKey ? " selected" : ""}>${escapeHtml(item.label)}${item.disabled ? "（需要参考图）" : ""}</option>`
+        )).join("");
+        styleSelect.value = styleKey;
+        if (styleNote) {
+          styleNote.textContent = styleKey === IMG2IMG_STYLE.key
+            ? IMG2IMG_STYLE_NOTE
+            : (hasRefs
+              ? "参考图 + 预设画风：锁脸和体型，再用预设重画；也可切到「原图画风」完全跟随原图。"
+              : "没有参考图时走文生图；上传参考图后可选「原图画风」。");
+        }
+      };
       const renderRefs = () => {
         const box = $("#lab-refs", layer);
         if (box) box.innerHTML = refsHtml();
+        renderStyleOptions();
       };
       const updatePreview = async () => {
         const preview = $("#lab-preview", layer);
@@ -3272,16 +3937,30 @@ async function openCharacterLab(card = null, options = {}) {
               template,
               params: collect(),
               name: $("#lab-name", layer)?.value.trim() || "",
-              styleKey: base.styleKey || "semi",
+              styleKey,
               referenceImageIds: collectRefs(),
             },
           });
           preview.textContent = data.prompt || "";
           preview.dataset.prompt = data.prompt || "";
+          if (sourceLook) {
+            sourceLook.textContent = data.sourceLook || "基础卡没有单独的原文描述；上面的参数拆项会直接组成提示词。";
+          }
+          if (styleNote && data.styleKey === IMG2IMG_STYLE.key) {
+            styleNote.textContent = IMG2IMG_STYLE_NOTE;
+          }
         } catch (error) {
           preview.textContent = error.message;
+          preview.dataset.prompt = "";
+          if (sourceLook) sourceLook.textContent = "—";
         }
       };
+      renderStyleOptions();
+      styleSelect?.addEventListener("change", () => {
+        styleKey = styleSelect.value;
+        renderStyleOptions();
+        schedulePreview();
+      });
       const schedulePreview = () => {
         clearTimeout(previewTimer);
         previewTimer = setTimeout(updatePreview, 220);
@@ -3356,7 +4035,7 @@ async function openCharacterLab(card = null, options = {}) {
               template,
               params: collect(),
               name: chosenName,
-              styleKey: base.styleKey || "semi",
+              styleKey,
               size: $("#lab-size", layer)?.value || "2048x2048",
               referenceImageIds: collectRefs(),
               skipImage: Boolean($("#lab-skip-image", layer)?.checked),
@@ -4781,8 +5460,8 @@ function renderAssetDetail() {
   const remove = $("#asset-delete");
   if (!container) return;
   if (state.assets.mode === "work") {
-    if (title) title.textContent = "人物工作台";
-    if (summary) summary.textContent = "把左侧资产卡拖到人物卡上：服装 → 生成新造型并挂载编号；脸 / 发 / 体型 / 道具 → 直接挂载编号。";
+    if (title) title.textContent = "工作台";
+    if (summary) summary.textContent = "人物 / 场景 / 道具的就绪度。缺什么就地补。";
     if (badge) badge.textContent = "WORK";
     if (copy) copy.disabled = true;
     if (remove) remove.disabled = true;
@@ -5624,11 +6303,12 @@ function renderFilmHistory() {
     const series = episode.seriesId
       ? ` · ${episode.seriesMaster ? "系列母版" : `第 ${Number(episode.episodeNo) || 0} 集`}`
       : "";
+    const tone = episode.toneLabel ? ` · ${episode.toneLabel}` : "";
     return `<div class="film-history-item${active ? " is-active" : ""}" role="button" tabindex="0" data-film-episode="${escapeAttr(episode.id)}">
       <span class="history-seq">${escapeHtml(episode.id || "").toUpperCase()}</span>
       <span class="history-copy">
         <strong>${escapeHtml(episode.title || "未命名漫剧")}</strong>
-        <small>${episode.sceneCount ?? episode.scenes?.length ?? 0} 镜 · ${episode.beatCount ?? episode.beats?.length ?? 0} 节拍 · ${status}${series} · ${relativeTime(episode.updated)}</small>
+        <small>${episode.sceneCount ?? episode.scenes?.length ?? 0} 镜 · ${episode.beatCount ?? episode.beats?.length ?? 0} 节拍 · ${status}${tone}${series} · ${relativeTime(episode.updated)}</small>
         <span class="history-actions">
           <button type="button" class="history-action" data-film-chapter-view="${escapeAttr(episode.id)}" title="查看已保存的章节原文">原文</button>
           <button type="button" class="history-action" data-film-chapter-new="${escapeAttr(episode.id)}" title="用这一章的原文新开一个项目（旧项目不受影响）">以此章新开</button>
@@ -6170,6 +6850,7 @@ function renderFilmScenes(episode) {
         if (scene.styleId) tags.push(`STYLE ${scene.styleId}`);
         if (scene.lutId) tags.push(scene.lutId);
         if (scene.keyframeImageId) tags.push("KF LOCKED");
+        if (scene.poseId) tags.push(`POSE ${scene.poseId}`);
         return tags.length ? `<div class="film-scene-assets">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>` : "";
       })()}
       ${keyframeStrip}
@@ -6178,7 +6859,7 @@ function renderFilmScenes(episode) {
       <div class="film-scene-prompt-label">${hasScript || hasVideoPrompt ? "VIDEO PROMPT / 视频提示词" : "SCENE PROMPT / 分镜提示词"}</div>
       <textarea class="film-scene-prompt" data-film-scene-prompt="${escapeAttr(scene.id)}" rows="3"${locked ? " disabled" : ""} aria-label="${hasScript || hasVideoPrompt ? "视频提示词" : "分镜提示词"}">${escapeHtml(scene.videoPrompt || scene.prompt || "")}</textarea>
       ${scriptBlock}
-      <div class="film-scene-foot">${error}<div class="film-scene-foot-actions">${inspect}${keyframe}${retry}</div></div>
+      <div class="film-scene-foot">${error}<div class="film-scene-foot-actions"><button type="button" class="film-scene-mini" data-film-scene-pose="${escapeAttr(scene.id)}">姿势</button>${inspect}${keyframe}${retry}</div></div>
       ${help}
       ${video}
     </article>`;
@@ -7116,6 +7797,10 @@ function renderFilm() {
     $("#film-save").textContent = "保存分镜";
     const boardChapterEmpty = $("#film-board-chapter");
     if (boardChapterEmpty) boardChapterEmpty.hidden = true;
+    const toneButtonEmpty = $("#film-tone-btn");
+    if (toneButtonEmpty) toneButtonEmpty.hidden = true;
+    const voiceButtonEmpty = $("#film-voice-btn");
+    if (voiceButtonEmpty) voiceButtonEmpty.hidden = true;
     const styleNoticeEmpty = $("#film-style-notice");
     if (styleNoticeEmpty) styleNoticeEmpty.hidden = true;
     closeAllFlowWindows();
@@ -7125,9 +7810,22 @@ function renderFilm() {
   document.querySelector(".film-board-scroll")?.classList.add("is-desktop");
   const status = FILM_EPISODE_LABELS[episode.status] || episode.status || "分镜草稿";
   $("#film-board-title").textContent = episode.title || "未命名漫剧";
+  const toneInfo = episode.toneSummary || episode.tone || null;
+  const toneSuffix = toneInfo?.label ? ` · 基调 ${toneInfo.label}` : "";
   $("#film-board-summary").textContent = episode.summary
-    ? `${episode.summary} · ${episode.cast?.length || 0} 人物 / ${episode.beats?.length || 0} 节拍 / ${episode.scenes?.length || 0} 镜头 / ${episode.ratio || "16:9"}`
-    : `${episode.cast?.length || 0} 人物 · ${episode.beats?.length || 0} 节拍 · ${episode.scenes?.length || 0} 镜头 · ${episode.ratio || "16:9"}`;
+    ? `${episode.summary} · ${episode.cast?.length || 0} 人物 / ${episode.beats?.length || 0} 节拍 / ${episode.scenes?.length || 0} 镜头 / ${episode.ratio || "16:9"}${toneSuffix}`
+    : `${episode.cast?.length || 0} 人物 · ${episode.beats?.length || 0} 节拍 · ${episode.scenes?.length || 0} 镜头 · ${episode.ratio || "16:9"}${toneSuffix}`;
+  const toneButton = $("#film-tone-btn");
+  if (toneButton) {
+    toneButton.hidden = false;
+    toneButton.textContent = toneInfo?.label ? `基调 · ${toneInfo.label}` : "基调";
+  }
+  const voiceButton = $("#film-voice-btn");
+  if (voiceButton) {
+    // VOICE moved to G:\harness\大肥鱼数字形象 on 2026-11-29.
+    voiceButton.hidden = true;
+    voiceButton.textContent = "配音已迁出";
+  }
   badge.textContent = status;
   badge.className = `film-status-badge${["generating"].includes(episode.status) ? " is-active" : ["cast_ready", "scenes_ready", "composed"].includes(episode.status) ? " is-done" : ""}`;
   const styleNotice = $("#film-style-notice");
@@ -7191,6 +7889,8 @@ async function openFilmEpisode(episodeId) {
     const styleSelect = $("#film-style-key");
     const storedStyle = data.episode.settings?.styleKey;
     if (styleSelect && storedStyle) styleSelect.value = storedStyle;
+    const toneSelect = $("#film-tone-key");
+    if (toneSelect) toneSelect.value = data.episode.settings?.toneKey || "";
     const gagToggle = $("#film-gag-option");
     if (gagToggle) gagToggle.checked = Boolean(data.episode.settings?.gagEnabled);
     state.film.stage = chooseFilmStage(data.episode);
@@ -7206,6 +7906,171 @@ async function openFilmEpisode(episodeId) {
   }
 }
 
+async function openFilmVoice() {
+  const episode = state.film.episode;
+  if (!episode) return;
+  let cards = {};
+  try {
+    const data = await api("/api/voices");
+    cards = Object.fromEntries((data.voices || []).map((card) => [card.characterId, card]));
+  } catch (error) {
+    console.warn("voice cards failed", error);
+  }
+  const cast = episode.cast || [];
+  const summary = episode.voiceSummary;
+  const engines = ["fake", "index-tts", "cosyvoice", "gpt-sovits"];
+  const body = `
+    <div class="voice-editor">
+      <p class="field-hint">每个角色一张声音卡：参考音频放在 vault 下，引擎按角色选。GPT-SoVITS 需要参考音频的转写；IndexTTS / CosyVoice 走零样本。</p>
+      ${cast.length ? cast.map((member) => {
+        const id = member.characterId || member.name;
+        const card = cards[id] || {};
+        return `<div class="voice-row" data-voice-id="${escapeAttr(id)}" data-voice-name="${escapeAttr(member.name || "")}">
+          <strong>${escapeHtml(member.name || id)}</strong>
+          <select data-voice-engine>
+            ${engines.map((name) => `<option value="${name}"${(card.engine || "fake") === name ? " selected" : ""}>${name === "fake" ? "fake（试跑）" : name}</option>`).join("")}
+          </select>
+          <input data-voice-ref maxlength="240" placeholder="voices/refs/xxx.wav" value="${escapeAttr(card.refAudio || "")}">
+          <input data-voice-reftext maxlength="240" placeholder="参考音频转写（GPT-SoVITS 必填）" value="${escapeAttr(card.refText || "")}">
+          <button type="button" class="button button-ghost" data-voice-save>保存</button>
+        </div>`;
+      }).join("") : `<p class="field-hint">还没有角色；先分析章节。</p>`}
+      <div class="voice-plan-box">
+        <b>配音计划</b>
+        <span>${summary ? `${summary.ready}/${summary.count} 句 · ${summary.duration || 0}s · ${summary.status}` : "还没有生成"}</span>
+        ${(summary?.warnings || []).slice(0, 4).map((item) => `<p>⚠ ${escapeHtml(item)}</p>`).join("")}
+      </div>
+      ${(episode.voicePlan?.lines || []).length ? `<div class="voice-lines">
+        <div class="voice-lines-head">表演层 <span>气口 / 抢话 / 表演提示；保存后重新合成即可生效</span></div>
+        ${(episode.voicePlan.lines || []).map((line) => {
+          const perf = line.performance || {};
+          const takes = Array.isArray(line.takes) ? line.takes : [];
+          return `<div class="voice-line" data-voice-line-id="${escapeAttr(line.id || "")}">
+            <strong>${escapeHtml(line.speaker || "")}</strong>
+            <span class="voice-line-text" title="${escapeAttr(line.text || "")}">${escapeHtml(line.text || "")}</span>
+            <label>前停<input type="number" min="0" max="1.5" step="0.05" data-voice-pause-before value="${escapeAttr(line.pauseBefore ?? 0.15)}"></label>
+            <label>后停<input type="number" min="0" max="1.5" step="0.05" data-voice-pause-after value="${escapeAttr(line.pauseAfter ?? 0.15)}"></label>
+            <label>抢话<input type="number" min="0" max="1" step="0.05" data-voice-overlap value="${escapeAttr(line.overlap ?? 0)}"></label>
+            <input data-voice-direction maxlength="300" placeholder="表演提示：半笑、压低、尾音收住…" value="${escapeAttr(perf.direction || "")}">
+            <select data-voice-take title="选中的 take">
+              <option value="">自动</option>
+              ${takes.map((take) => `<option value="${escapeAttr(take.id || "")}"${line.selectedTakeId === take.id ? " selected" : ""}>${escapeHtml(take.id || "")} · ${escapeAttr(take.duration || 0)}s</option>`).join("")}
+            </select>
+          </div>`;
+        }).join("")}
+      </div>` : ""}
+      <p class="field-hint">合成只影响声音；成片合成时选 <code>tts_post</code> 才会用这套配音替换视频原声。已生成的视频不需要重做，但口型需要后期对齐。</p>
+    </div>`;
+  openModal({
+    kicker: "VOICE / 配音",
+    title: `配音 · ${escapeHtml(episode.title || "未命名")}`,
+    lede: "先给角色建声音卡，再生成计划；合成时按句输出 WAV，字幕和镜头时长按真实音频回填。",
+    body,
+    wide: true,
+    footer: `<span class="foot-note">参考音频只读本地 vault 文件；不会上传到云端（除非引擎 worker 自己调用 API）</span><div class="modal-foot-actions">
+      <button type="button" class="button button-ghost" data-modal-close="1">关闭</button>
+      <button type="button" class="button button-outline" id="voice-performance-btn">保存表演</button>
+      <button type="button" class="button button-outline" id="voice-plan-btn">生成计划</button>
+      <button type="button" class="button button-accent" id="voice-synth-btn">合成全部</button>
+    </div>`,
+    onMount: (layer) => {
+      const saveCards = async () => {
+        for (const row of $$("[data-voice-id]", layer)) {
+          const id = row.dataset.voiceId;
+          await api(`/api/voices/${encodeURIComponent(id)}`, {
+            method: "PUT",
+            body: {
+              characterId: id,
+              name: row.dataset.voiceName || "",
+              engine: $("[data-voice-engine]", row)?.value || "fake",
+              refAudio: $("[data-voice-ref]", row)?.value.trim() || "",
+              refText: $("[data-voice-reftext]", row)?.value.trim() || "",
+            },
+          });
+        }
+      };
+      $("#voice-performance-btn", layer)?.addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        try {
+          const lines = $$("[data-voice-line-id]", layer).map((row) => ({
+            id: row.dataset.voiceLineId,
+            pauseBefore: Number($("[data-voice-pause-before]", row)?.value || 0),
+            pauseAfter: Number($("[data-voice-pause-after]", row)?.value || 0),
+            overlap: Number($("[data-voice-overlap]", row)?.value || 0),
+            direction: $("[data-voice-direction]", row)?.value.trim() || "",
+            selectedTakeId: $("[data-voice-take]", row)?.value || "",
+          }));
+          button.disabled = true;
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/performance`, {
+            method: "POST",
+            body: { lines },
+          });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          toast("表演层已保存；重新合成后生效。", "success");
+        } catch (error) {
+          button.disabled = false;
+          toast(error.message, "error", 6000);
+        }
+      });
+      $("#voice-plan-btn", layer)?.addEventListener("click", async () => {
+        try {
+          await saveCards();
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/plan`, { method: "POST", body: {} });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          toast("配音计划已生成；检查声音卡后再合成。", "success");
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        }
+      });
+      $("#voice-synth-btn", layer)?.addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        try {
+          await saveCards();
+          button.disabled = true;
+          button.textContent = "合成中…";
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/synthesize`, {
+            method: "POST",
+            body: { onlyMissing: true },
+          });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          const voice = data.episode.voiceSummary;
+          toast(voice ? `配音完成：${voice.ready}/${voice.count} 句。` : "配音任务已结束。", "success", 6000);
+        } catch (error) {
+          button.disabled = false;
+          button.textContent = "合成全部";
+          toast(error.message, "error", 8000);
+        }
+      });
+      for (const button of $$("[data-voice-save]", layer)) {
+        button.addEventListener("click", async () => {
+          const row = button.closest("[data-voice-id]");
+          try {
+            await api(`/api/voices/${encodeURIComponent(row.dataset.voiceId)}`, {
+              method: "PUT",
+              body: {
+                characterId: row.dataset.voiceId,
+                name: row.dataset.voiceName || "",
+                engine: $("[data-voice-engine]", row)?.value || "fake",
+                refAudio: $("[data-voice-ref]", row)?.value.trim() || "",
+                refText: $("[data-voice-reftext]", row)?.value.trim() || "",
+              },
+            });
+            toast("声音卡已保存。", "success");
+          } catch (error) {
+            toast(error.message, "error", 5000);
+          }
+        });
+      }
+    },
+  });
+}
+
 function newFilmProject() {
   stopFilmPolling();
   state.film.episode = null;
@@ -7217,6 +8082,8 @@ function newFilmProject() {
   $("#film-title").value = "";
   $("#film-chapter").value = "";
   $("#film-style").value = "";
+  const toneSelect = $("#film-tone-key");
+  if (toneSelect) toneSelect.value = "";
   const notesInput = $("#film-notes");
   if (notesInput) notesInput.value = "";
   const audioOption = $("#film-audio-option");
@@ -7228,6 +8095,169 @@ function newFilmProject() {
   $("#film-analyze-status").classList.remove("is-error");
   renderFilm();
   $("#film-chapter").focus();
+}
+
+function filmToneValue() {
+  const episode = state.film.episode;
+  if (!episode) return null;
+  const preset = tonePreset(episode.settings?.toneKey || "");
+  return episode.tone || preset || null;
+}
+
+function toneCurveSvg(rows) {
+  if (!rows.length) return "";
+  const width = 600;
+  const height = 120;
+  const pad = 12;
+  const step = rows.length > 1 ? (width - pad * 2) / (rows.length - 1) : 0;
+  const point = (index, value) => `${(pad + index * step).toFixed(1)},${(height - pad - Number(value || 0) * (height - pad * 2)).toFixed(1)}`;
+  const line = (key, color) => `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" points="${rows.map((row, index) => point(index, row.target?.[key])).join(" ")}"/>`;
+  const grid = [0, 0.25, 0.5, 0.75, 1].map((value) => {
+    const y = (height - pad - value * (height - pad * 2)).toFixed(1);
+    return `<line x1="${pad}" y1="${y}" x2="${width - pad}" y2="${y}" stroke="rgba(80,70,55,.12)" stroke-width="1"/>`;
+  }).join("");
+  return `<div class="tone-curve-wrap">
+    <svg class="tone-curve" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none">${grid}${line("bright", "#d97745")}${line("weight", "#6b7fa8")}${line("energy", "#8a9a5b")}</svg>
+    <div class="tone-legend"><span style="color:#d97745">明暗</span><span style="color:#6b7fa8">重量</span><span style="color:#8a9a5b">能量</span><small>从左到右：本集场次</small></div>
+  </div>`;
+}
+
+function openFilmTone() {
+  const episode = state.film.episode;
+  if (!episode) return;
+  const presetKey = episode.settings?.toneKey || "";
+  const preset = tonePreset(presetKey);
+  const tone = episode.tone || null;
+  const presetKnown = (state.tones || []).some((item) => item.key === presetKey);
+  const customOption = presetKey && !presetKnown
+    ? `<option value="${escapeAttr(presetKey)}" selected>自定义基调</option>`
+    : "";
+  const home = tone?.home || preset?.home || Object.fromEntries(TONE_AXES.map((axis) => [axis.key, 0.5]));
+  const curve = new Map((episode.toneSummary?.curve || []).map((row) => [row.id, row]));
+  const warnings = episode.toneSummary?.warnings || [];
+  const scenes = (episode.scenes || []).filter((scene) => !scene.trashed);
+  const formatValue = (value) => Number(value || 0).toFixed(2);
+  const body = `
+    <div class="tone-editor">
+      <label class="film-field"><span>TONE PRESET / 基调预设</span>
+        <select id="tone-preset">
+          <option value="">不启用（保持旧行为）</option>
+          ${(state.tones || []).map((item) => `<option value="${escapeAttr(item.key)}"${item.key === presetKey ? " selected" : ""}>${escapeHtml(item.label)} · ${escapeHtml(item.description || "")}</option>`).join("")}
+          ${customOption}
+        </select>
+      </label>
+      <p class="field-hint" id="tone-desc">${escapeHtml(preset?.description || "选一个预设，再微调六轴；场景只能偏移，不能改主基调。")}</p>
+      ${warnings.length ? `<div class="tone-warnings">${warnings.map((item) => `<p>⚠ ${escapeHtml(item)}</p>`).join("")}</div>` : ""}
+      <div class="tone-axes">
+        ${TONE_AXES.map((axis) => `
+          <label class="tone-axis">
+            <span>${axis.label}<b data-tone-value="${axis.key}">${formatValue(home[axis.key])}</b></span>
+            <input type="range" min="0" max="1" step="0.01" data-tone-axis="${axis.key}" value="${formatValue(home[axis.key])}">
+            <small>${axis.low} ↔ ${axis.high}</small>
+          </label>`).join("")}
+      </div>
+      ${toneCurveSvg(episode.toneSummary?.curve || [])}
+      <div class="tone-scene-head">
+        <span>SCENE / 场景</span><span>功能</span><span>偏移强度</span><span>目标</span>
+      </div>
+      <div class="tone-scene-list">
+        ${scenes.length ? scenes.map((scene) => {
+          const row = curve.get(scene.id);
+          const functionValue = scene.tone?.function || row?.function || "";
+          const scale = scene.tone?.scale ?? 1;
+          const target = row?.target
+            ? TONE_AXES.map((axis) => `${axis.label[0]}${formatValue(row.target[axis.key])}`).join(" ")
+            : "—";
+          return `<div class="tone-scene-row">
+            <span title="${escapeAttr(scene.title || scene.id)}">${escapeHtml(scene.title || scene.id)}</span>
+            <select data-tone-function="${escapeAttr(scene.id)}">
+              <option value="">自动</option>
+              ${TONE_FUNCTIONS.map((name) => `<option value="${name}"${name === functionValue ? " selected" : ""}>${name}</option>`).join("")}
+            </select>
+            <input type="range" min="0" max="1.5" step="0.05" data-tone-scale="${escapeAttr(scene.id)}" value="${Number(scale).toFixed(2)}">
+            <em>${escapeHtml(target)}</em>
+          </div>`;
+        }).join("") : `<p class="field-hint">还没有分镜；先拆镜头，再调场景偏移。</p>`}
+      </div>
+      <p class="field-hint">场景只写偏移量；主基调（home）由整个项目持有。偏移会被上限夹住，不会让一场戏偷偷换类型。</p>
+      <div class="tone-music">
+        <label class="film-field"><span>BGM / 配乐文件（vault 相对路径，可选）</span>
+          <input id="tone-music" maxlength="240" placeholder="例如：music/权谋-drone.wav" value="${escapeAttr(episode.musicFile || "")}">
+        </label>
+        <div class="film-options">
+          <label class="film-field"><span>BGM 音量</span>
+            <input id="tone-music-gain" type="range" min="-40" max="0" step="1" value="${Number(episode.musicGainDb ?? -18)}">
+          </label>
+          <label class="film-checkbox-line"><input type="checkbox" id="tone-music-ducking"${episode.musicDucking === false ? "" : " checked"}> <span>对白时自动压低 BGM（ducking）</span></label>
+        </div>
+        <p class="field-hint">文件放在 vault/music/ 下；合成时只读本地文件，不上传。没有文件就保持纯对白/环境声。</p>
+      </div>
+    </div>`;
+  openModal({
+    kicker: "TONE / 基调",
+    title: `基调 · ${escapeHtml(episode.title || "未命名")}`,
+    lede: "画面风格决定长什么样；基调决定演成什么样。预设给家域，场景只写偏移。",
+    body,
+    wide: true,
+    footer: `<span class="foot-note">保存后只影响之后生成的提示词；已生成的镜头需要重做才会变。</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="tone-save">保存基调</button></div>`,
+    onMount: (layer) => {
+      const presetSelect = $("#tone-preset", layer);
+      const desc = $("#tone-desc", layer);
+      const setSlider = (key, value) => {
+        const input = $(`[data-tone-axis="${key}"]`, layer);
+        const label = $(`[data-tone-value="${key}"]`, layer);
+        if (input) input.value = Number(value || 0).toFixed(2);
+        if (label) label.textContent = Number(value || 0).toFixed(2);
+      };
+      const applyPreset = () => {
+        const next = tonePreset(presetSelect?.value || "");
+        if (desc) desc.textContent = next?.description || "自定义：六轴由你定，场景只写偏移。";
+        for (const axis of TONE_AXES) {
+          setSlider(axis.key, next?.home?.[axis.key] ?? 0.5);
+        }
+      };
+      presetSelect?.addEventListener("change", applyPreset);
+      for (const input of $$("[data-tone-axis]", layer)) {
+        input.addEventListener("input", () => {
+          const label = $(`[data-tone-value="${input.dataset.toneAxis}"]`, layer);
+          if (label) label.textContent = Number(input.value).toFixed(2);
+        });
+      }
+      $("#tone-save", layer)?.addEventListener("click", async () => {
+        const key = presetSelect?.value || "";
+        const homeValues = Object.fromEntries(
+          TONE_AXES.map((axis) => [axis.key, Number($(`[data-tone-axis="${axis.key}"]`, layer)?.value || 0.5)])
+        );
+        const scenePatches = $$("[data-tone-function]", layer).map((select) => ({
+          id: select.dataset.toneFunction,
+          tone: {
+            function: select.value,
+            scale: Number($(`[data-tone-scale="${CSS.escape(select.dataset.toneFunction)}"]`, layer)?.value || 1),
+          },
+        }));
+        try {
+          const payload = {
+            musicFile: ($("#tone-music", layer)?.value || "").trim(),
+            musicGainDb: Number($("#tone-music-gain", layer)?.value ?? -18),
+            musicDucking: Boolean($("#tone-music-ducking", layer)?.checked),
+            scenes: scenePatches,
+          };
+          if (key) payload.tone = { key, home: homeValues };
+          else payload.toneKey = "";
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+            method: "PUT",
+            body: payload,
+          });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          toast(key ? "基调已保存；之后生成的分镜会按这套基调写。" : "已关闭基调。", "success");
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        }
+      });
+    },
+  });
 }
 
 function syncFilmStoryboardFromDom() {
@@ -7353,6 +8383,7 @@ async function analyzeFilmChapter() {
   const ratio = $("#film-ratio").value;
   const style = $("#film-style").value.trim();
   const styleKey = $("#film-style-key")?.value || "";
+  const toneKey = $("#film-tone-key")?.value || "";
   const notes = ($("#film-notes")?.value || "").trim();
   const generateAudio = Boolean($("#film-audio-option")?.checked);
   const gagEnabled = Boolean($("#film-gag-option")?.checked);
@@ -7376,7 +8407,7 @@ async function analyzeFilmChapter() {
   status.textContent = "正在调用文本模型。它只生成分镜与人物，不会生成图片或视频。";
   status.classList.remove("is-error");
   try {
-    const body = { title, chapter, targetSeconds, duration, ratio, style, styleKey, notes, generateAudio, gagEnabled };
+    const body = { title, chapter, targetSeconds, duration, ratio, style, styleKey, toneKey, notes, generateAudio, gagEnabled };
     if (state.film.chapters.length > 1 && state.film.chapterText === chapter) {
       // 多章导入：让服务端保留章界，规划节拍时不跨章合并。
       body.chapters = state.film.chapters;
@@ -9750,6 +10781,7 @@ function bindEvents() {
 
   // character cards
   $("#cast-new").addEventListener("click", createCharacter);
+  $("#cast-new-img2img")?.addEventListener("click", createCharacterWithReference);
   $("#cast-template")?.addEventListener("click", () => openCharacterLab(null, { template: true }));
   $("#cast-search").addEventListener("input", (event) => {
     state.cast.q = event.target.value;
@@ -9796,11 +10828,25 @@ function bindEvents() {
     }
   });
   $("#cast-detail").addEventListener("input", (event) => {
+    if (event.target.id === "cast-lora-strength") {
+      const value = $("#cast-lora-strength-value");
+      if (value) value.textContent = loraStrength(event.target.value);
+      return;
+    }
     if (event.target.id === "cast-tag-input") return;
     const field = CAST_FIELD_MAP[event.target.id];
     if (!field || !state.cast.detail) return;
     state.cast.detail[field] = event.target.value;
     markCastDirty();
+  });
+  $("#cast-detail").addEventListener("change", (event) => {
+    if (event.target.id !== "cast-lora-strength") return;
+    const card = state.cast.detail;
+    const lora = card?.lora;
+    if (!card || !lora) return;
+    bindLora(card.id, lora.id, Number(event.target.value))
+      .then(() => toast(`强度 ${loraStrength(event.target.value)}`, "success", 2500))
+      .catch((error) => toast(error.message, "error", 5000));
   });
   $("#cast-detail").addEventListener("keydown", (event) => {
     if (event.target.id !== "cast-tag-input" || event.isComposing) return;
@@ -9820,6 +10866,21 @@ function bindEvents() {
     }
   }, true);
   $("#cast-detail").addEventListener("click", handleCastDetailClick);
+
+  // poses
+  $("#pose-search")?.addEventListener("input", debounce((event) => {
+    state.poses.q = event.target.value || "";
+    state.poses.loaded = false;
+    loadPoses(true);
+  }, 260));
+  $("#pose-refresh")?.addEventListener("click", () => {
+    state.poses.loaded = false;
+    loadPoses(true);
+  });
+  $("#pose-grid")?.addEventListener("click", (event) => {
+    const card = event.target.closest("[data-pose-id]");
+    if (card) openPoseGenerate(card.dataset.poseId);
+  });
 
   // taxonomy
   $("#btn-add-dimension").addEventListener("click", openAddDimensionModal);
@@ -9854,6 +10915,8 @@ function bindEvents() {
     }
   });
   $("#film-analyze").addEventListener("click", analyzeFilmChapter);
+  $("#film-tone-btn")?.addEventListener("click", openFilmTone);
+  $("#film-voice-btn")?.addEventListener("click", openFilmVoice);
   $("#film-style-key")?.addEventListener("change", (event) => updateFilmStyle(event.target.value));
   $("#film-gag-option")?.addEventListener("change", (event) => updateFilmGag(event.target.checked));
   $("#film-new").addEventListener("click", newFilmProject);
@@ -9895,6 +10958,7 @@ function bindEvents() {
     if (button) openFilmCharacter(button.dataset.filmCharacter);
   });
   $("#film-cast-add-open")?.addEventListener("click", openFilmCastAdd);
+  $("#film-cast-pick")?.addEventListener("click", openFilmCastPicker);
   $("#film-cast-add-cancel")?.addEventListener("click", closeFilmCastAdd);
   $("#film-cast-add-save")?.addEventListener("click", submitFilmCastAdd);
   const onFilmWorldClick = (event) => {
@@ -9924,6 +10988,11 @@ function bindEvents() {
   $("#film-select-none")?.addEventListener("click", () => setFilmScenesSelected(false));
   const sceneList = $("#film-scenes");
   sceneList.addEventListener("click", (event) => {
+    const poseBtn = event.target.closest("[data-film-scene-pose]");
+    if (poseBtn) {
+      openScenePosePicker(poseBtn.dataset.filmScenePose);
+      return;
+    }
     const inspect = event.target.closest("[data-film-shot-inspect]");
     if (inspect) {
       openFilmShotInspector(inspect.dataset.filmShotInspect);
@@ -10172,6 +11241,12 @@ function bindEvents() {
   $("#asset-mode-work")?.addEventListener("click", () => {
     state.assets.mode = "work";
     renderAssetDetail();
+    ensureWorkbench(true);
+  });
+  $("#asset-detail")?.addEventListener("click", (event) => {
+    const action = event.target.closest("[data-wb]");
+    if (!action) return;
+    runWorkbenchAction(action.dataset.wb, action.dataset.id || "", action);
   });
   $("#asset-list")?.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" && event.key !== " ") return;
@@ -10319,7 +11394,7 @@ function bindEvents() {
       if (isLibraryView(tab) && tab !== state.view) setView(tab);
       return;
     }
-    if (["desk", "archive", "videos", "cast", "taxonomy", "source", "assets"].includes(raw)) {
+    if (["desk", "archive", "videos", "cast", "taxonomy", "source", "assets", "poses"].includes(raw)) {
       if (raw !== state.view) setView(raw);
       return;
     }
@@ -10484,6 +11559,8 @@ function handleCastDetailClick(event) {
   if (action.dataset.castAction === "new-prompt") createPromptFromCharacter();
   if (action.dataset.castAction === "character-video") openCharacterVideoGenerator();
   if (action.dataset.castAction === "seedream") openCharacterImageGenerator();
+  if (action.dataset.castAction === "pick-lora") openLoraPicker();
+  if (action.dataset.castAction === "unmount-lora") unmountLora();
 }
 
 function handleArchiveDetailClick(event) {
@@ -10553,9 +11630,855 @@ function handleGlobalKeydown(event) {
 }
 
 /* --------------------------------------------------------------------------
-   18. boot
+   17b. LoRA · 数据集 · 工作台
    -------------------------------------------------------------------------- */
 
+function loraStrength(value) {
+  return Number(value || 0).toFixed(2);
+}
+
+function castLoraBlock(card) {
+  const lora = card.lora;
+  const note = lora
+    ? `${lora.missing ? "文件丢了" : escapeHtml(lora.baseModel || "未知底模")} · ${escapeHtml(lora.sizeLabel || "")}`
+    : "未挂载 · 出图仍用参考图";
+  const head = `<div class="char-section-head"><span class="mini-label">LORA / 身份模型</span><span class="char-identity-note">${note}</span></div>`;
+  if (!lora) {
+    return `<div class="char-section char-lora">
+      ${head}
+      <div class="char-lora-empty">
+        <span class="char-lora-mark">▣</span>
+        <p>把这张卡的身份换成权重文件。卡面还是一张角色图。</p>
+        <button type="button" class="button button-ghost" data-cast-action="pick-lora">挂载 LoRA ↗</button>
+      </div>
+    </div>`;
+  }
+  return `<div class="char-section char-lora is-mounted">
+    ${head}
+    <div class="char-lora-main">
+      <span class="char-lora-badge">LORA</span>
+      <div class="char-lora-copy">
+        <b>${escapeHtml(lora.name || lora.id)}</b>
+        <small>${escapeHtml(lora.trigger || "无触发词")} · ${escapeHtml(lora.id)}</small>
+      </div>
+      <div class="char-lora-actions">
+        <button type="button" class="text-link" data-cast-action="pick-lora">换一个 ↗</button>
+        <button type="button" class="text-link" data-cast-action="unmount-lora">解绑</button>
+      </div>
+    </div>
+    <label class="char-lora-strength">
+      <span>强度</span>
+      <input type="range" id="cast-lora-strength" min="0.2" max="1.5" step="0.05" value="${loraStrength(lora.strength)}" aria-label="LoRA 强度">
+      <b id="cast-lora-strength-value">${loraStrength(lora.strength)}</b>
+    </label>
+    ${lora.missing ? `<p class="char-hint is-warn">这个文件不在数据目录里，去工作台重新导入。</p>` : ""}
+  </div>`;
+}
+
+async function loadLoras(force = false) {
+  if (state.loras.loading) return state.loras;
+  if (state.loras.loaded && !force) return state.loras;
+  state.loras.loading = true;
+  try {
+    const data = await api("/api/loras");
+    state.loras.items = data.items || [];
+    state.loras.stats = data.stats || {};
+    state.loras.dir = data.dir || "";
+    state.loras.comfyDir = data.comfyDir || "";
+    state.loras.loaded = true;
+  } finally {
+    state.loras.loading = false;
+  }
+  return state.loras;
+}
+
+function syncLoraToCards(characterId, lora) {
+  const item = state.cast.items.find((entry) => entry.id === characterId);
+  if (item) item.lora = lora;
+  if (state.cast.detail && state.cast.detail.id === characterId) state.cast.detail.lora = lora;
+  const board = state.loras.workbench;
+  const row = board?.cast?.find((entry) => entry.id === characterId);
+  if (row) row.lora = lora;
+}
+
+async function bindLora(characterId, loraId, strength) {
+  const data = await api(`/api/characters/${encodeURIComponent(characterId)}/lora`, {
+    method: "POST",
+    body: { loraId, strength },
+  });
+  syncLoraToCards(characterId, data.lora);
+  return data.lora;
+}
+
+async function unmountLora() {
+  const card = state.cast.detail;
+  if (!card) return;
+  const ok = await confirmDialog({
+    kicker: "LORA",
+    title: `把「${card.name}」换回参考图？`,
+    message: "解绑只是不再用这个权重；文件仍然留在数据目录里。",
+    confirmLabel: "解绑",
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/characters/${encodeURIComponent(card.id)}/lora`, { method: "DELETE" });
+    syncLoraToCards(card.id, null);
+    renderCastDetail();
+    refreshCastGridPreservingScroll();
+    toast("已解绑，出图回到参考图。", "success", 3500);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+async function openLoraPicker() {
+  const card = state.cast.detail;
+  if (!card) return;
+  try {
+    await loadLoras(true);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    return;
+  }
+  const current = card.lora?.id || "";
+  const items = state.loras.items || [];
+  const list = items.length
+    ? items.map((item) => `<button type="button" class="lora-pick${item.id === current ? " is-selected" : ""}" data-lora-pick="${escapeAttr(item.id)}">
+        <span class="lora-pick-mark">${item.exists === false ? "!" : "▣"}</span>
+        <span class="lora-pick-copy"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.trigger || "无触发词")} · ${escapeHtml(item.baseModel || "未知底模")} · ${escapeHtml(item.sizeLabel || "")}</small></span>
+        <span class="lora-pick-tag">${item.id === current ? "当前" : item.characterId ? "已有主" : ""}</span>
+      </button>`).join("")
+    : `<div class="char-links-empty">还没有登记过 LoRA。把 .safetensors 路径贴到下面导入。</div>`;
+
+  openModal({
+    kicker: "LORA",
+    title: `给「${card.name}」换身份来源`,
+    lede: "选一个已登记的文件，或贴路径导入。卡面仍然显示这张角色图。",
+    footer: `<span class="foot-note">${items.length} 个已登记</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">关闭</button></div>`,
+    onMount: (layer) => {
+      layer.addEventListener("click", (event) => {
+        const pick = event.target.closest("[data-lora-pick]");
+        if (!pick) return;
+        bindLora(card.id, pick.dataset.loraPick)
+          .then((lora) => {
+            closeModal();
+            renderCastDetail();
+            refreshCastGridPreservingScroll();
+            toast(`身份已换成 ${lora?.name || ""}`, "success", 3500);
+          })
+          .catch((error) => toast(error.message, "error", 6000));
+      });
+      $("#lora-import-run", layer)?.addEventListener("click", async () => {
+        const path = ($("#lora-import-path", layer)?.value || "").trim();
+        if (!path) {
+          toast("先把 .safetensors 的完整路径贴进来。", "info");
+          return;
+        }
+        try {
+          const data = await api("/api/loras/import", { method: "POST", body: { path, characterId: card.id } });
+          const lora = await bindLora(card.id, data.lora.id);
+          closeModal();
+          renderCastDetail();
+          refreshCastGridPreservingScroll();
+          toast(`已导入并挂上 ${lora?.name || data.lora.name}`, "success", 4500);
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        }
+      });
+      $("#lora-rescan", layer)?.addEventListener("click", async () => {
+        try {
+          const data = await api("/api/loras/scan", { method: "POST" });
+          toast(`扫描完成，新增 ${data.added} 个。`, "success", 3500);
+          closeModal();
+          openLoraPicker();
+        } catch (error) {
+          toast(error.message, "error", 5000);
+        }
+      });
+    },
+    body: `<div class="lora-picker">
+      <div class="lora-pick-list">${list}</div>
+      <div class="lora-import">
+        <label class="char-field"><span>导入路径</span><input id="lora-import-path" placeholder="G:\\models\\lora\\xingxia_v1.safetensors" autocomplete="off"></label>
+        <div class="lora-import-row">
+          <button type="button" class="button button-accent" id="lora-import-run">导入并挂上</button>
+          <button type="button" class="button button-ghost" id="lora-rescan">重新扫描数据目录</button>
+        </div>
+        <p class="char-hint">数据目录：<code>${escapeHtml(state.loras.dir || "")}</code></p>
+      </div>
+    </div>`,
+  });
+}
+
+/* ------------------------------- 工作台 ------------------------------- */
+
+function ensureWorkbench(force = false) {
+  if (state.loras.loading) return;
+  if (!force && state.loras.workbench) return;
+  if (!force && state.loras.workbenchError) return;
+  state.loras.loading = true;
+  state.loras.workbenchError = "";
+  api("/api/workbench")
+    .then((data) => {
+      state.loras.workbench = data;
+      state.loras.trainer = data.trainer?.trainer || null;
+      state.loras.settings = data.trainer?.settings || {};
+      state.loras.comfyDir = data.trainer?.comfyDir || "";
+    })
+    .catch((error) => {
+      state.loras.workbenchError = error.message || "工作台加载失败";
+      toast(state.loras.workbenchError, "error", 5000);
+    })
+    .finally(() => {
+      state.loras.loading = false;
+      if (state.assets.mode === "work") renderAssetDetail();
+    });
+}
+
+function wbChip(on, text) {
+  return `<span class="wb-chip${on ? " is-on" : ""}">${escapeHtml(text)}</span>`;
+}
+
+function renderWorkbenchCast(board) {
+  const cast = board.cast || [];
+  if (!cast.length) {
+    return `<div class="wb-empty">还没有人物卡。先去「人物卡」建一张。</div>`;
+  }
+  return cast.map((item) => {
+    const cover = item.coverImage?.thumbUrl;
+    const initial = Array.from(item.name || "?").slice(0, 1).join("");
+    const lora = item.lora;
+    const ds = item.dataset || {};
+    return `<div class="wb-char" data-wb-char="${escapeAttr(item.id)}">
+      <div class="wb-char-cover">${cover ? `<img src="${escapeAttr(cover)}" alt="${escapeAttr(item.name)}" loading="lazy">` : `<span>${escapeHtml(initial)}</span>`}</div>
+      <div class="wb-char-body">
+        <b>${escapeHtml(item.name)}</b>
+        <small>CH.${pad(item.seq, 3)} · ${escapeHtml(item.people?.[0] || "未分类")}</small>
+        <div class="wb-chips">
+          ${wbChip(item.imageCount > 0, `参考图 ${item.imageCount}`)}
+          ${wbChip(ds.exists, ds.exists ? `数据集 ${ds.count}` : "数据集 —")}
+          ${wbChip(Boolean(lora), lora ? "LoRA" : "无 LoRA")}
+        </div>
+        <div class="wb-actions">
+          <button type="button" data-wb="dataset" data-id="${escapeAttr(item.id)}">备数据集</button>
+          <button type="button" data-wb="lora" data-id="${escapeAttr(item.id)}">${lora ? "换 LoRA" : "挂 LoRA"}</button>
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function renderWorkbenchAssets(items, label, emptyText, action) {
+  if (!items.length) return `<div class="wb-empty">${escapeHtml(emptyText)}</div>`;
+  return items.map((item) => `<div class="wb-asset" data-wb-asset="${escapeAttr(item.id)}">
+    <div class="wb-asset-thumb">${item.thumbUrl ? `<img src="${escapeAttr(item.thumbUrl)}" alt="${escapeAttr(item.name)}" loading="lazy">` : `<span>${escapeHtml(label)}</span>`}</div>
+    <div class="wb-asset-copy">
+      <b>${escapeHtml(item.name || item.id)}</b>
+      <small>${escapeHtml(item.id)}${item.imageCount ? ` · ${item.imageCount} 张` : ""}</small>
+    </div>
+    ${action ? `<button type="button" class="wb-mini" data-wb="${escapeAttr(action.id)}" data-id="${escapeAttr(item.id)}">${escapeHtml(action.label(item))}</button>` : ""}
+  </div>`).join("");
+}
+
+function renderAssetWorkbench() {
+  const board = state.loras.workbench;
+  if (!board) {
+    if (state.loras.workbenchError) {
+      return `<div class="asset-workbench"><div class="wb-empty">${escapeHtml(state.loras.workbenchError)} <button type="button" class="wb-mini" data-wb="refresh">重试</button></div></div>`;
+    }
+    ensureWorkbench();
+    return `<div class="asset-workbench"><div class="loading-panel"><span class="spinner"></span><p>正在铺工作台…</p></div></div>`;
+  }
+  const stats = board.stats || {};
+  const trainer = board.trainer?.trainer || {};
+  const loras = board.loras || [];
+  return `<div class="asset-workbench">
+    <div class="wb-bar">
+      <div class="wb-bar-stats">
+        <span><b>${stats.castWithLora || 0}</b>/${stats.cast || 0} 角色有 LoRA</span>
+        <span><b>${stats.castWithDataset || 0}</b> 有数据集</span>
+        <span><b>${stats.scenesWithImage || 0}</b>/${stats.scenes || 0} 场景有图</span>
+        <span><b>${stats.propsWithImage || 0}</b>/${stats.props || 0} 道具有图</span>
+      </div>
+      <div class="wb-bar-actions">
+        <span class="wb-trainer${trainer.available ? " is-on" : ""}">${escapeHtml(trainer.available ? trainer.label : "无训练器")}</span>
+        <button type="button" class="button button-ghost" data-wb="lora-import">导入 LoRA</button>
+        <button type="button" class="button button-ghost" data-wb="lora-settings">训练器</button>
+        <button type="button" class="button button-ghost" data-wb="refresh">刷新</button>
+      </div>
+    </div>
+
+    <section class="wb-col">
+      <header class="wb-col-head"><span class="mini-label">CAST / 人物</span><span class="wb-col-count">${board.cast?.length || 0}</span></header>
+      <div class="wb-list">${renderWorkbenchCast(board)}</div>
+    </section>
+
+    <section class="wb-col">
+      <header class="wb-col-head"><span class="mini-label">SCENE / 场景</span><span class="wb-col-count">${board.scenes?.length || 0}</span></header>
+      <div class="wb-list">${renderWorkbenchAssets(board.scenes || [], "场景", "还没有场景卡。分镜里建地点时会自动生成。", {
+        id: "scene-image",
+        label: (item) => (item.imageCount ? "重出空镜 ↻" : "出空镜 ↗"),
+      })}</div>
+    </section>
+
+    <section class="wb-col">
+      <header class="wb-col-head"><span class="mini-label">PROP / 道具</span><span class="wb-col-count">${board.props?.length || 0}</span></header>
+      <div class="wb-list">${renderWorkbenchAssets(board.props || [], "道具", "还没有道具卡。")}</div>
+      <header class="wb-col-head wb-col-head-sub"><span class="mini-label">LORA / 权重</span><span class="wb-col-count">${loras.length}</span></header>
+      <div class="wb-list">
+        ${loras.length ? loras.map((item) => `<div class="wb-asset" data-lora-id="${escapeAttr(item.id)}">
+          <div class="wb-asset-thumb is-lora">▣</div>
+          <div class="wb-asset-copy"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.trigger || "无触发词")} · ${escapeHtml(item.baseModel || "?")} · ${escapeHtml(item.sizeLabel || "")}</small></div>
+          <span class="wb-asset-count">${item.characterId ? "已挂" : ""}</span>
+        </div>`).join("") : `<div class="wb-empty">还没有 LoRA 文件。</div>`}
+      </div>
+    </section>
+
+    ${(board.jobs || []).length ? `<div class="wb-jobs">${board.jobs.map((job) => `<div class="wb-job is-${escapeAttr(job.status || "")}"><b>${escapeHtml(job.characterName || job.id)}</b><span>${escapeHtml(job.status || "")}</span><small>${escapeHtml(job.started || "")}</small></div>`).join("")}</div>` : ""}
+  </div>`;
+}
+
+async function openDatasetPicker(characterId) {
+  let card;
+  try {
+    const data = await api(`/api/characters/${encodeURIComponent(characterId)}`);
+    card = data.character;
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    return;
+  }
+  const images = card.images || [];
+  if (!images.length) {
+    toast("这张卡还没有参考图，先出几张定妆图。", "info", 5000);
+    return;
+  }
+  const selected = new Set(images.map((image) => image.id));
+  const defaultTrigger = `char${String(card.seq || 0).padStart(4, "0")}`;
+
+  openModal({
+    kicker: "DATASET",
+    title: `挑「${card.name}」的训练图`,
+    lede: "只选同一个人、角度或表情有变化的。重复度高的删掉，宁少勿滥。",
+    wide: true,
+    footer: `<span class="foot-note" id="ds-count"></span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="ds-build">开始备数据集</button></div>`,
+    onMount: (layer) => {
+      const countEl = $("#ds-count", layer);
+      const syncCount = () => {
+        const n = selected.size;
+        if (countEl) {
+          countEl.textContent = `已选 ${n} / ${images.length}${n < 6 ? " · 少于 6 张不推荐" : n < 15 ? " · 建议 15 张以上" : " · 够训"}`;
+          countEl.style.color = n < 6 ? "var(--danger)" : n < 15 ? "var(--gold)" : "var(--jade)";
+        }
+        for (const cell of layer.querySelectorAll("[data-ds-pick]")) {
+          cell.classList.toggle("is-on", selected.has(cell.dataset.dsPick));
+        }
+      };
+      layer.addEventListener("click", (event) => {
+        const cell = event.target.closest("[data-ds-pick]");
+        if (cell) {
+          const id = cell.dataset.dsPick;
+          if (selected.has(id)) selected.delete(id);
+          else selected.add(id);
+          syncCount();
+          return;
+        }
+        if (event.target.closest("[data-ds-all]")) {
+          for (const image of images) selected.add(image.id);
+          syncCount();
+        }
+        if (event.target.closest("[data-ds-none]")) {
+          selected.clear();
+          syncCount();
+        }
+      });
+      syncCount();
+      $("#ds-build", layer)?.addEventListener("click", async (event) => {
+        if (!selected.size) {
+          toast("至少选一张。", "info");
+          return;
+        }
+        const button = event.currentTarget;
+        const trigger = ($("#ds-trigger", layer)?.value || "").trim();
+        setBusy(button, true, "正在备…");
+        try {
+          const data = await api(`/api/characters/${encodeURIComponent(characterId)}/lora/dataset`, {
+            method: "POST",
+            body: { imageIds: [...selected], trigger },
+          });
+          closeModal();
+          toast(`数据集好了：${data.dataset.count} 张 · 触发词 ${data.dataset.trigger}`, "success", 5000);
+          (data.dataset.warnings || []).forEach((text) => toast(text, "info", 8000));
+          ensureWorkbench(true);
+        } catch (error) {
+          toast(error.message, "error", 6000);
+          setBusy(button, false);
+        }
+      });
+    },
+    body: `<div class="ds-picker">
+      <div class="ds-pick-bar">
+        <button type="button" class="wb-mini" data-ds-all="1">全选</button>
+        <button type="button" class="wb-mini" data-ds-none="1">全不选</button>
+        <label class="ds-trigger"><span>触发词</span><input id="ds-trigger" value="${escapeAttr(defaultTrigger)}" maxlength="40" autocomplete="off"></label>
+      </div>
+      <div class="ds-pick-grid">
+        ${images.map((image) => `<button type="button" class="ds-pick is-on" data-ds-pick="${escapeAttr(image.id)}" title="${escapeAttr(image.title || image.id)}">
+          <img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title || "")}" loading="lazy">
+          <span class="ds-pick-code">${escapeHtml(image.id)}</span>
+        </button>`).join("")}
+      </div>
+    </div>`,
+  });
+}
+
+async function runWorkbenchAction(action, id, button) {
+  if (action === "refresh") {
+    state.loras.workbench = null;
+    ensureWorkbench(true);
+    return;
+  }
+  if (action === "lora-import") {
+    openLoraImportModal();
+    return;
+  }
+  if (action === "lora-settings") {
+    openLoraSettingsModal();
+    return;
+  }
+  if (action === "dataset") {
+    if (!id) return;
+    openDatasetPicker(id);
+    return;
+  }
+  if (action === "train") {
+    if (!id) return;
+    setBusy(button, true, "正在开训…");
+    try {
+      const data = await api(`/api/characters/${encodeURIComponent(id)}/lora/train`, { method: "POST", body: {} });
+      toast(`已起训练任务 ${data.job.id}`, "success", 5000);
+    } catch (error) {
+      toast(error.message, "error", 7000);
+    } finally {
+      setBusy(button, false);
+      ensureWorkbench(true);
+    }
+    return;
+  }
+  if (action === "scene-image") {
+    if (!id) return;
+    const ok = await confirmDialog({
+      kicker: "SCENE",
+      title: "出这张场景空镜？",
+      message: "会调用一次 Seedream，按这张场景卡的描述出一张不带人物的空镜。",
+      confirmLabel: "出图",
+    });
+    if (!ok) return;
+    setBusy(button, true, "出图中…");
+    try {
+      const data = await api(`/api/assets/${encodeURIComponent(id)}/generate`, { method: "POST", body: {} });
+      toast(`场景图已入库（${(data.images || []).length} 张）。`, "success", 5000);
+    } catch (error) {
+      toast(error.message, "error", 7000);
+    } finally {
+      setBusy(button, false);
+      ensureWorkbench(true);
+    }
+    return;
+  }
+  if (action === "lora") {
+    const row = (state.loras.workbench?.cast || []).find((item) => item.id === id);
+    if (!row) return;
+    await setView("cast").then(() => selectCharacter(id, { force: true }));
+    openLoraPicker();
+  }
+}
+
+function openLoraImportModal() {
+  openModal({
+    kicker: "LORA",
+    title: "导入一个 LoRA",
+    lede: "贴 .safetensors 的完整路径。文件会复制进数据目录，原文件不动。",
+    footer: `<span class="foot-note">数据目录：<code>${escapeHtml(state.loras.dir || "")}</code></span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="wb-import-run">导入</button></div>`,
+    onMount: (layer) => {
+      $("#wb-import-run", layer)?.addEventListener("click", async () => {
+        const path = ($("#wb-import-path", layer)?.value || "").trim();
+        if (!path) {
+          toast("先贴路径。", "info");
+          return;
+        }
+        try {
+          const data = await api("/api/loras/import", { method: "POST", body: { path } });
+          closeModal();
+          toast(`已登记 ${data.lora.name}`, "success", 4000);
+          state.loras.workbench = null;
+          ensureWorkbench(true);
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        }
+      });
+    },
+    body: `<label class="char-field"><span>文件路径</span><input id="wb-import-path" placeholder="G:\\models\\lora\\xingxia_v1.safetensors" autocomplete="off"></label>`,
+  });
+}
+
+function openLoraSettingsModal() {
+  const settings = state.loras.settings || {};
+  const trainer = state.loras.trainer || {};
+  openModal({
+    kicker: "LORA",
+    title: "训练器",
+    lede: "填一条本机命令，工作台就能一键开训。留空则只备数据集。",
+    footer: `<span class="foot-note">${escapeHtml(trainer.available ? `当前：${trainer.label}` : "当前：没装训练器")}</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="wb-settings-save">保存</button></div>`,
+    onMount: (layer) => {
+      $("#wb-settings-save", layer)?.addEventListener("click", async () => {
+        try {
+          const data = await api("/api/loras/settings", {
+            method: "PUT",
+            body: {
+              lora_trainer: ($("#wb-trainer")?.value || "").trim(),
+              lora_base_model: ($("#wb-base")?.value || "").trim(),
+              lora_comfy_dir: ($("#wb-comfy")?.value || "").trim(),
+            },
+          });
+          state.loras.trainer = data.trainer;
+          state.loras.settings = data.settings || {};
+          state.loras.comfyDir = data.comfyDir || "";
+          closeModal();
+          toast(data.trainer.available ? `训练器：${data.trainer.label}` : "已保存，当前没有训练器。", "success", 4500);
+          state.loras.workbench = null;
+          ensureWorkbench(true);
+        } catch (error) {
+          toast(error.message, "error", 6000);
+        }
+      });
+    },
+    body: `<div class="wb-settings">
+      <label class="char-field"><span>训练命令（{dataset} {output} {config} 会被替换）</span><input id="wb-trainer" value="${escapeAttr(settings.lora_trainer || "")}" placeholder="accelerate launch sdxl_train_network.py --config_file {config}" autocomplete="off"></label>
+      <label class="char-field"><span>底模路径（写进 train.toml）</span><input id="wb-base" value="${escapeAttr(settings.lora_base_model || "")}" placeholder="留空则用本机 ComfyUI 的 SDXL" autocomplete="off"></label>
+      <label class="char-field"><span>ComfyUI 的 loras 目录</span><input id="wb-comfy" value="${escapeAttr(settings.lora_comfy_dir || state.loras.comfyDir || "")}" placeholder="留空自动探测" autocomplete="off"></label>
+    </div>`,
+  });
+}
+
+/* --------------------------- 流水线按特征选人 --------------------------- */
+
+async function openFilmCastPicker() {
+  const episode = state.film.episode;
+  if (!episode) return;
+  let data;
+  try {
+    data = await api("/api/characters?limit=300");
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    return;
+  }
+  const all = data.items || [];
+  const inCast = new Set(
+    (episode.cast || [])
+      .map((member) => (typeof member === "string" ? member : member.name))
+      .map((name) => String(name || "").trim())
+  );
+
+  const render = (keyword, people) => {
+    const needle = keyword.trim().toLowerCase();
+    const rows = all.filter((item) => {
+      if (people && !(item.people || []).includes(people)) return false;
+      if (!needle) return true;
+      return [item.name, (item.tags || []).join(" "), (item.people || []).join(" "), item.oneLiner, item.face, item.hair]
+        .join(" ")
+        .toLowerCase()
+        .includes(needle);
+    });
+    if (!rows.length) return `<div class="char-links-empty">没有匹配的角色。</div>`;
+    return rows
+      .map((item) => {
+        const cover = item.coverImage?.thumbUrl;
+        const added = inCast.has(item.name);
+        return `<button type="button" class="cast-picker-card${added ? " is-added" : ""}" data-cast-pick="${escapeAttr(item.id)}"${added ? " disabled" : ""}>
+          ${cover ? `<img src="${escapeAttr(cover)}" alt="${escapeAttr(item.name)}" loading="lazy">` : `<span class="cast-picker-initial">${escapeHtml(Array.from(item.name || "?").slice(0, 1).join(""))}</span>`}
+          <span class="cast-picker-name">${escapeHtml(item.name)}</span>
+          <span class="cast-picker-meta">${escapeHtml((item.people || []).join(" · ") || "未分类")}${item.lora ? " · LoRA" : ""}</span>
+          <span class="cast-picker-tag">${added ? "已在表里" : "＋ 加入"}</span>
+        </button>`;
+      })
+      .join("");
+  };
+
+  const peopleValues = [...new Set(all.flatMap((item) => item.people || []))];
+  openModal({
+    kicker: "CAST",
+    title: "按特征选人",
+    lede: "按人群和关键词挑人物卡，直接进本集角色表。",
+    wide: true,
+    footer: `<span class="foot-note">共 ${all.length} 张人物卡</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">关闭</button></div>`,
+    onMount: (layer) => {
+      const grid = $("#cast-picker-grid", layer);
+      const input = $("#cast-picker-search", layer);
+      let people = "";
+      const paint = () => {
+        grid.innerHTML = render(input?.value || "", people);
+        for (const chip of layer.querySelectorAll("[data-cast-people]")) {
+          chip.classList.toggle("is-active", (chip.dataset.castPeople || "") === people);
+        }
+      };
+      input?.addEventListener("input", debounce(paint, 160));
+      layer.addEventListener("click", async (event) => {
+        const chip = event.target.closest("[data-cast-people]");
+        if (chip) {
+          people = chip.dataset.castPeople || "";
+          paint();
+          return;
+        }
+        const pick = event.target.closest("[data-cast-pick]");
+        if (!pick || pick.disabled) return;
+        pick.disabled = true;
+        try {
+          await addCharacterToFilmCast(pick.dataset.castPick);
+          inCast.add(pick.querySelector(".cast-picker-name")?.textContent || "");
+          toast("已加入角色表。", "success", 3000);
+          paint();
+        } catch (error) {
+          pick.disabled = false;
+          toast(error.message, "error", 6000);
+        }
+      });
+    },
+    body: `<div class="cast-picker">
+      <div class="cast-picker-toolbar">
+        <input id="cast-picker-search" placeholder="搜名字、标签、外貌…" autocomplete="off">
+      </div>
+      <div class="cast-picker-people">
+        <button type="button" class="cast-person-chip is-active" data-cast-people="">全部</button>
+        ${peopleValues.map((value) => `<button type="button" class="cast-person-chip" data-cast-people="${escapeAttr(value)}">${escapeHtml(value)}</button>`).join("")}
+      </div>
+      <div class="cast-picker-grid" id="cast-picker-grid">${render("", "")}</div>
+    </div>`,
+  });
+}
+
+async function addCharacterToFilmCast(characterId) {
+  const episode = state.film.episode;
+  if (!episode) throw new Error("还没有打开剧集");
+  const data = await api(`/api/characters/${encodeURIComponent(characterId)}`);
+  const card = data.character;
+  const body = {
+    name: card.name,
+    people: card.people || [],
+    face: card.face || "",
+    hair: card.hair || "",
+    body: card.body || "",
+    outfit: card.outfit || "",
+    background: card.background || "",
+  };
+  const saved = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast`, { method: "POST", body });
+  state.film.episode = saved.episode;
+  renderFilm();
+  return saved;
+}
+
+
+
+/* --------------------------------------------------------------------------
+   17c. 姿势库
+   -------------------------------------------------------------------------- */
+
+async function loadPoses(force = false) {
+  if (state.poses.loading) return;
+  if (state.poses.loaded && !force) return;
+  state.poses.loading = true;
+  try {
+    const params = new URLSearchParams();
+    if (state.poses.q.trim()) params.set("q", state.poses.q.trim());
+    const data = await api(`/api/poses?${params.toString()}`);
+    state.poses.items = data.items || [];
+    state.poses.total = data.total || 0;
+    state.poses.stats = data.stats || null;
+    state.poses.comfy = data.comfy || null;
+    state.poses.loaded = true;
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  } finally {
+    state.poses.loading = false;
+  }
+  renderPoses();
+}
+
+function renderPoses() {
+  const grid = $("#pose-grid");
+  const count = $("#pose-count");
+  const comfy = $("#pose-comfy");
+  if (!grid) return;
+  if (count) count.textContent = `${state.poses.total} 个`;
+  if (comfy) {
+    const info = state.poses.comfy || {};
+    comfy.textContent = info.available ? `ComfyUI 在线 · ${info.vramFreeGb}G 空闲` : "ComfyUI 离线";
+    comfy.classList.toggle("is-on", Boolean(info.available));
+  }
+  if (!state.poses.items.length) {
+    grid.innerHTML = `<div class="film-empty"><span class="empty-glyph">⌘</span><h3>还没有姿势</h3><p>跑一次采集脚本，或者手动存一个。</p></div>`;
+    return;
+  }
+  grid.innerHTML = state.poses.items.map((item) => {
+    const source = item.source || {};
+    const from = source.bvid ? source.bvid : (source.platform || "手动");
+    return `<button type="button" class="pose-card" data-pose-id="${escapeAttr(item.id)}" title="${escapeAttr(item.id)} · 来自 ${escapeAttr(from)}">
+      <img src="${escapeAttr(item.thumbUrl)}" alt="${escapeAttr(item.id)}" loading="lazy">
+      <span class="pose-id">${escapeHtml(item.id)}</span>
+      <span class="pose-src">${escapeHtml(from)}</span>
+    </button>`;
+  }).join("");
+}
+
+async function openScenePosePicker(sceneId) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  if (!state.poses.loaded) await loadPoses();
+  const items = state.poses.items || [];
+  let chosen = (episode.scenes || []).find((scene) => scene.id === sceneId)?.poseId || "";
+  openModal({
+    kicker: "POSE",
+    title: "给这一镜挂姿势",
+    lede: "选了之后，出首帧会按这个骨架走 ControlNet。",
+    wide: true,
+    footer: '<span class="foot-note" id="scene-pose-note"></span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-ghost" id="scene-pose-set">只挂上</button><button type="button" class="button button-accent" id="scene-pose-gen">挂上并出首帧</button></div>',
+    onMount: (layer) => {
+      const grid = $("#scene-pose-grid", layer);
+      const note = $("#scene-pose-note", layer);
+      const paint = () => {
+        grid.innerHTML = items.length
+          ? items.map((item) => '<button type="button" class="pose-card' + (item.id === chosen ? " is-chosen" : "") + '" data-scene-pose-pick="' + escapeAttr(item.id) + '"><img src="' + escapeAttr(item.thumbUrl) + '" alt="' + escapeAttr(item.id) + '" loading="lazy"><span class="pose-id">' + escapeHtml(item.id) + '</span></button>').join("")
+          : '<div class="char-links-empty">姿势库是空的。</div>';
+        if (note) note.textContent = chosen ? "已选 " + chosen : "还没选";
+      };
+      grid.addEventListener("click", (event) => {
+        const card = event.target.closest("[data-scene-pose-pick]");
+        if (!card) return;
+        chosen = card.dataset.scenePosePick;
+        paint();
+      });
+      paint();
+      const submit = async (generate, button) => {
+        if (!chosen) { toast("先选一个姿势。", "info"); return; }
+        setBusy(button, true, generate ? "挂上并出图中…" : "挂上…");
+        try {
+          const data = await api("/api/episodes/" + encodeURIComponent(episode.id) + "/scenes/" + encodeURIComponent(sceneId) + "/pose", { method: "POST", body: { poseId: chosen, generate } });
+          if (data.episode) state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          toast(generate ? "已挂 " + chosen + " 并出首帧" : "已挂 " + chosen, "success", 4000);
+        } catch (error) {
+          toast(error.message, "error", 8000);
+          setBusy(button, false);
+        }
+      };
+      $("#scene-pose-set", layer)?.addEventListener("click", (event) => submit(false, event.currentTarget));
+      $("#scene-pose-gen", layer)?.addEventListener("click", (event) => submit(true, event.currentTarget));
+    },
+    body: '<div class="scene-pose-modal"><div class="pose-grid" id="scene-pose-grid"></div></div>',
+  });
+}
+
+function openPoseGenerate(poseId) {
+  const item = state.poses.items.find((entry) => entry.id === poseId);
+  if (!item) return;
+  openModal({
+    kicker: "POSE",
+    title: `用 ${poseId} 出图`,
+    lede: "骨架锁定姿态，提示词决定内容。走本地 ComfyUI，不花云端额度。",
+    wide: true,
+    footer: `<span class="foot-note" id="pose-status"></span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">关闭</button><button type="button" class="button button-ghost" id="pose-run2">两段式（本地→云端）</button><button type="button" class="button button-accent" id="pose-run">本地出图</button></div>`,
+    onMount: (layer) => {
+      const runPose = async (endpoint, button, hint) => {
+        const status = $("#pose-status", layer);
+        setBusy(button, true, "出图中…");
+        if (status) status.textContent = hint;
+        try {
+          const data = await api(endpoint, {
+            method: "POST",
+            body: {
+              poseId,
+              prompt: ($("#pose-prompt", layer)?.value || "").trim(),
+              negative: ($("#pose-negative", layer)?.value || "").trim(),
+              seed: Number($("#pose-seed", layer)?.value) || 0,
+              steps: Number($("#pose-steps", layer)?.value) || 28,
+              strength: Number($("#pose-strength", layer)?.value) || 1,
+              ckpt: $("#pose-ckpt", layer)?.value || "",
+              localCount: Number($("#pose-local-count", layer)?.value) || 1,
+            },
+          });
+          const holder = $("#pose-result", layer);
+          if (endpoint.includes("2stage")) {
+            const local = (data.local?.images || [])[0];
+            const cloud = (data.cloud?.images || [])[0];
+            if (holder) {
+              holder.innerHTML = `<div class="pose-pair">
+                ${local ? `<figure><img src="${escapeAttr(local.thumbUrl || local.imageUrl)}" alt="本地"><figcaption>本地 ${escapeHtml(local.id)} · ${(data.local.score?.score ?? 0).toFixed(2)}</figcaption></figure>` : ""}
+                ${cloud ? `<figure><img src="${escapeAttr(cloud.thumbUrl || cloud.imageUrl)}" alt="云端"><figcaption>云端 ${escapeHtml(cloud.id)} · ${(data.cloud.score?.score ?? 0).toFixed(2)}</figcaption></figure>` : ""}
+              </div>`;
+            }
+            if (status) status.textContent = `完成：本地 ${local?.id || "-"} → 云端 ${cloud?.id || "-"}`;
+            toast("两段式完成，两张都已入库", "success", 4500);
+          } else {
+            const image = (data.images || [])[0];
+            if (holder && image) {
+              holder.innerHTML = `<img src="${escapeAttr(image.thumbUrl || image.imageUrl)}" alt="出图"><span>${escapeHtml(image.id)} 已入库</span>`;
+            }
+            if (status) status.textContent = `完成，${image ? image.id : "已入库"}`;
+            toast(`出图完成${image ? "：" + image.id : ""}`, "success", 4000);
+          }
+        } catch (error) {
+          if (status) status.textContent = error.message;
+          toast(error.message, "error", 8000);
+        } finally {
+          setBusy(button, false);
+        }
+      };
+      api("/api/poses/models")
+        .then((data) => {
+          const select = $("#pose-ckpt", layer);
+          if (!select) return;
+          const models = data.models || [];
+          select.innerHTML = models.length
+            ? models
+                .map(
+                  (entry) =>
+                    `<option value="${escapeAttr(entry.name)}"${entry.current ? " selected" : ""}>${escapeHtml(entry.name)}${entry.compatible ? "" : "（非SDXL，不可用）"}</option>`
+                )
+                .join("")
+            : `<option value="">没有可用底模</option>`;
+        })
+        .catch(() => {});
+      $("#pose-run", layer)?.addEventListener("click", (event) =>
+        runPose("/api/poses/generate", event.currentTarget, "本地 SDXL + ControlNet，约 45 秒")
+      );
+      $("#pose-run2", layer)?.addEventListener("click", (event) =>
+        runPose("/api/poses/generate2stage", event.currentTarget, "本地约 45 秒 → 云端约 20 秒")
+      );
+      void (async () => {})();
+    },
+    body: `<div class="pose-run">
+      <div class="pose-run-left">
+        <img src="${escapeAttr(item.thumbUrl)}" alt="${escapeAttr(poseId)}">
+        <p class="char-hint">${escapeHtml(item.id)} · 来自 ${escapeHtml((item.source || {}).bvid || "手动")}</p>
+        <div class="pose-result" id="pose-result"><span>出图会出现在这里</span></div>
+      </div>
+      <div class="pose-run-right">
+        <label class="char-field"><span>底模</span><select id="pose-ckpt"><option value="">读取中…</option></select></label>
+        <label class="char-field"><span>提示词</span><textarea id="pose-prompt" rows="5" placeholder="一个穿着破旧麻衣的少年，站在青苔石阶上，烈日，古式山门">一个穿着破旧麻衣的少年，站在长满青苔的石阶上，烈日当空，古式山门，仙侠，电影感，全身</textarea></label>
+        <label class="char-field"><span>反向</span><textarea id="pose-negative" rows="2">lowres, blurry, bad anatomy, bad hands, extra limbs, watermark, text, cropped</textarea></label>
+        <div class="char-two-col">
+          <label class="char-field"><span>种子</span><input id="pose-seed" type="number" value="0" min="0"></label>
+          <label class="char-field"><span>步数</span><input id="pose-steps" type="number" value="28" min="8" max="60"></label>
+        </div>
+        <div class="char-two-col">
+          <label class="char-field"><span>骨架强度</span><input id="pose-strength" type="number" value="1" min="0" max="2" step="0.05"></label>
+          <label class="char-field"><span>两段式：本地先出几张</span><input id="pose-local-count" type="number" value="1" min="1" max="4"></label>
+        </div>
+        <p class="char-hint">本地多出几张是免费的，挑姿态分最高的那张再去云端；每加一张多约一分钟。</p>
+      </div>
+    </div>`,
+  });
+}
 async function init() {
   bindEvents();
   try {
@@ -10595,6 +12518,10 @@ async function init() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+
+
+
+
 
 
 

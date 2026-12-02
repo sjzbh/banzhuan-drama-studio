@@ -26,6 +26,58 @@ def _clean(value: Any) -> str:
     return strip_style_words(str(value or "")).strip().strip("，,。；; ")
 
 
+# A face field must only describe the head.  These markers are deliberately
+# narrow: "脸颊清瘦" stays on the face, while "身形清瘦" moves to the body.
+_BODY_MARKERS = (
+    "身高", "体重", "体型", "体态", "身材", "三围", "肩宽", "肩膀", "肩背",
+    "胸围", "罩杯", "胸部", "腰围", "腰身", "腰肢", "胯", "臀", "腿长",
+    "大腿", "小腿", "手臂", "胳膊", "手指", "脚", "足", "比例",
+    "高挑", "矮小", "魁梧", "壮硕", "单薄", "清瘦", "纤瘦", "纤细",
+    "丰满", "微胖", "偏瘦", "偏胖", "匀称", "瘦", "胖",
+    "cm", "厘米", "公斤", "kg",
+)
+_FACE_MARKERS = (
+    "脸", "面", "眉", "眼", "鼻", "唇", "嘴", "皮肤", "肤色", "五官",
+    "下巴", "下颌", "颧骨", "额头", "耳朵", "耳垂", "瞳", "牙",
+)
+# These are identity/age clauses, not a body description.  "少年体型" must
+# stay on the face side of the prompt so the age guard still sees it.
+_IDENTITY_MARKERS = (
+    "少年", "少女", "儿童", "青年", "中年", "老年", "成年", "男性", "女性",
+    "男孩", "女孩", "萝莉", "正太",
+)
+
+
+def _split_clauses(text: Any) -> list[str]:
+    return [
+        phrase.strip()
+        for phrase in re.split(r"[，,；;。]", str(text or ""))
+        if phrase.strip()
+    ]
+
+
+def normalize_face_body(face: Any, body: Any = "") -> tuple[str, str]:
+    """Keep torso/height clauses out of the face field.
+
+    LLM decomposition and old free-text cards both tend to append "身高 178、
+    身材瘦" to the face description.  That sentence then sits before the first
+    period in a character prompt, so the image model reads it as a facial
+    feature.  Move clauses that contain a body marker (and no head/identity
+    marker) into the body field, preserving order and avoiding duplicates.
+    """
+    face_parts: list[str] = []
+    body_parts: list[str] = []
+    for phrase in _split_clauses(face):
+        is_body = any(marker in phrase for marker in _BODY_MARKERS)
+        is_face = any(marker in phrase for marker in _FACE_MARKERS)
+        is_identity = any(marker in phrase for marker in _IDENTITY_MARKERS)
+        (body_parts if is_body and not is_face and not is_identity else face_parts).append(phrase)
+    for phrase in _split_clauses(body):
+        if phrase not in body_parts and phrase not in face_parts:
+            body_parts.append(phrase)
+    return "，".join(face_parts), "，".join(body_parts)
+
+
 def look_parts(source: Any) -> dict[str, str]:
     """Read the modular look fields from a Character or a plain dict."""
     if isinstance(source, dict):
@@ -83,6 +135,7 @@ def compose_look(
     face = _clean(face)
     hair = _clean(hair)
     body = _clean(body)
+    face, body = normalize_face_body(face, body)
     outfit_text = compose_outfit(
         outfit, outfit_top, outfit_bottom, socks, shoes, accessories
     )

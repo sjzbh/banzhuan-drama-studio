@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .looks import compose_look, compose_outfit
+from .looks import compose_look, normalize_face_body
 from .store import Character
 from .styles import strip_style_words
 
@@ -594,7 +594,29 @@ def parameter_prompt(values: dict[str, int]) -> str:
 
 
 def compose_fields(base: Character, values: dict[str, int], name: str) -> dict[str, Any]:
-    """Build card fields from the base card + parameter fragments."""
+    """Build card fields from the base card + parameter fragments.
+
+    The base card's face text is the *source description* (what the author or
+    an earlier decomposition wrote), not a prompt fragment.  It is kept in
+    ``appearance`` for human verification but deliberately not concatenated
+    with the parameter fragments: sending both made the image model read the
+    old paragraph as a second, conflicting face.  Body clauses accidentally
+    left in the base face are still moved to ``body``.
+    """
+    base_face, base_body = normalize_face_body(base.face, base.body)
+    base_source = str(base.appearance or "").strip()
+    if not base_source:
+        base_source = compose_look(
+            base_face,
+            base.hair,
+            base_body,
+            base.outfit,
+            base.outfit_top,
+            base.outfit_bottom,
+            base.socks,
+            base.shoes,
+            base.accessories,
+        )
     outfit_level = next(
         (
             item
@@ -628,8 +650,6 @@ def compose_fields(base: Character, values: dict[str, int], name: str) -> dict[s
         tags.append("男性" if gender_level["value"] == 1 else "女性")
         tags.append("LAB性别:男" if gender_level["value"] == 1 else "LAB性别:女")
     face_parts = list(identity_parts)
-    if base.face:
-        face_parts.append(strip_style_words(base.face))
     hair_parts: list[str] = []
     for key in ("hairColor", "hairLength", "bangs", "hairStyle", "hairTexture"):
         param = PARAMETERS[key]
@@ -657,7 +677,7 @@ def compose_fields(base: Character, values: dict[str, int], name: str) -> dict[s
             face_parts.append(str(level["prompt"]))
     hair = "，".join(hair_parts)
     face = "，".join(face_parts)
-    body = strip_style_words(base.body or "")
+    face, body = normalize_face_body(face, strip_style_words(base_body or ""))
     outfit = str(outfit_level.get("prompt") or "")
     top = outfit
     bottom = ""
@@ -669,7 +689,7 @@ def compose_fields(base: Character, values: dict[str, int], name: str) -> dict[s
         level = next((item for item in param["levels"] if item["value"] == values.get(key, DEFAULTS[key])), None)
         if level:
             render_parts.append(str(level["prompt"]))
-    appearance = compose_look(face, hair, body, outfit, top, bottom, "", shoes, accessories)
+    appearance = base_source
     tags = list(dict.fromkeys(tags + ["参数实验", "LAB", f"源自:{base.name or '模板'}"]))
     notes = "LAB参数: " + json.dumps(values, ensure_ascii=False, sort_keys=True)
     negative_parts: list[str] = []

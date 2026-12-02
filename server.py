@@ -225,7 +225,11 @@ def main(argv: list[str] | None = None) -> int:
                             # Do not match Explorer folder windows whose path
                             # happens to contain "板砖漫剧工坊".  The real app
                             # window title is "板砖漫剧工坊 · ...".
-                            if title.startswith("板砖漫剧工坊 ·") or title == APP_NAME:
+                            if (
+                                title.startswith("板砖漫剧工坊 ·")
+                                or title.endswith("· 板砖漫剧工坊")
+                                or title == APP_NAME
+                            ):
                                 found.append(int(hwnd))
                         except Exception:
                             pass
@@ -251,11 +255,13 @@ def main(argv: list[str] | None = None) -> int:
                     # a cold browser start plenty of time to show its window.
                     deadline = time.time() + 45
                     seen = False
+                    known: list[int] = []
                     while time.time() < deadline:
                         windows = darkroom_windows()
                         if windows:
                             for hwnd in windows:
                                 focus_window(hwnd)
+                            known = windows
                             seen = True
                             break
                         time.sleep(0.4)
@@ -263,8 +269,37 @@ def main(argv: list[str] | None = None) -> int:
                         LOGGER.info("  未检测到应用窗口标题，服务继续运行；关闭窗口后重新启动即可。")
                         return
                     LOGGER.info("  应用窗口已前置到桌面")
-                    while darkroom_windows():
-                        time.sleep(0.8)
+
+                    def window_alive(hwnd: int) -> bool:
+                        try:
+                            return bool(ctypes.windll.user32.IsWindow(hwnd))
+                        except Exception:
+                            return False
+
+                    # Track the concrete window handle, not its title: the
+                    # in-app navigation to /shorts changes the document title
+                    # for a moment, and a title-only check would mistake that
+                    # for "window closed" and stop the service.
+                    while True:
+                        alive = [hwnd for hwnd in known if window_alive(hwnd)]
+                        if alive:
+                            known = alive
+                            time.sleep(0.8)
+                            continue
+                        # The window may have been recreated during a
+                        # navigation; give the title check a short grace period
+                        # before treating it as closed.
+                        grace_deadline = time.time() + 12
+                        replacement: list[int] = []
+                        while time.time() < grace_deadline:
+                            replacement = darkroom_windows()
+                            if replacement:
+                                break
+                            time.sleep(0.8)
+                        if replacement:
+                            known = replacement
+                            continue
+                        break
                     LOGGER.info("应用窗口已关闭，正在停止本地服务 …")
                     server.shutdown()
 

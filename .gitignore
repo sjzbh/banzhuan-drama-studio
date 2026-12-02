@@ -55,3 +55,12 @@ packaging/**/bin/
 packaging/**/out/
 packaging/**/work/
 
+# ---- 本地渲染实验（方案 C）：vendor 依赖、MIOpen 缓存与探针产物不入库 ----
+tools/render/vendor/
+tools/render/miopen_db/
+tools/render/miopen_db2/
+tools/render/miopen_kcache/
+tools/render/*.pt
+tools/render/*.stdout
+tools/render/*.png
+

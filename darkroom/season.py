@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
+from . import tone as tone_layer
 from .looks import compose_look
 from .pipeline import EpisodeService
 from .providers import DeepSeekClient, ProviderError
@@ -70,10 +71,11 @@ SEASON_SYSTEM = """NARRATIVE_SEASON_V1
 5. episodePlan 把全部章节分到每一集：2–3 章/集，90–180 秒/集；一章内容特别多的可以拆两集。
    每集必须有 chapterRange（用 vXcYY 格式），写 coreEvent / hook / cast / setups / payoffs / targetSeconds。
 6. seasonCut 给本季收束点：切在哪一章之后、为什么、下一季开头接什么。
-7. risks 写改编风险（人物未定形、道具形状未写、伏笔跨度过长等）。
+7. tone 是整季的基调：key 从 sweet / gag / shonen / intrigue / tragic / suspense / healing / flirt / cold / dark_comedy / carnival / epic（或对应中文名）里选一个；home 用六轴 0–1：bright 明暗、energy 能量、control 控制、warmth 温度、weight 重量、stylization 表演幅度。never 写这部戏绝对不允许的味道，anchors 写 2–4 个「这就是这部戏」的参考画面/句子。不确定的字段留空，不要编。
+8. risks 写改编风险（人物未定形、道具形状未写、伏笔跨度过长等）。
 
 JSON schema：
-{"title":"","logline":"","tone":{"keywords":[],"visual":"","pace":""},"themes":[],"castRoster":[{"name":"","tier":"lead","designStatus":"confirmed","face":"","hair":"","body":"","outfit":"","revealAt":"","notes":""}],"props":[{"name":"","firstSeen":"","revealAt":"","description":"","designStatus":"placeholder"}],"locations":[{"name":"","note":""}],"revealSchedule":[{"at":"","subject":"","what":""}],"episodePlan":[{"no":1,"chapterRange":"v1c01–v1c02","coreEvent":"","hook":"","cast":[],"setups":[],"payoffs":[],"targetSeconds":120}],"seasonCut":{"at":"","reason":"","nextSeasonSetup":""},"risks":[]}"""
+{"title":"","logline":"","tone":{"key":"","home":{"bright":0.5,"energy":0.5,"control":0.5,"warmth":0.5,"weight":0.5,"stylization":0.5},"never":[],"anchors":[],"visual":"","pace":""},"themes":[],"castRoster":[{"name":"","tier":"lead","designStatus":"confirmed","face":"","hair":"","body":"","outfit":"","revealAt":"","notes":""}],"props":[{"name":"","firstSeen":"","revealAt":"","description":"","designStatus":"placeholder"}],"locations":[{"name":"","note":""}],"revealSchedule":[{"at":"","subject":"","what":""}],"episodePlan":[{"no":1,"chapterRange":"v1c01–v1c02","coreEvent":"","hook":"","cast":[],"setups":[],"payoffs":[],"targetSeconds":120}],"seasonCut":{"at":"","reason":"","nextSeasonSetup":""},"risks":[]}"""
 
 
 def parse_json_object(content: str) -> dict[str, Any] | None:
@@ -203,6 +205,8 @@ class SeasonService:
         arc_size: int = ARC_SIZE,
         style_key: str = "",
         gag_enabled: bool = False,
+        tone_key: str = "",
+        tone: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cleaned = [
             {"title": str(item.get("title") or f"第{i + 1}章").strip()[:80],
@@ -219,6 +223,7 @@ class SeasonService:
             raise ValueError("一次扫描的正文超过 150 万字符，请分季扫描")
         with self.lock:
             season_id = self._next_id()
+            tone_data = tone_layer.coerce_tone(tone, tone_key) if (tone or tone_key) else None
             metas = []
             for index, item in enumerate(cleaned, start=1):
                 chapter_id = f"v1c{index:02d}"
@@ -239,6 +244,8 @@ class SeasonService:
                 "styleKey": normalize_style_key(style_key),
                 "style": style_visual(style_key),
                 "gagEnabled": bool(gag_enabled),
+                "toneKey": (tone_data or {}).get("key") or "",
+                "tone": tone_data or {},
                 "arcSize": max(2, min(12, int(arc_size or ARC_SIZE))),
                 "chapters": metas,
                 "cards": [],
@@ -255,12 +262,30 @@ class SeasonService:
         threading.Thread(target=self._run, args=(season_id,), daemon=True).start()
         return self.get(season_id, include_texts=False)
 
-    def update(self, season_id: str, *, gag_enabled: bool | None = None) -> dict[str, Any]:
-        """改季级默认（目前只有喜剧变形软开关）；之后拆出的分集自动继承。"""
+    def update(
+        self,
+        season_id: str,
+        *,
+        gag_enabled: bool | None = None,
+        tone_key: str | None = None,
+        tone: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """改季级默认（喜剧开关 / 基调）；之后拆出的分集自动继承。"""
         with self.lock:
             season = self._load(season_id)
             if gag_enabled is not None:
                 season["gagEnabled"] = bool(gag_enabled)
+            if tone_key is not None or tone is not None:
+                normalized = tone_layer.coerce_tone(
+                    tone if tone is not None else tone_key,
+                    str(tone_key or ""),
+                )
+                if normalized:
+                    season["toneKey"] = normalized["key"]
+                    season["tone"] = normalized
+                else:
+                    season["toneKey"] = ""
+                    season["tone"] = {}
             self._save(season)
             return self.get(season_id, include_texts=False)
 
@@ -313,6 +338,11 @@ class SeasonService:
             with self.lock:
                 season = self._load(season_id)
                 season["bible"] = bible
+                if not isinstance(season.get("tone"), dict) or not season.get("tone"):
+                    inferred = tone_layer.coerce_tone(bible.get("tone"))
+                    if inferred:
+                        season["tone"] = inferred
+                        season["toneKey"] = inferred["key"]
                 season["status"] = "done"
                 season["progress"] = {"phase": "done", "done": 1, "total": 1, "message": "季书完成"}
                 self._save(season)
@@ -562,6 +592,8 @@ class SeasonService:
             style_key=str(normalize_style_key(season.get("styleKey"))),
             generate_audio=False,
             gag_enabled=bool(season.get("gagEnabled")),
+            tone_key=str(season.get("toneKey") or ""),
+            tone=season.get("tone") if isinstance(season.get("tone"), dict) else None,
             notes=str(item.get("coreEvent") or "")[:600],
             season_context=context,
         )
@@ -592,7 +624,7 @@ class SeasonService:
             "styleKey": normalize_style_key(season.get("styleKey")),
             "style": style_visual(season.get("styleKey")),
             "gagEnabled": bool(season.get("gagEnabled")),
-            "tone": bible.get("tone") or {},
+            "tone": season.get("tone") or bible.get("tone") or {},
             "themes": bible.get("themes") or [],
             "cast": bible.get("castRoster") or [],
             "props": bible.get("props") or [],
@@ -631,7 +663,7 @@ class SeasonService:
                 member["hair"] = str(item.get("hair") or "")[:300]
                 member["body"] = str(item.get("body") or "")[:300]
                 member["outfit"] = str(item.get("outfit") or "")[:600]
-                member["appearance"] = compose_look(
+                member["appearance"] = str(member.get("appearance") or "").strip() or compose_look(
                     member["face"], member["hair"], member["body"], member["outfit"]
                 )
             elif status == "placeholder" and not str(member.get("face") or member.get("appearance") or "").strip():

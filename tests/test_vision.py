@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from darkroom.vision import judge, normalize_expression  # noqa: E402
+from darkroom.vision import VisualAuditor, judge, normalize_expression, normalize_look  # noqa: E402
 
 
 def person(who, position="中景", facing=False, seated=False, desc=""):
@@ -80,6 +80,42 @@ class JudgeTests(unittest.TestCase):
         people = [person("星瑕", seated=True), person("红发老师", seated=False)]
         result = judge(audit(people, facing_each_other=True), ["星瑕", "红发老师"])
         self.assertTrue(result["ok"], result["problems"])
+
+
+class LookParseTests(unittest.TestCase):
+    def test_normalize_look_keeps_known_fields_and_trims(self):
+        result = normalize_look(
+            {
+                "face": "  清秀，眼睛细长  ",
+                "hair": "黑色短发",
+                "body": "",
+                "outfitTop": "藏青校服",
+                "unknown": "忽略",
+            }
+        )
+        self.assertEqual(result["face"], "清秀，眼睛细长")
+        self.assertEqual(result["hair"], "黑色短发")
+        self.assertEqual(result["body"], "")
+        self.assertEqual(result["outfitTop"], "藏青校服")
+        self.assertNotIn("unknown", result)
+        self.assertEqual(len(result), 8)
+
+    def test_describe_look_uses_vision_json(self):
+        import tempfile
+
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory(prefix="look-") as tmp:
+            path = Path(tmp) / "ref.png"
+            Image.new("RGB", (16, 16), (100, 80, 60)).save(path)
+            auditor = VisualAuditor.__new__(VisualAuditor)
+            auditor.key = "test"
+            auditor._chat = lambda prompt, encoded, budget: '{"face":"清秀","hair":"黑发","unknown":"x"}'
+            look = auditor.describe_look(path)
+        self.assertEqual(look["face"], "清秀")
+        self.assertEqual(look["hair"], "黑发")
+        self.assertNotIn("unknown", look)
+        self.assertEqual(len(look), 8)
 
 
 class ExpressionTests(unittest.TestCase):

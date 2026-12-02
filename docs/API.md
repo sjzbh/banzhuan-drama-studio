@@ -11,6 +11,7 @@
 | GET | `/api/bootstrap` | 应用信息、统计、分类、脱敏设置、最近任务 |
 | GET | `/api/stats` | 提示词/影像/视频数量、解析错误 |
 | POST | `/api/documents/extract` | 从拖入的 TXT/DOCX/ODT/RTF/HTML/PDF 抽取正文 |
+| GET | `/api/tones` | 基调预设列表（12 个） |
 | POST | `/api/episodes/analyze` | 用文本模型生成人物与可确认的节拍表 |
 | POST | `/api/episodes/{id}/split` | 把一章的节拍切成分集项目（一章多集） |
 | GET | `/api/episodes` | 漫剧项目列表 |
@@ -31,6 +32,21 @@
 | POST | `/api/episodes/{id}/scenes/generate` | 为选中分镜创建 Seedance 任务 |
 | POST | `/api/episodes/{id}/scenes/poll` | 查询并下载分镜视频 |
 | POST | `/api/episodes/{id}/compose` | 用本机 ffmpeg 合成最终漫剧 |
+| GET/POST | `/api/shorts` | 短视频项目列表 / 新建 |
+| GET | `/api/shorts/meta` | 短视频类型、画幅、画风、平台与默认值 |
+| GET/PUT/DELETE | `/api/shorts/{id}` | 读取 / 保存 / 删除短视频项目 |
+| POST | `/api/shorts/{id}/script` | 生成短视频脚本与镜头 |
+| POST | `/api/shorts/{id}/shots/{shotId}/image` | 生成这一镜首帧 |
+| POST | `/api/shorts/{id}/shots/{shotId}/video` | 创建这一镜 Seedance 任务 |
+| POST | `/api/shorts/{id}/poll` | 刷新短视频任务状态 |
+| POST | `/api/shorts/{id}/compose` | 本机 ffmpeg 合成短片 |
+| POST | `/api/shorts/{id}/publish/prepare` | 生成发布包（视频/封面/文案） |
+| POST | `/api/shorts/{id}/publish/bilibili` | 投稿到 B 站（需 `confirm: true`） |
+| POST | `/api/shorts/{id}/publish/douyin` | 抖音开放平台发布（需 `confirm: true`） |
+| GET | `/api/publish/status` | B 站/抖音发布通道状态（不含密钥） |
+| POST | `/api/publish/bilibili/login/start` | 生成 B 站扫码登录二维码 |
+| POST | `/api/publish/bilibili/login/poll` | 轮询扫码结果 |
+| PUT | `/api/publish/douyin` | 保存抖音开放平台凭证 |
 
 ## 提示词
 
@@ -222,7 +238,7 @@ GET /api/characters/c0001
     "shoes": "鞋子",
     "accessories": "配饰",
     "outfit": "由服装细项拼成的兼容摘要",
-    "appearance": "由拆项自动拼成的兼容摘要（头发，服装，脸。身材）",
+    "appearance": "原文描述：只核对，不进图像提示词；旧卡没有原文时由拆项拼成兼容摘要",
     "styleKey": "semi",
     "styleWords": [],
     "personality": "……",
@@ -246,7 +262,7 @@ GET /api/characters/c0001
 
 `videos` 只包含通过人物卡身份参考生成的场景视频；从某张影像首帧生成的视频仍挂在那个影像的 `videos` 列表里。
 
-`identityCode` 由姓名、人群、`face`、`body` 推导，不包含发型、服装与参考图；换发型/换装不会改变它。`appearance` 只是四项的兼容摘要，生成提示词以四项为准。点击复制即可在后续章节或提示词里引用。
+`identityCode` 由姓名、人群、`face`、`body` 推导，不包含发型、服装与参考图；换发型/换装不会改变它。`appearance` 是**原文描述**（卡内「原文描述 / SOURCE」），只供人工核对，不进入定妆/图生图提示词；旧卡没有单独原文时才由四项拼成兼容摘要。生成提示词以 `face / hair / body / outfit` 为准。读取时 `face` / `body` 会先做一次归一化：旧卡写进脸部的身高/身材句子会显示在身材栏，保存时迁回文件。图生图（参数工坊 + 参考图）改用参考图模板，不再拼接「半身像 / 中性灰背景 / 柔和棚拍光」；画风选 `original`（原图画风）时完全跟随参考图，且必须有参考图。
 
 ### 同角色变装
 
@@ -455,6 +471,23 @@ Content-Type: application/json
 - 服务端会规范化图片、生成缩略图，并写入 `vault/images/*.json`。
 - 也接受不带 `data:` 前缀的裸 base64 字段名 `data`。
 
+### 解析参考图外形（图生图建卡辅助）
+
+```http
+POST /api/images/i0004/describe-look
+Content-Type: application/json
+
+{}
+```
+
+用视觉模型从参考图提取 `face / hair / body / outfitTop / outfitBottom / socks / shoes / accessories` 八个字段，给「图生图建卡」的「分析参考图补全留空项」用。只补空字段，不覆盖用户已填内容；需要配置 DeepSeek Key。返回：
+
+```json
+{"imageId": "i0004", "look": {"face": "清秀，眼睛细长", "hair": "黑色短发", "body": "身形偏瘦，身高约 162cm", "outfitTop": "藏青校服", "outfitBottom": "深色百褶裙", "socks": "白色短袜", "shoes": "黑色皮鞋", "accessories": "银色发夹"}}
+```
+
+看不清的字段返回空字符串；这是辅助解析，生成前仍需人工核对。
+
 ### 修改元数据
 
 ```http
@@ -493,6 +526,9 @@ Content-Type: application/json
 - `referenceImageIds` 可选；把库里的图片作为 **Seedream 的 `image` 参考图**发送（最多 10 张）。
   用于「以现有定妆/场景图为基准，换个机位或姿态重新构图」——**身份与画风由参考图锁死，提示词只写场景与姿态**。
   与 `characterId` 互不影响：前者锁画面，后者决定图片归属哪张人物卡。
+
+- `referenceMode` 可选；为 `true` 时走图生图角色卡模板：必须同时带 `referenceImageIds`，提示词只锁身份、体型、发型和画风，**不写**「半身像 / 中性灰背景 / 柔和棚拍光 / 人体比例」，也不会再追加文生图画风锁定。人物卡没有对应参考图时返回 400。
+- `styleKey` 可为 `original`（原图画风）：完全跟随参考图，不追加预设画风词；它只是一次图生图模式，不会把人物卡主画风锁成 `original`。没有参考图时返回 400。
 
 - `promptId` 可选；省略时生成结果不关联提示词。
 - `characterId` 可选；传入后图片会自动加入该人物卡的参考图，并返回更新后的 `character`。`prompt` 留空时会根据人物卡字段 + 画风预设自动拼接。
@@ -877,6 +913,35 @@ GET /api/episodes/{id}/assets
 - 生成前会检查场景/道具/角色资产是否存在；角色尚未 prepare 时是 warning，不阻断。
 - 画风快照与当前剧集画风不一致时直接报 `style_asset_mismatch`。
 - 镜头提示词会附加“镜头资产快照：…，只允许这些资产出现”，避免模型自行加人/加道具。
+
+## 配音（VOICE）已迁出
+
+2026-11-29 起，TTS / 声音卡 / 数字人声线迁到 `G:\harness\大肥鱼数字形象\voice`，漫剧工坊前端入口已关闭。旧接口 `GET /api/voices`、`POST /api/episodes/{id}/voice/*` 只为历史数据兼容保留，不再维护。新项目说明见 [大肥鱼数字形象](../../大肥鱼数字形象/README.md)。
+
+## 基调（TONE）
+
+**可选层，默认关闭**：不选基调时，原有「生活化、收着演」行为不变。基调由项目持有，场景只能写偏移。
+
+```http
+PUT /api/episodes/{id}
+{
+  "tone": {"key": "intrigue", "home": {"bright": 0.28, "energy": 0.42, "control": 0.78, "warmth": 0.22, "weight": 0.78, "stylization": 0.22}},
+  "scenes": [{"id": "s12", "tone": {"function": "喘息", "scale": 1.0}}],
+  "musicFile": "music/intrigue-drone.wav",
+  "musicGainDb": -18,
+  "musicDucking": true
+}
+```
+
+- 新建时 `POST /api/episodes/analyze` 可带 `"toneKey": "sweet"`，或带完整 `"tone": {...}`；
+- 季项目 `POST /api/seasons` / `PUT /api/seasons/{id}` 可带 `"toneKey"` / `"tone"`，拆出的分集继承；
+- `GET /api/bootstrap` 的 `tones` 与 `GET /api/tones` 返回 12 个预设；
+- 场景 `tone.function` 只能是 `建立 / 升级 / 揭示 / 爆发 / 喘息 / 收束 / 钩子`；`scale` 0–1.6；
+- 场景 `tone` 还可选 `ramp`（1–3 镜完成偏移）、`hinge`（承载转折的动作/物件）、`residual`（回岸残留）、`invariants`（偏移过程中不变的东西）；
+- 偏移会被 `excursion / floor / ceiling` 夹住；`toneSummary.warnings` 给出跳变/预算提示；
+- 没有 `tone` 或 `toneKey` 为空时，删除基调并回到旧行为。
+
+预设、六轴、翻译表与边界见 [TONE.md](TONE.md)。
 
 ## 喜剧演出（gag3d / 随地大小变）
 
@@ -1573,6 +1638,64 @@ POST /api/taxonomy/values
 
 分类写入 `vault/taxonomy.json`，追加后即可用于检索筛选。别名会参与查询扩展。
 
+## 短视频与发布
+
+完整说明见 [SHORTS.md](SHORTS.md)。
+
+```http
+POST /api/shorts
+{
+  "topic": "一个社恐第一次在便利店开口说话",
+  "kind": "story",
+  "ratio": "9:16",
+  "targetDuration": 30,
+  "styleKey": "semi",
+  "platforms": ["bilibili", "douyin"]
+}
+
+POST /api/shorts/sv0001/script
+POST /api/shorts/sv0001/shots/s01/image
+POST /api/shorts/sv0001/shots/s01/video
+POST /api/shorts/sv0001/poll
+POST /api/shorts/sv0001/compose   {"subtitles": true}
+POST /api/shorts/sv0001/publish/prepare
+```
+
+项目结构（节选）：
+
+```json
+{
+  "id": "sv0001",
+  "title": "社恐的第一次开口",
+  "kind": "story",
+  "ratio": "9:16",
+  "targetDuration": 30,
+  "styleKey": "semi",
+  "generateAudio": true,
+  "status": "scripted",
+  "caption": "今晚他终于说出口。",
+  "hashtags": ["社恐", "AI短片"],
+  "shots": [
+    {
+      "id": "s01",
+      "duration": 5,
+      "narration": "他在门口站了十分钟。",
+      "onScreenText": "第 37 次练习",
+      "imagePrompt": "便利店门口的少年，攥着零钱",
+      "videoPrompt": "镜头从背后缓慢推近",
+      "imageId": "i0032",
+      "videoId": "v0011",
+      "status": "succeeded"
+    }
+  ],
+  "publish": {
+    "bilibili": {"ok": true, "bvid": "BV...", "publishedAt": "..."}
+  }
+}
+```
+
+发布接口都会用 `confirm: true` 作为人工确认闸；缺少时返回 400。B 站 Cookie 与抖音 access_token 只写入 `vault/.secrets.json`，`/api/publish/status` 只返回是否已配置。
+
 ## 其他
 
 ```http
@@ -1588,9 +1711,10 @@ GET /media/images/{filename}
 GET /media/thumbs/{filename}
 GET /media/videos/{filename}
 GET /media/episodes/{episodeId}/{filename}
+GET /shorts-media/{projectId}/{filename}
 ```
 
-视频支持 HTTP Range，返回 `206 Partial Content`。`episodes` 下的文件是漫剧分镜和最终合成片；所有路径都做了目录逃逸检查。
+视频支持 HTTP Range，返回 `206 Partial Content`。`episodes` 下的文件是漫剧分镜和最终合成片；`shorts-media` 下是短视频成片、封面和字幕；所有路径都做了目录逃逸检查。
 
 ## 错误格式
 
