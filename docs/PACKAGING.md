@@ -14,7 +14,7 @@
 
 **优先用 CI**：`.github/workflows/build-desktop.yml`
 
-- Actions → build-desktop → Run workflow，`release_tag` 填 `v0.1.0` 就会把三个包传到对应 release；
+- Actions → build-desktop → Run workflow，`release_tag` 填 `v0.2.0` 就会把三个包传到对应 release；
 - 或者 push 一个 `v*` 标签，自动构建并上传。
 
 **本机构建**（Windows 只能出 Windows 版，macOS 版必须在 Mac 上构建）：
