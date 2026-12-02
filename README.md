@@ -18,9 +18,9 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| Windows x64 | `banzhuan-studio-0.1.0-Windows-x64.zip` | 解压双击 exe，已内置 ffmpeg |
-| macOS 苹果芯片 | `banzhuan-studio-0.1.0-macOS-arm64.zip` | 首次右键 →「打开」放行 |
-| macOS Intel | `banzhuan-studio-0.1.0-macOS-x64.zip` | 同上；合成漫剧需 `brew install ffmpeg` |
+| Windows x64 | `banzhuan-studio-0.2.0-Windows-x64.zip` | 解压双击 exe，已内置 ffmpeg |
+| macOS 苹果芯片 | `banzhuan-studio-0.2.0-macOS-arm64.zip` | 首次右键 →「打开」放行 |
+| macOS Intel | `banzhuan-studio-0.2.0-macOS-x64.zip` | 同上；合成漫剧需 `brew install ffmpeg` |
 | Android | — | 暂无安装包：这是本地 Python 服务 + 浏览器界面，需要移植，见 [packaging/README.md](packaging/README.md#为什么没有-android)。现在可以用手机浏览器连电脑上的服务 |
 
 打包版**没有代码签名**：Windows 首次运行会出 SmartScreen「未知发布者」，macOS 会被 Gatekeeper 拦一次；两个包里的 `使用说明.txt` 都写了怎么放行。

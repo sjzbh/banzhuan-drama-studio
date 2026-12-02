@@ -34,6 +34,19 @@ excludes = [
     "PIL.AvifImagePlugin", "PIL._avif",
 ]
 
+# 本地可选的重依赖：姿态识别（rtmlib/onnxruntime）、人脸评分（cv2）、
+# LoRA 训练与本地渲染（torch/transformers/diffusers/peft…）。
+# darkroom 里全是函数内惰性 import，打进去会把便携版从 ~160MB 撑到 1.2GB，
+# 所以统一排除；没装这些库时对应功能会在用到时提示不可用，不影响检索、出图与流水线。
+excludes += [
+    "torch", "torchvision", "torchaudio", "torchtext", "torch._inductor",
+    "accelerate", "transformers", "diffusers", "peft", "bitsandbytes",
+    "datasets", "safetensors", "tokenizers", "huggingface_hub",
+    "scipy", "sklearn", "pandas", "pyarrow", "llvmlite", "numba",
+    "matplotlib", "mpl_toolkits", "nltk", "librosa", "soundfile",
+    "rtmlib", "onnxruntime", "cv2", "insightface", "ultralytics",
+]
+
 a = Analysis(
     [str(ROOT / "launcher.py")],
     pathex=[str(ROOT)],
