@@ -20,7 +20,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .comfy import ComfyClient
 from .config import Config
+from .errors import ProviderError
+from .reroll import run_gate
 from .store import Library
 from .utils import clip_text, now_iso, split_list
 
@@ -61,30 +64,31 @@ def _urlopen(
     return _opener_for(proxy).open(request, timeout=timeout)
 
 
-class ProviderError(Exception):
-    def __init__(
-        self,
-        message: str,
-        *,
-        status: int = 502,
-        detail: str = "",
-        fallback: bool = False,
-    ) -> None:
-        super().__init__(message)
-        self.message = message
-        self.status = status
-        self.detail = detail
-        # A plan-channel auth/quota error may safely retry with the fallback key.
-        self.fallback = bool(fallback)
+# ProviderError 现在住在 errors.py（comfy.py 也要用它），这里只做再导出，
+# 所以 `from .providers import ProviderError` 的老写法继续有效。
+__all__ = ["ArkClient", "DeepSeekClient", "ImageGenerationService",
+           "ProviderError", "VideoTaskService", "build_image_provider",
+           "provider_kind"]
 
-    def to_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"error": self.message}
-        if self.detail:
-            data["detail"] = self.detail
-        return data
+
+def provider_kind(config: Config, slot: str = "image") -> str:
+    """读设置里的通道选择；认不出的值一律退回云端的 ark。"""
+    settings = config.load_settings()
+    key = "video_provider" if slot == "video" else "image_provider"
+    value = str(settings.get(key) or "ark").strip().lower()
+    return value if value in {"ark", "comfy"} else "ark"
+
+
+def build_image_provider(config: Config) -> Any:
+    """按设置返回出图通道。默认 ark，所以不配就是不改变现有行为。"""
+    if provider_kind(config, "image") == "comfy":
+        return ComfyClient(config)
+    return ArkClient(config)
 
 
 class ArkClient:
+    name = "seedream"
+
     def __init__(self, config: Config, timeout: int | None = None) -> None:
         self.config = config
         self.settings = config.load_settings()
@@ -302,7 +306,15 @@ class ArkClient:
         size: str,
         watermark: bool = False,
         reference_image_paths: list[Path] | None = None,
+        **control: Any,
     ) -> list[dict[str, Any]]:
+        """云端出图。``control`` 是本地通道才认的可控参数（seed/姿势/LoRA），
+        方舟这边没有对应能力，收到就忽略——不静默当成另一回事，只记一条日志。
+        """
+        if control:
+            logging.getLogger("darkroom").debug(
+                "Ark 出图忽略本地可控参数：%s", ",".join(sorted(control))
+            )
         prompt = str(prompt or "").strip()
         if not prompt:
             raise ProviderError("提示词不能为空。", status=400)
@@ -679,6 +691,7 @@ class ImageGenerationService:
         extra_tags: list[str] | None = None,
         style_key: str = "",
         title_override: str = "",
+        controls: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         character = self.library.get_character(character_id) if character_id else None
         if character_id and not character:
@@ -692,13 +705,16 @@ class ImageGenerationService:
                 if path.exists():
                     reference_paths.append(path)
                     reference_ids.append(image_id)
-        client = ArkClient(self.config)
+        client = build_image_provider(self.config)
+        source_name = str(getattr(client, "name", "seedream") or "seedream")
+        source_label = "本地出图" if source_name == "comfyui" else "Seedream"
         results = client.generate_image(
             prompt,
             model=model,
             size=size,
             watermark=watermark,
             reference_image_paths=reference_paths,
+            **(controls or {}),
         )
         prompt_obj = self.library.get_prompt(prompt_id) if prompt_id else None
         if character:
@@ -733,11 +749,11 @@ class ImageGenerationService:
                     provider_meta["referenceImageIds"] = reference_ids
             asset = self.library.add_image_bytes(
                 result["bytes"],
-                title=f"{title_base} · Seedream{suffix}",
+                title=f"{title_base} · {source_label}{suffix}",
                 prompt_id=prompt_id,
                 categories=categories,
                 tags=tags,
-                source="seedream",
+                source=source_name,
                 model=str(result["meta"].get("returnedModel") or model),
                 provider_meta=provider_meta,
                 style_key=style_key,
@@ -751,11 +767,150 @@ class ImageGenerationService:
         return {
             "images": saved,
             "count": len(saved),
-            "provider": "seedream",
+            "provider": source_name,
             "model": results[0]["meta"].get("returnedModel") or model,
             "remaining": results[0]["meta"].get("usage", {}).get("output_tokens"),
             "character": character_data,
         }
+
+    # ------------------------------------------------------------------
+    # 种子复用：照着已有的一张重画，只改提示词
+    # ------------------------------------------------------------------
+    # provider_meta 里这些键能原样喂回 controls，构成"复现"的完整信息。
+    _META_TO_CONTROL: tuple[tuple[str, str], ...] = (
+        ("seed", "seed"),
+        ("steps", "steps"),
+        ("cfg", "cfg"),
+        ("lora", "lora_name"),
+        ("controlStrength", "control_strength"),
+    )
+
+    def controls_from_image(self, image: Any) -> dict[str, Any]:
+        """从一张已出图的 provider_meta 里捞回可复现的采样参数。
+
+        只有本地通道会记 ``seed``；云端出的图没有种子，这里返回空 dict，
+        调用方据此决定是提示用户、还是走「参考图变体」那条路。
+        """
+        meta = getattr(image, "provider_meta", None) or {}
+        if not isinstance(meta, dict):
+            return {}
+        controls: dict[str, Any] = {}
+        for meta_key, control_key in self._META_TO_CONTROL:
+            value = meta.get(meta_key)
+            if value is None or value == "":
+                continue
+            if control_key == "control_strength" and not value:
+                continue
+            controls[control_key] = value
+        return controls
+
+    def regenerate_from(
+        self,
+        image_id: str,
+        *,
+        prompt: str,
+        controls: dict[str, Any] | None = None,
+        model: str = "",
+        size: str = "",
+    ) -> dict[str, Any]:
+        """拿某张图的种子和采样参数重画一遍。
+
+        用途是「这张脸基本对了，只把'红衣'改成'白衣'」——同一颗种子下，
+        模型对提示词的改动会落在局部，而不是整张重抽。
+        """
+        image = self.library.get_image(image_id)
+        if not image:
+            raise KeyError("影像不存在")
+        text = str(prompt or "").strip()
+        if not text:
+            raise ValueError("重画需要一句新的提示词")
+
+        merged = self.controls_from_image(image)
+        for key, value in (controls or {}).items():
+            if value is None or value == "":
+                continue
+            merged[key] = value
+
+        width = int(getattr(image, "width", 0) or 0)
+        height = int(getattr(image, "height", 0) or 0)
+        result = self.generate(
+            prompt=text,
+            prompt_id=getattr(image, "prompt_id", None),
+            model=model or str(getattr(image, "model", "") or ""),
+            size=size or (f"{width}x{height}" if width and height else ""),
+            watermark=False,
+            character_id=None,
+            title_suffix=f"重画·{str(getattr(image, 'title', '') or image_id)[:16]}",
+            extra_tags=["重画", "同种子"],
+            style_key=str(getattr(image, "style_key", "") or ""),
+            controls=merged,
+        )
+        result["sourceImageId"] = image.id
+        result["controls"] = merged
+        return result
+
+    # ------------------------------------------------------------------
+    # 本地免费抽卡
+    # ------------------------------------------------------------------
+    def generate_best(
+        self,
+        *,
+        rounds: int = 8,
+        threshold: float = 0.85,
+        seed: int | None = None,
+        score_fn: Any = None,
+        max_seconds: float | None = None,
+        controls: dict[str, Any] | None = None,
+        allow_paid_rounds: bool = False,
+        **generate_kwargs: Any,
+    ) -> dict[str, Any]:
+        """渲若干条、打分、取最好的那条（见 ``reroll.run_gate``）。
+
+        **本地抽卡免费，云端抽卡烧钱**：通道是 ark 时默认只渲一条，
+        除非调用方显式传 ``allow_paid_rounds=True``。这条闸是故意的——
+        rounds=8 落在云端就是 8 倍账单。
+        """
+        local = provider_kind(self.config, "image") == "comfy"
+        requested = max(1, min(24, int(rounds or 1)))
+        if not local and requested > 1 and not allow_paid_rounds:
+            logging.getLogger("darkroom").warning(
+                "抽卡闸：当前是云端通道，%d 轮会按 %d 倍计费，已降为 1 轮"
+                "（确实要抽请传 allow_paid_rounds=True）",
+                requested,
+                requested,
+            )
+            requested = 1
+
+        base_seed = int(seed) if seed else int(time.time() * 1000) % 100000
+        holder: dict[str, Any] = {}
+
+        def _generate(round_seed: int) -> dict[str, Any]:
+            merged = dict(controls or {})
+            merged["seed"] = round_seed
+            result = self.generate(controls=merged, **generate_kwargs)
+            holder["last"] = result
+            return result
+
+        report = run_gate(
+            _generate,
+            score_fn,
+            rounds=requested,
+            threshold=float(threshold),
+            base_seed=base_seed,
+            max_seconds=max_seconds,
+        )
+        chosen = report.get("chosen") or {}
+        image_id = str(chosen.get("imageId") or "")
+        images: list[dict[str, Any]] = []
+        if image_id:
+            record = self.library.get_image(image_id)
+            if record:
+                images = [record.to_summary(self.library.videos)]
+        report["images"] = images
+        report["baseSeed"] = base_seed
+        report["provider"] = provider_kind(self.config, "image")
+        report["localFree"] = local
+        return report
 
 
 def _extract_video_url(payload: dict[str, Any]) -> str:

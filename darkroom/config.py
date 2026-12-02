@@ -31,6 +31,38 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_image_size": "2048x2048",
     "default_video_resolution": "720p",
     "default_video_duration": 5,
+    # LoRA 训练器：留空 = 没装（工作台只备数据集、导出训练包）。
+    # 填一条可执行命令，{dataset} {output} {config} {name} 会被替换。
+    "lora_trainer": "",
+    # 训练底模，写进 train.toml 的 pretrained_model_name_or_path。
+    "lora_base_model": "",
+    # 生成完的 LoRA 顺手拷进 ComfyUI 的 loras 目录（留空 = 不拷）。
+    "lora_comfy_dir": "",
+    # 本地 ComfyUI：姿势出图走它（SDXL + ControlNet），而不是云端。
+    "comfy_host": "http://127.0.0.1:8188",
+    "comfy_input_dir": r"G:\ComfyUI\ComfyUI\input",
+    "comfy_ckpt": "sd_xl_base_1.0.safetensors",
+    "comfy_controlnet": "controlnet-openpose-sdxl.safetensors",
+    # 角色参考图走 IP-Adapter：装了之后人物卡的参考图才会真的进入生成。
+    # 留空 = 不启用（出图时会提示"参考图没有进入生成"）。
+    "comfy_ipadapter": "ip-adapter-plus-face_sdxl_vit-h.safetensors",
+    "comfy_clip_vision": "CLIP-ViT-H-14-laion2B-s32B-b79K.safetensors",
+    # SDXL 的 IP-Adapter 在 0.6~0.9 之间比较稳；到 1.0 容易把构图也拽过去。
+    "comfy_ipadapter_weight": 0.8,
+    # 只让脸吃 IP-Adapter：按画布生成一张居中的软边遮罩接到 attn_mask。
+    # 关掉的话参考图的背景色会渗到整个画面（实测：绿背景参考会把所有场景压成绿调）。
+    "comfy_ipadapter_mask": True,
+    # 本地通道没起来时要不要自动拉起。脚本别换成 run_amd_gpu_enable_dynamic_vram.bat：
+    # 那台机器上 Dynamic VRAM 会静默产出损坏画面，启动ComfyUI.bat 里已经写成注释了。
+    "comfy_autostart": True,
+    "comfy_launch_bat": r"G:\ComfyUI\启动ComfyUI.bat",
+    # 拉起后等多久算就绪（秒）。模型加载慢，别调太小。
+    "comfy_launch_timeout": 120,
+    # 出图通道：ark = 云端 Seedream（认中文、按张计费）；comfy = 本机 SDXL（只认英文、免费但慢）。
+    # 默认 ark，所以不配置时行为和以前完全一致。
+    "image_provider": "ark",
+    # 出视频通道：目前只有 ark。comfy 的 LTX 通道接口留好了，工作流还没做。
+    "video_provider": "ark",
     "request_timeout": 300,
     "chapter_source_dir": "",
     # 空 = 每个上游请求都直连。Windows 上 Python 的 urllib 会读 IE/系统代理，
@@ -49,6 +81,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_retry_keyframe": True,
     # 自动重试轮数，1 轮约等于多花 2 张图；上限 2。
     "auto_retry_rounds": 1,
+    # 配音层已迁出到 G:\harness\大肥鱼数字形象\voice（2026-11-29）。
+    # 以下字段仅为历史数据/旧接口兼容保留，不再维护。
+    "voiceRoot": "",
+    "voiceWorkersDir": "",
+    "voiceModelRoot": "",
+    "voicePython": "",
+    "voiceEngine": "fake",
+    "voicePythons": {},
+    "voiceTakes": 1,
 }
 
 ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS)
@@ -102,8 +143,15 @@ class Config:
         self.videos_dir = self.vault_dir / "videos"
         self.tasks_dir = self.vault_dir / "tasks"
         self.episodes_dir = self.vault_dir / "episodes"
+        self.shorts_dir = self.vault_dir / "shorts"
         self.chapters_dir = self.vault_dir / "chapters"
+        self.voices_dir = self.vault_dir / "voices"
         self.logs_dir = self.vault_dir / "logs"
+        self.loras_dir = self.vault_dir / "loras"
+        self.lora_datasets_dir = self.vault_dir / "exports" / "lora"
+        self.poses_dir = self.vault_dir / "poses"
+        self.poses_library_dir = self.poses_dir / "library"
+        self.models_dir = self.vault_dir / "models"
         self.taxonomy_file = self.vault_dir / "taxonomy.json"
         self.settings_file = self.vault_dir / "settings.json"
         self.secrets_file = self.vault_dir / ".secrets.json"
@@ -116,8 +164,14 @@ class Config:
             self.videos_dir,
             self.tasks_dir,
             self.episodes_dir,
+            self.shorts_dir,
             self.chapters_dir,
+            self.voices_dir,
             self.logs_dir,
+            self.loras_dir,
+            self.lora_datasets_dir,
+            self.poses_dir,
+            self.poses_library_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -158,6 +212,36 @@ class Config:
         settings["prompt_mode"] = (
             "lean" if str(settings.get("prompt_mode") or "").strip().lower() == "lean" else "full"
         )
+        settings["image_provider"] = (
+            "comfy"
+            if str(settings.get("image_provider") or "").strip().lower() == "comfy"
+            else "ark"
+        )
+        settings["video_provider"] = (
+            "comfy"
+            if str(settings.get("video_provider") or "").strip().lower() == "comfy"
+            else "ark"
+        )
+        settings["comfy_autostart"] = bool(settings.get("comfy_autostart", True))
+        settings["comfy_launch_bat"] = str(settings.get("comfy_launch_bat") or "").strip()
+        settings["comfy_ipadapter"] = str(
+            settings.get("comfy_ipadapter", DEFAULT_SETTINGS["comfy_ipadapter"]) or ""
+        ).strip()
+        settings["comfy_clip_vision"] = str(
+            settings.get("comfy_clip_vision", DEFAULT_SETTINGS["comfy_clip_vision"]) or ""
+        ).strip()
+        try:
+            settings["comfy_ipadapter_weight"] = min(
+                2.0, max(0.0, float(settings.get("comfy_ipadapter_weight", 0.8)))
+            )
+        except (TypeError, ValueError):
+            settings["comfy_ipadapter_weight"] = 0.8
+        try:
+            settings["comfy_launch_timeout"] = max(
+                30, min(600, int(settings.get("comfy_launch_timeout", 120)))
+            )
+        except (TypeError, ValueError):
+            settings["comfy_launch_timeout"] = 120
         return settings
 
     def chapter_source_dir(self) -> Path:
@@ -209,6 +293,32 @@ class Config:
         current["prompt_mode"] = (
             "lean" if str(current.get("prompt_mode") or "").strip().lower() == "lean" else "full"
         )
+        current["image_provider"] = (
+            "comfy"
+            if str(current.get("image_provider") or "").strip().lower() == "comfy"
+            else "ark"
+        )
+        current["video_provider"] = (
+            "comfy"
+            if str(current.get("video_provider") or "").strip().lower() == "comfy"
+            else "ark"
+        )
+        current["comfy_autostart"] = bool(current.get("comfy_autostart", True))
+        current["comfy_launch_bat"] = str(current.get("comfy_launch_bat") or "").strip()
+        current["comfy_ipadapter"] = str(current.get("comfy_ipadapter") or "").strip()
+        current["comfy_clip_vision"] = str(current.get("comfy_clip_vision") or "").strip()
+        try:
+            current["comfy_ipadapter_weight"] = min(
+                2.0, max(0.0, float(current.get("comfy_ipadapter_weight", 0.8)))
+            )
+        except (TypeError, ValueError):
+            current["comfy_ipadapter_weight"] = 0.8
+        try:
+            current["comfy_launch_timeout"] = max(
+                30, min(600, int(current.get("comfy_launch_timeout", 120)))
+            )
+        except (TypeError, ValueError):
+            current["comfy_launch_timeout"] = 120
         atomic_write_json(self.settings_file, current)
         return current
 
@@ -340,8 +450,25 @@ class Config:
             "defaultImageSize": settings["default_image_size"],
             "defaultVideoResolution": settings["default_video_resolution"],
             "defaultVideoDuration": settings["default_video_duration"],
+            "imageProvider": settings["image_provider"],
+            "videoProvider": settings["video_provider"],
+            "comfyHost": str(settings.get("comfy_host") or ""),
+            "comfyCkpt": str(settings.get("comfy_ckpt") or ""),
+            "comfyControlnet": str(settings.get("comfy_controlnet") or ""),
+            "comfyInputDir": str(settings.get("comfy_input_dir") or ""),
+            "comfyIpadapter": str(settings.get("comfy_ipadapter") or ""),
+            "comfyClipVision": str(settings.get("comfy_clip_vision") or ""),
+            "comfyIpadapterWeight": float(settings.get("comfy_ipadapter_weight") or 0.8),
+            "comfyAutostart": bool(settings.get("comfy_autostart", True)),
+            "comfyLaunchBat": str(settings.get("comfy_launch_bat") or ""),
+            "comfyLaunchTimeout": int(settings.get("comfy_launch_timeout") or 120),
             "requestTimeout": settings["request_timeout"],
             "networkProxy": settings["network_proxy"],
+            "voiceRoot": settings["voiceRoot"],
+            "voiceEngine": settings["voiceEngine"],
+            "voicePython": settings["voicePython"],
+            "voicePythons": settings["voicePythons"],
+            "voiceTakes": settings["voiceTakes"],
             "hasApiKey": bool(key),
             "keySource": source,
             "hasPlanKey": bool(plan_key),

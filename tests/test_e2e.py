@@ -579,6 +579,45 @@ class TestBanzhuanStudio(unittest.TestCase):
         self.assertEqual(generated_payload["count"], 1)
         self.assertEqual(generated_payload["character"]["imageCount"], images_before + 1)
         self.assertTrue(generated_payload["images"][0]["id"] in generated_payload["character"]["imageIds"])
+        reference_generated = requests.post(
+            f"{self.base}/api/generate/image",
+            json={
+                "characterId": character["id"],
+                "referenceMode": True,
+                "referenceImageIds": [generated_payload["images"][0]["id"]],
+                "styleKey": "original",
+                "prompt": "",
+                "model": "test-image",
+                "size": "2048x2048",
+            },
+            timeout=60,
+        )
+        self.assertTrue(reference_generated.ok, reference_generated.text)
+        reference_payload = reference_generated.json()
+        self.assertTrue(reference_payload["referenceMode"])
+        self.assertIn("完全跟随参考图", reference_payload["prompt"])
+        self.assertNotIn("半身像", reference_payload["prompt"])
+        self.assertNotIn("柔和棚拍光", reference_payload["prompt"])
+        # "原图画风" is a one-shot img2img mode, not a card style lock.
+        self.assertNotEqual(reference_payload["character"]["styleKey"], "original")
+        reference_edited = requests.post(
+            f"{self.base}/api/generate/image",
+            json={
+                "characterId": character["id"],
+                "referenceMode": True,
+                "referenceImageIds": [reference_payload["images"][0]["id"]],
+                "styleKey": "semi",
+                "prompt": "图生图角色卡：以参考图为唯一锚点。只生成这一个角色。",
+                "model": "test-image",
+                "size": "2048x2048",
+            },
+            timeout=60,
+        )
+        self.assertTrue(reference_edited.ok, reference_edited.text)
+        edited_prompt = reference_edited.json()["prompt"]
+        self.assertIn("图生图角色卡", edited_prompt)
+        self.assertNotIn("半身像", edited_prompt)
+        self.assertNotIn("画风锁定", edited_prompt)
         deleted = requests.delete(f"{self.base}/api/characters/{character['id']}", timeout=10)
         self.assertTrue(deleted.ok)
         self.assertEqual(requests.get(f"{self.base}/api/characters/{character['id']}", timeout=10).status_code, 404)

@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from . import tone as tone_layer
+from . import voice as voice_layer
 from .config import Config
 from .assets import AssetService
 from .bible import CharacterBibleService
@@ -37,7 +39,7 @@ from .gag import (
     video_lines as gag_video_lines,
 )
 from .style_bible import StyleBibleService
-from .looks import compose_look, compose_outfit, look_text
+from .looks import compose_look, compose_outfit, look_text, normalize_face_body
 from .providers import (
     ArkClient,
     DeepSeekClient,
@@ -59,6 +61,7 @@ from .styles import (
     infer_style_key,
     normalize_style_key,
     resolve_style,
+    strip_composition,
     strip_style_words,
     style_character,
     style_conflict_words,
@@ -107,11 +110,16 @@ def _normalize_dialogue(value: Any, source_text: str = "") -> list[dict[str, str
                 line = str(item.get("line") or item.get("text") or "").strip()
                 speaker = str(item.get("speaker") or "").strip()[:40]
                 delivery = str(item.get("delivery") or "").strip()[:60]
+                performance = item.get("performance") or item.get("direction") or ""
             else:
                 line = str(item or "").strip()
                 speaker = delivery = ""
+                performance = ""
             if line and not any(entry["line"] == line for entry in clean):
-                clean.append({"speaker": speaker, "line": line[:400], "delivery": delivery})
+                entry = {"speaker": speaker, "line": line[:400], "delivery": delivery}
+                if performance:
+                    entry["performance"] = performance
+                clean.append(entry)
     if not clean:
         for line in _quoted_dialogue(source_text):
             if line and not any(entry["line"] == line for entry in clean):
@@ -478,6 +486,9 @@ def build_subtitles(
             scene for scene in (episode.get("scenes") or [])
             if isinstance(scene, dict) and scene.get("selected", True) and not scene.get("trashed")
         ]
+    voice_srt = voice_layer.build_voice_subtitles(episode, scenes)
+    if voice_srt:
+        return voice_srt
     cues: list[tuple[float, float, str]] = []
     cursor = 0.0
     for scene in scenes:
@@ -523,12 +534,17 @@ def _season_prompt_block(context: Any, *, compact: bool = False) -> str:
     if not isinstance(context, dict) or not context:
         return ""
     lines = ["【季设定（必须遵守）】"]
-    tone = context.get("tone") or {}
-    if isinstance(tone, dict):
-        if tone.get("visual"):
-            lines.append(f"视觉基调：{tone['visual']}")
-        if tone.get("pace"):
-            lines.append(f"节奏：{tone['pace']}")
+    tone_value = context.get("tone")
+    tone_data = tone_layer.coerce_tone(tone_value) if tone_value else None
+    if tone_data:
+        block = tone_layer.season_block(tone_data, compact=compact)
+        if block:
+            lines.append(block)
+    if isinstance(tone_value, dict):
+        if tone_value.get("visual"):
+            lines.append(f"视觉基调：{tone_value['visual']}")
+        if tone_value.get("pace"):
+            lines.append(f"节奏：{tone_value['pace']}")
     cast = [item for item in context.get("cast") or [] if isinstance(item, dict)]
     if cast:
         parts = []
@@ -618,6 +634,8 @@ PLAN_SYSTEM_PROMPT = """你是中文短剧/漫剧的章节策划、选角和节�
 7. 长场景/长对话可以超过普通 4 镜，但每个镜头必须落在 4–15 秒之间；不要把长内容压成摘要。
 8. 人物：只保留本章有名字或对画面有重要作用的角色，给出 people 分类。people 只能从：少女、少年、女童、男童、女性青年、男性青年、女性中年、男性中年、女性老人、男性老人 中选。
    人物卡不是原文摘抄：face / hair / body / outfit 只写能稳定出图的可见特征；原文里的动作、处境、关系、情绪、评价、比喻（如“被绑架”“被绑后衣着凌乱”“丢进人群不显眼”）不要写进这四项。性格、关系、目的、当前处境写进 personality / background。
+   face **只写头面部**（脸型/五官/肤色/年龄感），body **只写身高、体型、体态**。不要把身高、肩宽、胸围、腰围、腿长、体脂写进 face；也不要反过来把五官写进 body。若原文把两者写在同一段，拆开分别填。
+   另外用 appearance 保存原文外形摘录：只抄原文里关于这个角色外形的连续原句（可略去动作/处境），保留原词，供人工核对；appearance **不会进入图像提示词**，拍定妆/图生图时只读 face/hair/body/outfit。
    服装尽量按 outfitTop（上装）/ outfitBottom（下装）/ socks（袜子）/ shoes（鞋子）/ accessories（配饰）拆开写；原文没写的项直接留空，不要用“普通/不详/未描写”占位。脸、头发、身材没写也留空；只有“变化后待揭晓”的形态占位卡才允许写“原文尚未描写，待补：”。
 9. 角色形态（重要）：同一个角色在本章内如果发生可见的外形变化——性转、变身、易容、年龄突变、妖化/魔化、伪装身份、换身体——必须为每个形态单独输出一条 characters，绝不能把两个形态混成一条：
    - name 用「本名·形态」，例：星瑕·变身前、星瑕·变身后；形态名取最直观的（变身前/变身后、男相/女相、人形/妖形、真容/伪装）。
@@ -666,6 +684,7 @@ JSON schema：
       "shoes": "鞋子；原文没写就留空",
       "accessories": "围巾、帽子、包、首饰等；原文没写就留空",
       "outfit": "可选：整套服装的补充描述；已拆成上面细项时留空",
+      "appearance": "原文外形摘录：只抄原文里的连续原句，供人工核对；不进入图像提示词",
       "personality": "可见表演方式（进镜头语言，不进定妆图）",
       "background": "身份/关系/目的（理解用，不进定妆图）",
       "tags": ["标签"],
@@ -810,7 +829,7 @@ BREAKDOWN_SYSTEM_PROMPT = """BREAKDOWN_V1
    例子：原文写“捆绑式招生”，不是用绳子绑人；用老师强行搂抱、扛在肩上或夹在腋下带走、学生挣扎失衡来表达受胁迫和荒诞。原文写“被绑架”，不是绳索特写，而是被控制、无法脱身的关系。
 8. prompt 是给 Seedance 的视觉提示词，不写“首帧/参考图/上一张图”。剧情内实景文字（匾额、石碑、招牌、书页）允许出现，用 readableText 列出最多 1–2 个短词；不要字幕、水印、签名、UI 文字或额外乱码。文字是关键剧情信息时，提示词仍可写，但建议后期叠准确字。
 9. dialogue 只能来自输入的节拍 dialogue / 当前镜头已有台词，逐字保留并为每句绑定说话角色和语气；没有台词就返回空数组。不要把旁白、心理活动或动作说明硬改成台词，不要新增人物或新增台词。
-10. 台词要短，控制在 5 秒内能自然说完；过长时只保留这一镜最关键的一句，其余留给后续镜头。delivery 只写生活化的语速、自然停顿、气息和轻微重音，不要写吼叫/哭喊/声嘶力竭/播音腔；默认收着说，不要用力过猛。
+10. 台词要短，控制在 5 秒内能自然说完；过长时只保留这一镜最关键的一句，其余留给后续镜头。delivery 只写具体的语速、停顿、气息、音量和轻微重音；有季设定 / 基调时按基调的配音规则写（例如「语速偏快、句尾上扬、带一点气声」），没有基调时默认收着说；任何情况下都不要写吼叫/哭喊/声嘶力竭/播音腔，不要用「开心/悲伤/愤怒」这类情绪形容词代替物理描述。
 11. 严格复用输入的角色名；不新增角色，不改变身份、年龄、发型和固定服装。
 12. 不引用真实影视、演员、品牌、标志性台词或可识别 IP；不使用露骨性、血腥或仇恨内容。
 13. 每个镜头给出 entryState 和 exitState，下一镜必须从上一镜的 exitState 接上；sound 写清画外/环境/动作音；transition 写清与下一镜的接法。
@@ -1766,6 +1785,7 @@ class EpisodeService:
 
     def _keyframe_prompt(self, episode: dict[str, Any], scene: dict[str, Any], refs: list[str], scene_ref: bool = False) -> str:
         style_key = _episode_style_key(episode)
+        tone_data = tone_layer.tone_for_episode(episode)
         preset = resolve_style(style_key)
         style_suffix = self.style_bible.prompt_suffix(str(episode.get("id") or ""))
         style_negative = self.style_bible.negative_suffix(str(episode.get("id") or ""))
@@ -1791,6 +1811,9 @@ class EpisodeService:
         comedy_negative = gag_negative_extra(scene, style_key, enabled=gag_on) if gag_on else ""
         if comedy_negative:
             negative = gag_merge_negative(negative, comedy_negative)
+        tone_negative = tone_layer.negative_for(tone_data, scene) if tone_data else ""
+        if tone_negative:
+            negative = "；".join(part for part in (negative, tone_negative) if part)
         refs_note = (
             f"参考图只锁定这些角色的脸型、发型、发色、体型和固定服装：{len(refs)} 张。"
             if refs else ""
@@ -1848,6 +1871,7 @@ class EpisodeService:
         # 这一层会跟着变，阈值与标定方法见 docs/STAGING.md。
         staging_info = staging_from_scene(scene, episode)
         framing_lock = staging_framing_lock(staging_info)
+        tone_lock = tone_layer.keyframe_block(tone_data, scene) if tone_data else ""
         return "\n".join(
             part for part in (
                 "单帧关键画面，电影级构图，画面只表现一个瞬间，不要多格/分镜排版/漫画格。",
@@ -1855,6 +1879,7 @@ class EpisodeService:
                 frame_content,
                 timing_lock,
                 framing_lock,
+                tone_lock,
                 f"场景：{scene.get('setting') or ''}",
                 "角色：" + "；".join(cast_lines) if cast_lines else "",
                 cast_lock,
@@ -2581,6 +2606,29 @@ class EpisodeService:
                 "images": images,
             }
 
+    def set_scene_pose(self, episode_id: str, scene_id: str, pose_id: str) -> dict[str, Any]:
+        """给一镜挂一个骨架。之后出首帧时按这个姿态走 ControlNet。
+
+        poseId 只是引用，骨架本体留在 vault/poses 里；删姿势不会破坏分镜，
+        只会让这一镜退化成普通抽卡。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (
+                    item
+                    for item in (episode.get("scenes") or [])
+                    if str(item.get("id")) == str(scene_id)
+                ),
+                None,
+            )
+            if not scene:
+                raise KeyError("分镜不存在")
+            scene["poseId"] = str(pose_id or "").strip()[:40]
+            scene["updated"] = now_iso()
+            self._save(episode)
+            return episode
+
     def set_keyframe(
         self,
         episode_id: str,
@@ -2937,6 +2985,8 @@ class EpisodeService:
             data["finalVideoUrl"] = f"/media/episodes/{quote(data['id'])}/{quote(data['finalVideoFile'])}"
         else:
             data["finalVideoUrl"] = None
+        data["toneSummary"] = tone_layer.summary(data)
+        data["voiceSummary"] = voice_layer.summary(data)
         return data
 
     def list_episodes(self) -> list[dict[str, Any]]:
@@ -2946,6 +2996,7 @@ class EpisodeService:
             if not isinstance(raw, dict):
                 continue
             scenes = raw.get("scenes", [])
+            tone_data = tone_layer.tone_for_episode(raw) or {}
             items.append(
                 {
                     "id": raw.get("id"),
@@ -2961,6 +3012,8 @@ class EpisodeService:
                     "sceneCount": len(scenes),
                     "beatCount": len(raw.get("beats", [])),
                     "castCount": len(raw.get("cast", [])),
+                    "toneKey": tone_data.get("key") or "",
+                    "toneLabel": tone_data.get("label") or "",
                     "chapterChars": len(str(raw.get("chapter") or "")),
                     "created": raw.get("created"),
                     "updated": raw.get("updated"),
@@ -3009,6 +3062,8 @@ class EpisodeService:
         style_key: str = "",
         generate_audio: bool = False,
         gag_enabled: bool = False,
+        tone_key: str = "",
+        tone: dict[str, Any] | None = None,
         notes: str = "",
         chapters: list[dict[str, Any]] | None = None,
         season_context: dict[str, Any] | None = None,
@@ -3046,6 +3101,11 @@ class EpisodeService:
         base_style = style_visual(resolved_key)
         style = f"{base_style}；{extra_style}" if extra_style else base_style
         settings = self.config.load_settings()
+        tone_data = tone_layer.coerce_tone(tone, tone_key) if (tone or tone_key) else None
+        if not tone_data and isinstance(season_context, dict):
+            tone_data = tone_layer.coerce_tone(
+                season_context.get("tone") or season_context.get("toneKey")
+            )
         # 空项目优先：默认不把资产库里的旧人物喂给模型，否则同一本小说开新项目时，
         # 模型会返回旧的 identityCode，_existing_character 直接命中旧卡 = 自动继承。
         # 需要继承时在 settings.json 里开 "characterAutoReuse": true。
@@ -3055,7 +3115,7 @@ class EpisodeService:
                 "identity_code": character.identity_code,
                 "name": character.name,
                 "people": character.people,
-                "appearance": clip_text(character.appearance, 180),
+                "appearance": clip_text(look_text(character), 180),
                 "outfit": clip_text(character.outfit, 180),
             }
             for character in list(self.library.characters.values())[:20]
@@ -3065,7 +3125,12 @@ class EpisodeService:
             f"目标成片总时长约 {target_seconds} 秒；单镜头基准 {duration} 秒；画幅 {ratio}。\n"
             f"请按内容密度规划叙事节拍，不要固定节拍数量。节拍数量、每节拍 estimatedShots 与 targetDuration 由你根据本章事件密度决定；总时长尽量贴近目标但不硬凑。\n"
             f"统一视觉风格偏好：{style}\n"
-            f"改编设定（用户提供，必须遵守；角色形态/变身/伪装写在这里，没有就不要凭空造）：{notes or '无'}\n"
+            + (
+                f"{tone_layer.season_block(tone_data)}\n"
+                if tone_data and not (isinstance(season_context, dict) and season_context.get("tone"))
+                else ""
+            )
+            + f"改编设定（用户提供，必须遵守；角色形态/变身/伪装写在这里，没有就不要凭空造）：{notes or '无'}\n"
             + (f"{_season_prompt_block(season_context)}\n" if season_context else "")
             + f"章节结构（多章合一集时必须遵守章界）：{json.dumps(chapter_ranges, ensure_ascii=False) if chapter_ranges else '单章'}\n"
             + (
@@ -3121,7 +3186,9 @@ class EpisodeService:
                         "duration": duration,
                         "ratio": ratio,
                         "generateAudio": bool(generate_audio),
+                        "audioMode": "native",
                         "gagEnabled": bool(gag_enabled),
+                        "toneKey": (tone_data or {}).get("key") or "",
                         "style": style.strip(),
                         "styleKey": resolved_key,
                         "textProvider": provider,
@@ -3134,6 +3201,8 @@ class EpisodeService:
                     "finalDuration": 0,
                 }
             )
+            if tone_data:
+                result["tone"] = tone_data
             self._save(result)
             return self._public(result)
 
@@ -3160,6 +3229,10 @@ class EpisodeService:
             style=str(old.get("visualStyle") or settings.get("style") or ""),
             style_key=str(settings.get("styleKey") or ""),
             generate_audio=bool(old.get("audio") or settings.get("generateAudio")),
+            gag_enabled=bool(settings.get("gagEnabled")),
+            tone_key=str(settings.get("toneKey") or ""),
+            tone=old.get("tone") if isinstance(old.get("tone"), dict) else None,
+            season_context=old.get("seasonContext") if isinstance(old.get("seasonContext"), dict) else None,
             notes=str(old.get("adaptationNotes") or ""),
         )
         new_id = str(result.get("id") or "")
@@ -3374,6 +3447,7 @@ class EpisodeService:
                 f"由母版 {source.get('id')} 的 B.{start}–B.{end} 切出；角色卡与参考图沿用母版。"
             ],
             "settings": settings,
+            "tone": (tone_layer.tone_for_episode(source) or {}),
             "audio": bool(source.get("audio")),
             "adaptationNotes": source.get("adaptationNotes") or "",
             "status": "plan",
@@ -3449,6 +3523,7 @@ class EpisodeService:
             face = strip_style_words(str(item.get("face") or "")).strip()
             hair = strip_style_words(str(item.get("hair") or "")).strip()
             body = strip_style_words(str(item.get("body") or "")).strip()
+            face, body = normalize_face_body(face, body)
             outfit = strip_style_words(str(item.get("outfit") or "")).strip()
             outfit_top = strip_style_words(str(item.get("outfitTop") or "")).strip()
             outfit_bottom = strip_style_words(str(item.get("outfitBottom") or "")).strip()
@@ -3458,7 +3533,9 @@ class EpisodeService:
             outfit = compose_outfit(
                 outfit, outfit_top, outfit_bottom, socks, shoes, accessories
             )
-            legacy_appearance = strip_style_words(str(item.get("appearance") or "")).strip()
+            # The original prose is kept for human review only; it is never
+            # concatenated with the decomposed fields in an image prompt.
+            legacy_appearance = str(item.get("appearance") or "").strip()[:1200]
             cast.append(
                 {
                     "index": len(cast),
@@ -3478,9 +3555,9 @@ class EpisodeService:
                     "socks": socks,
                     "shoes": shoes,
                     "accessories": accessories,
-                    "appearance": compose_look(
+                    "appearance": legacy_appearance or compose_look(
                         face, hair, body, outfit, outfit_top, outfit_bottom, socks, shoes, accessories
-                    ) or legacy_appearance,
+                    ),
                     "personality": str(item.get("personality") or "").strip(),
                     "background": str(item.get("background") or "").strip(),
                     "tags": split_list(item.get("tags")),
@@ -4249,6 +4326,10 @@ class EpisodeService:
                 if context["lastScene"]
                 else None,
             }
+            season_context = episode.get("seasonContext") or {}
+            tone_block = ""
+            if not (isinstance(season_context, dict) and season_context.get("tone")):
+                tone_block = tone_layer.season_block(tone_layer.tone_for_episode(episode))
             instruction = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
                 f"统一视觉风格：{_episode_visual(episode)}\n"
@@ -4258,6 +4339,7 @@ class EpisodeService:
                 f"导演计划（必须遵守）：{json.dumps(beat.get('director') or {}, ensure_ascii=False)}\n"
                 f"前后节拍与上一镜：{json.dumps(neighbors, ensure_ascii=False)}\n"
                 f"已使用动作：{json.dumps(context['usedActions'], ensure_ascii=False)}\n"
+                f"{tone_block}\n"
                 f"{_season_prompt_block(episode.get('seasonContext'))}\n"
                 f"{_mode_instruction(beat)}\n"
                 f"导演知识库（必须遵守）：\n{director_rules}\n"
@@ -5050,6 +5132,59 @@ class EpisodeService:
             ) if part
         )
 
+    def _character_reference_prompt(
+        self,
+        character: Character,
+        style_key: str = "",
+        *,
+        reference_count: int = 1,
+        extra_negative: str = "",
+    ) -> str:
+        """Img2img character-card prompt: identity + style, no txt2img staging.
+
+        A reference-image generation must not receive the text-to-image
+        boilerplate ("半身像 / 中性灰背景 / 棚拍光"), which competes with the
+        supplied image.  Keep only the parts that describe what must stay the
+        same, and let the style preset (or the original image) define the look.
+        """
+        preset = resolve_style(style_key or character.style_key)
+        key = str(preset.get("key") or "")
+        look = look_text(character)
+        taste_hint, taste_bans = self._taste_hints()
+        negative = "；".join(
+            part.strip("；;。 ")
+            for part in (
+                str(preset.get("negative") or ""),
+                taste_bans,
+                extra_negative,
+            )
+            if part.strip()
+        )
+        parts = [
+            f"图生图角色卡：以参考图（{max(1, int(reference_count))} 张）为身份与画风的唯一锚点。",
+            f"形象：{look}。" if look else "",
+            self._age_guard(character),
+            self._gender_guard(character),
+            "保持参考图的脸型、五官比例、年龄感、体型、发色与基础发型一致；"
+            "不要复制参考图的姿势、构图、背景、文字或水印。",
+        ]
+        if key == "original":
+            parts.append(
+                "画风：完全跟随参考图，保持原图的线条、上色、材质、光影和渲染方式；"
+                "不要添加、替换或升级成别的画风（例如不要把原图改成写实照片、"
+                "另一种 3D 渲染或扁平 2D）。"
+            )
+        else:
+            style_text = strip_composition(str(preset.get("character") or "")).strip()
+            if style_text:
+                parts.append(f"画风：{style_text}。")
+            if negative:
+                parts.append(f"反向约束（画面不要出现）：{negative}。")
+        if taste_hint:
+            parts.append(f"习惯偏好（保留这些细节）：{taste_hint}。")
+        parts.append("只生成这一个角色；不要文字、水印、签名或多余人物。")
+        return "".join(part for part in parts if part)
+
     # ------------------------------------------------------------------
     # 3. scene video tasks
     # ------------------------------------------------------------------
@@ -5180,7 +5315,7 @@ class EpisodeService:
                 character_id = str(member.get("characterId") or "")
                 character = self.library.get_character(character_id) if character_id else None
                 if character is not None:
-                    conflict_words = style_conflict_words(character.appearance, current_style)
+                    conflict_words = style_conflict_words(look_text(character), current_style)
                     if conflict_words:
                         add(
                             "warning",
@@ -5440,6 +5575,7 @@ class EpisodeService:
         镜头共用的固定条款，平均还带 26 条「不许/必须」。lean 把它压到
         ~500 字，让模型主要看画面而不是看禁令。只读数据，不改任何字段。
         """
+        tone_data = tone_layer.tone_for_episode(episode)
         lines: list[str] = []
         if bindings:
             lines.append(
@@ -5484,7 +5620,11 @@ class EpisodeService:
                 continue
             speaker = str(item.get("speaker") or "").strip()
             line_text = str(item.get("line") or "").strip()
-            delivery = str(item.get("delivery") or "").strip()
+            delivery = (
+                tone_layer.delivery_for(tone_data, scene, item)
+                if tone_data
+                else str(item.get("delivery") or "").strip()
+            )
             if speaker and line_text:
                 clean_delivery = delivery.replace("“", "").replace("”", "").strip()
                 suffix = f"（{clean_delivery[:24]}）" if clean_delivery else ""
@@ -5496,12 +5636,17 @@ class EpisodeService:
             rules.append("人物第一帧就在画面里（剧本写明从画外进入的除外）")
         rules.append("一镜只完成一个主动作")
         lines.append("约束：" + "；".join(rules) + "。")
+        tone_scene = tone_layer.scene_block(tone_data, scene, compact=True) if tone_data else ""
+        if tone_scene:
+            lines.append(tone_scene)
         style_key = _episode_style_key(episode)
         if gag_enabled(episode):
             lines.append(gag_performance_clause())
             lines.extend(
                 gag_video_lines(scene, style_key, seconds=int(scene.get("duration") or 5), enabled=True)
             )
+        elif tone_data:
+            lines.append(tone_layer.performance_clause(tone_data, scene))
         style_line = style_scene_line(style_key)
         if style_line:
             lines.append(f"画风：{style_line[:110]}；不要字幕、水印、签名、UI 文字。")
@@ -5525,6 +5670,7 @@ class EpisodeService:
             return self._scene_prompt_lean(episode, scene, bindings)
         style_key = _episode_style_key(episode)
         comedy = gag_enabled(episode)
+        tone_data = tone_layer.tone_for_episode(episode)
         binding_text = "；".join(bindings)
         has_first_frame = bool(scene.get("firstFrameImageId"))
         lines = [
@@ -5694,17 +5840,25 @@ class EpisodeService:
             lines.append("画面不要出现字幕、水印、签名、UI 文字或额外乱码；剧情内匾额可以留白。")
         dialogue = scene.get("dialogue") if isinstance(scene.get("dialogue"), list) else []
         if dialogue:
+            tone_dialogue = tone_layer.dialogue_clause(tone_data, scene) if tone_data else ""
             lines.append(
-                "这一镜的对白（只用于角色口型、语气和发声；不要在画面中显示文字、字幕或台词字卡）："
-                "用生活化、接近日常说话的方式说，不要播音腔、舞台腔、朗诵腔；不要吼叫、哭喊、拖长音或抢台词；"
-                "口型幅度小，句间有自然呼吸和停顿；情绪靠眼神、呼吸和微小动作，不靠瞪眼、皱眉、挥手。"
+                tone_dialogue
+                or (
+                    "这一镜的对白（只用于角色口型、语气和发声；不要在画面中显示文字、字幕或台词字卡）："
+                    "用生活化、接近日常说话的方式说，不要播音腔、舞台腔、朗诵腔；不要吼叫、哭喊、拖长音或抢台词；"
+                    "口型幅度小，句间有自然呼吸和停顿；情绪靠眼神、呼吸和微小动作，不靠瞪眼、皱眉、挥手。"
+                )
             )
             for item in dialogue[:4]:
                 if not isinstance(item, dict):
                     continue
                 speaker = str(item.get("speaker") or "").strip()
                 line_text = str(item.get("line") or "").strip()
-                delivery = str(item.get("delivery") or "").strip()
+                delivery = (
+                    tone_layer.delivery_for(tone_data, scene, item)
+                    if tone_data
+                    else str(item.get("delivery") or "").strip()
+                )
                 if speaker and line_text:
                     lines.append(f"- {speaker}（{delivery or '自然、轻声'}）说：「{line_text}」")
             lines.append(
@@ -5712,18 +5866,27 @@ class EpisodeService:
                 + (
                     gag_performance_clause()
                     if comedy
-                    else "整场表演收着演：不要用力过猛，不要用夸张表情和大动作解释情绪。"
+                    else (
+                        tone_layer.performance_clause(tone_data, scene)
+                        if tone_data
+                        else "整场表演收着演：不要用力过猛，不要用夸张表情和大动作解释情绪。"
+                    )
                 )
             )
         performance = str(scene.get("performance") or "").strip()
         if performance:
             if comedy:
                 lines.append(f"表演提示（喜剧，允许夸张）：{performance[:500]}")
+            elif tone_data:
+                lines.append(f"表演提示（按本场基调）：{performance[:500]}。")
             else:
                 lines.append(
                     f"表演提示（以克制、生活化为准）：{performance[:500]}"
                     "。不要演成舞台剧或广播剧；停顿、气口和眼神比大动作更重要。"
                 )
+        tone_scene_block = tone_layer.scene_block(tone_data, scene) if tone_data else ""
+        if tone_scene_block:
+            lines.append(tone_scene_block)
         if comedy:
             seconds = int(scene.get("duration") or 5)
             lines.extend(gag_video_lines(scene, style_key, seconds=seconds, enabled=comedy))
@@ -5732,6 +5895,9 @@ class EpisodeService:
         comedy_negative = gag_negative_extra(scene, style_key, enabled=comedy) if comedy else ""
         if comedy_negative:
             negative_line = gag_merge_negative(negative_line, comedy_negative)
+        tone_negative = tone_layer.negative_for(tone_data, scene) if tone_data else ""
+        if tone_negative:
+            negative_line = "；".join(part for part in (negative_line, tone_negative) if part)
         if style_line:
             lines.append(f"画风：{style_line}。")
         if negative_line:
@@ -6079,6 +6245,112 @@ class EpisodeService:
             duration = 0.0
         return has_audio, duration
 
+    def voice_plan(self, episode_id: str) -> dict[str, Any]:
+        with self.lock:
+            episode = self._load(episode_id)
+            episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            self._save(episode)
+            return self._public(episode)
+
+    def voice_performance(self, episode_id: str, lines: list[dict[str, Any]]) -> dict[str, Any]:
+        """Update acting notes on existing voice-plan lines and mirror them to scenes."""
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            plan_lines = [line for line in plan.get("lines") or [] if isinstance(line, dict)]
+            by_id = {str(line.get("id")): line for line in plan_lines}
+            scenes = [scene for scene in episode.get("scenes") or [] if isinstance(scene, dict)]
+            by_scene = {str(scene.get("id")): scene for scene in scenes}
+            for patch in lines if isinstance(lines, list) else []:
+                if not isinstance(patch, dict):
+                    continue
+                line = by_id.get(str(patch.get("id") or ""))
+                if not line:
+                    continue
+                previous = line.get("performance") if isinstance(line.get("performance"), dict) else {}
+                merged = dict(previous)
+                for key in ("intent", "listener", "subtext", "direction", "pace", "volume", "emphasis", "nonverbal", "breath"):
+                    if key in patch:
+                        merged[key] = patch[key]
+                if "delivery" in patch and "direction" not in patch:
+                    merged["direction"] = patch.get("delivery")
+                for key in ("pauseBefore", "pauseAfter", "overlap"):
+                    if key in patch:
+                        merged[key] = patch[key]
+                normalized = voice_layer.normalize_performance(
+                    merged,
+                    rate=float(line.get("rate") or 1.0),
+                    volume_db=0.0,
+                )
+                line["performance"] = normalized
+                line["pauseBefore"] = normalized["pauseBefore"]
+                line["pauseAfter"] = normalized["pauseAfter"]
+                line["overlap"] = normalized["overlap"]
+                selected_id = str(patch.get("selectedTakeId") or "")
+                if selected_id:
+                    selected = next(
+                        (take for take in line.get("takes") or [] if isinstance(take, dict) and take.get("id") == selected_id),
+                        None,
+                    )
+                    if selected and selected.get("status") == "ready" and selected.get("wav"):
+                        for take in line.get("takes") or []:
+                            if isinstance(take, dict):
+                                take["selected"] = take.get("id") == selected_id
+                        line["selectedTakeId"] = selected_id
+                        line["wav"] = selected.get("wav")
+                        line["duration"] = float(selected.get("duration") or 0)
+                scene = by_scene.get(str(line.get("sceneId") or ""))
+                if scene and isinstance(scene.get("dialogue"), list):
+                    raw_index = line.get("lineIndex")
+                    line_index = int(raw_index) if raw_index is not None else -1
+                    if 0 <= line_index < len(scene["dialogue"]) and isinstance(scene["dialogue"][line_index], dict):
+                        scene["dialogue"][line_index]["performance"] = normalized
+            plan["lines"] = plan_lines
+            plan["updated"] = now_iso()
+            episode["voicePlan"] = plan
+            self._save(episode)
+            return self._public(episode)
+
+    def voice_synthesize(
+        self,
+        episode_id: str,
+        *,
+        engine: str = "",
+        only_missing: bool = True,
+    ) -> dict[str, Any]:
+        with self.lock:
+            episode = self._load(episode_id)
+            if not isinstance(episode.get("voicePlan"), dict):
+                episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            selected = voice_layer.get_engine(self.config, engine) if engine else None
+            plan = voice_layer.synthesize_plan(
+                episode,
+                self.config,
+                engine=selected,
+                only_missing=only_missing,
+            )
+            episode["voicePlan"] = plan
+            self._save(episode)
+            return self._public(episode)
+
+    def _music_path(self, episode: dict[str, Any]) -> Path | None:
+        """Resolve an optional background-music file inside the vault.
+
+        Music is intentionally a local asset, not an upload through the
+        browser: the episode JSON stores a vault-relative path and compose
+        validates it stays under the vault root.
+        """
+        value = str(episode.get("musicFile") or "").strip()
+        if not value:
+            return None
+        root = self.config.vault_dir.resolve()
+        candidate = (root / value).resolve()
+        if candidate != root and root not in candidate.parents:
+            raise ValueError("BGM 路径必须位于 vault 内")
+        if not candidate.is_file():
+            raise ValueError(f"BGM 文件不存在：{value}")
+        return candidate
+
     def compose(
         self,
         episode_id: str,
@@ -6108,6 +6380,15 @@ class EpisodeService:
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg:
                 raise ValueError("没有找到 ffmpeg，请先安装并加入 PATH")
+            settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+            audio_mode = str(settings.get("audioMode") or "native").strip().lower()
+            voice_track_path = None
+            if audio_mode == "tts_post":
+                if only_ready:
+                    raise ValueError("tts_post 模式需要整集镜头与配音对齐，不能用「只合成已完成镜头」")
+                voice_track_path = voice_layer.build_episode_voice_track(episode, self.config)
+                if voice_track_path is None:
+                    raise ValueError("tts_post 模式还没有可用的配音；先在「配音」里生成全部台词")
             ratio = str(episode.get("ratio") or "16:9")
             resolution = str(episode.get("videoResolution") or "720p").lower()
             if resolution == "1080p":
@@ -6140,7 +6421,48 @@ class EpisodeService:
                     f"{lut_arg}[v{index}]"
                 )
             any_audio = any(item[1] for item in probe)
-            if any_audio:
+            total_duration = sum(item[2] for item in probe)
+            music_path = self._music_path(episode)
+            voice_index = len(scenes) if voice_track_path else -1
+            if voice_track_path:
+                inputs.extend(["-i", str(voice_track_path)])
+            music_index = len(scenes) + (1 if voice_track_path else 0)
+            if music_path:
+                inputs.extend(["-stream_loop", "-1", "-i", str(music_path)])
+            try:
+                music_gain = float(episode.get("musicGainDb", -18))
+            except (TypeError, ValueError):
+                music_gain = -18.0
+            music_gain = max(-40.0, min(0.0, music_gain))
+            music_ducking = bool(episode.get("musicDucking", True))
+            if voice_track_path:
+                concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
+                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
+                filters.append(
+                    f"[{voice_index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[voice]"
+                )
+                if music_path:
+                    filters.append(
+                        f"[{music_index}:a]atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
+                        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                        f"volume={music_gain:g}dB[bgm]"
+                    )
+                    if music_ducking:
+                        filters.append("[voice]asplit=2[voicea][voicesc]")
+                        filters.append(
+                            "[bgm][voicesc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=500[bgmduck]"
+                        )
+                        filters.append(
+                            "[voicea][bgmduck]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                        )
+                    else:
+                        filters.append(
+                            "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                        )
+                    map_args = ["-map", "[outv]", "-map", "[finala]", "-c:a", "aac", "-b:a", "192k"]
+                else:
+                    map_args = ["-map", "[outv]", "-map", "[voice]", "-c:a", "aac", "-b:a", "192k"]
+            elif any_audio:
                 for index, (_, has_audio, duration) in enumerate(probe):
                     if has_audio:
                         filters.append(
@@ -6155,11 +6477,39 @@ class EpisodeService:
                     f"[v{index}][a{index}]" for index in range(len(scenes))
                 )
                 filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=1[outv][outa]")
-                map_args = ["-map", "[outv]", "-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
+                if music_path:
+                    filters.append(
+                        f"[{music_index}:a]atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
+                        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                        f"volume={music_gain:g}dB[bgm]"
+                    )
+                    if music_ducking:
+                        filters.append("[outa]asplit=2[voice][sc]")
+                        filters.append(
+                            "[bgm][sc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=500[bgmduck]"
+                        )
+                        filters.append(
+                            "[voice][bgmduck]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                        )
+                    else:
+                        filters.append(
+                            "[outa][bgm]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                        )
+                    map_args = ["-map", "[outv]", "-map", "[finala]", "-c:a", "aac", "-b:a", "192k"]
+                else:
+                    map_args = ["-map", "[outv]", "-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
-                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[out]")
-                map_args = ["-map", "[out]", "-an"]
+                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
+                if music_path:
+                    filters.append(
+                        f"[{music_index}:a]atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
+                        f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                        f"volume={music_gain:g}dB[bgm]"
+                    )
+                    map_args = ["-map", "[outv]", "-map", "[bgm]", "-c:a", "aac", "-b:a", "192k"]
+                else:
+                    map_args = ["-map", "[outv]", "-an"]
             output = media_dir / "final.mp4"
             temp = media_dir / ".final.tmp.mp4"
             command = [
@@ -6266,7 +6616,7 @@ class EpisodeService:
             episode["subtitled"] = subtitled
             episode["finalVideoFile"] = "final.mp4"
             episode["finalDuration"] = sum(int(scene.get("duration") or 5) for scene in scenes)
-            episode["finalHasAudio"] = any_audio
+            episode["finalHasAudio"] = bool(any_audio or music_path or voice_track_path)
             episode["status"] = "composed"
             self._save(episode)
             return self._public(episode)
@@ -6292,6 +6642,22 @@ class EpisodeService:
                 settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
                 settings["gagEnabled"] = coerce_enabled(value)
                 episode["settings"] = settings
+            if "tone" in data or "toneKey" in data:
+                settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+                raw = data.get("tone") if "tone" in data else data.get("toneKey")
+                key = str(data.get("toneKey") or "").strip()
+                if raw in (None, "", {}):
+                    episode.pop("tone", None)
+                    settings["toneKey"] = ""
+                else:
+                    normalized = tone_layer.coerce_tone(raw, key)
+                    if normalized:
+                        episode["tone"] = normalized
+                        settings["toneKey"] = normalized["key"]
+                    else:
+                        episode.pop("tone", None)
+                        settings["toneKey"] = ""
+                episode["settings"] = settings
             if "audio" in data:
                 episode["audio"] = bool(data.get("audio"))
             if "videoResolution" in data:
@@ -6300,6 +6666,24 @@ class EpisodeService:
             if "profile" in data:
                 value = str(data.get("profile") or "").strip().lower()
                 episode["profile"] = value if value in {"delivery", "private", "internal"} else "delivery"
+            if "musicFile" in data:
+                value = str(data.get("musicFile") or "").strip()[:240]
+                if value:
+                    episode["musicFile"] = value
+                else:
+                    episode.pop("musicFile", None)
+            if "musicGainDb" in data:
+                try:
+                    episode["musicGainDb"] = max(-40.0, min(0.0, float(data.get("musicGainDb"))))
+                except (TypeError, ValueError):
+                    pass
+            if "musicDucking" in data:
+                episode["musicDucking"] = bool(data.get("musicDucking"))
+            if "audioMode" in data:
+                value = str(data.get("audioMode") or "").strip().lower()
+                settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+                settings["audioMode"] = value if value in voice_layer.AUDIO_MODES else "native"
+                episode["settings"] = settings
             if "locations" in data:
                 episode["locations"] = _normalize_locations(data.get("locations"))
             if "props" in data:
@@ -6324,6 +6708,52 @@ class EpisodeService:
                     if "gag" in patch:
                         # 喜剧动作：只认 gag.py 里的 key（中文触发词也收）。
                         scene["gag"] = gag_normalize(patch.get("gag"))
+                    if "tone" in patch or "toneFunction" in patch or "toneDelta" in patch or "toneScale" in patch:
+                        raw = patch.get("tone")
+                        item: dict[str, Any] = {}
+                        if isinstance(raw, dict):
+                            function = str(raw.get("function") or "").strip()
+                            if function in tone_layer.FUNCTION_DELTAS:
+                                item["function"] = function
+                            if isinstance(raw.get("delta"), dict):
+                                item["delta"] = {
+                                    axis: tone_layer.clamp(raw["delta"].get(axis), -0.45, 0.45)
+                                    for axis in tone_layer.AXES
+                                    if raw["delta"].get(axis) is not None
+                                }
+                            if raw.get("scale") is not None:
+                                item["scale"] = tone_layer.clamp(raw.get("scale"), 0.0, 1.6)
+                            for field in ("hinge", "residual"):
+                                if raw.get(field):
+                                    item[field] = str(raw.get(field)).strip()[:160]
+                            if isinstance(raw.get("invariants"), list):
+                                item["invariants"] = [
+                                    str(value).strip()[:80]
+                                    for value in raw["invariants"][:4]
+                                    if str(value).strip()
+                                ]
+                            if raw.get("ramp") is not None:
+                                try:
+                                    item["ramp"] = max(0, min(3, int(raw.get("ramp"))))
+                                except (TypeError, ValueError):
+                                    pass
+                        elif isinstance(raw, str) and raw.strip() in tone_layer.FUNCTION_DELTAS:
+                            item["function"] = raw.strip()
+                        function = str(patch.get("toneFunction") or "").strip()
+                        if function in tone_layer.FUNCTION_DELTAS:
+                            item["function"] = function
+                        if isinstance(patch.get("toneDelta"), dict):
+                            item["delta"] = {
+                                axis: tone_layer.clamp(patch["toneDelta"].get(axis), -0.45, 0.45)
+                                for axis in tone_layer.AXES
+                                if patch["toneDelta"].get(axis) is not None
+                            }
+                        if patch.get("toneScale") is not None:
+                            item["scale"] = tone_layer.clamp(patch.get("toneScale"), 0.0, 1.6)
+                        if item:
+                            scene["tone"] = item
+                        else:
+                            scene.pop("tone", None)
                     if "subtext" in patch:
                         scene["subtext"] = str(patch.get("subtext") or "").strip()[:400]
                     if "visualDetail" in patch:
@@ -6363,17 +6793,16 @@ class EpisodeService:
                             speaker = str(item.get("speaker") or "").strip()
                             line = str(item.get("line") or "").strip()
                             if speaker and line:
-                                dialogue.append({
+                                entry = {
                                     "speaker": speaker[:40],
                                     "line": line[:220],
                                     "delivery": str(item.get("delivery") or "").strip()[:80],
-                                })
+                                }
+                                if item.get("performance"):
+                                    entry["performance"] = item.get("performance")
+                                dialogue.append(entry)
                         scene["dialogue"] = dialogue[:8]
                     if "selected" in patch:
                         scene["selected"] = bool(patch.get("selected"))
             self._save(episode)
             return self._public(episode)
-
-
-
-

@@ -34,7 +34,7 @@ from PIL import Image, ImageOps
 
 from .config import Config
 from .assets import asset_line, normalize_assets, parse_asset_line
-from .looks import compose_look, compose_outfit, look_text
+from .looks import compose_look, compose_outfit, look_text, normalize_face_body
 from .styles import style_revision, style_words_in
 from .utils import (
     atomic_write_json,
@@ -49,7 +49,7 @@ from .utils import (
 )
 
 PROMPT_SECTIONS = ("提示词", "反向提示词", "备注")
-CHARACTER_SECTIONS = ("一句话", "外观特征", "服装配饰", "性格与表演", "背景设定", "备注")
+CHARACTER_SECTIONS = ("一句话", "外观特征", "原文描述", "服装配饰", "性格与表演", "背景设定", "备注")
 DEFAULT_SOURCE = "手动录入"
 
 
@@ -114,12 +114,13 @@ def serialize_character(character: "Character") -> str:
     lines.append(f"风格锁: {character.style_key}")
     if character.project:
         lines.append(f"项目: {character.project}")
-    if character.face:
-        lines.append(f"脸部: {character.face}")
+    face, body = normalize_face_body(character.face, character.body)
+    if face:
+        lines.append(f"脸部: {face}")
     if character.hair:
         lines.append(f"头发: {character.hair}")
-    if character.body:
-        lines.append(f"身材: {character.body}")
+    if body:
+        lines.append(f"身材: {body}")
     if character.outfit_top:
         lines.append(f"上装: {character.outfit_top}")
     if character.outfit_bottom:
@@ -132,25 +133,34 @@ def serialize_character(character: "Character") -> str:
         lines.append(f"配饰: {character.accessories}")
     if asset_line(character.assets):
         lines.append(f"资产: {asset_line(character.assets)}")
+    if character.lora_id:
+        lines.append(f"LoRA: {character.lora_id}")
+        lines.append(f"LoRA强度: {character.lora_strength:.2f}")
     if character.base_image_id:
         lines.append(f"基础图: {character.base_image_id}")
     lines.append(f"创建: {character.created}")
     lines.append(f"更新: {character.updated}")
+    look = compose_look(
+        face,
+        character.hair,
+        body,
+        character.outfit,
+        character.outfit_top,
+        character.outfit_bottom,
+        character.socks,
+        character.shoes,
+        character.accessories,
+    )
+    source = str(character.appearance or "").strip()
+    if look and source == look:
+        # Analysis-created cards use the composed look as `appearance`; do not
+        # duplicate it in the source section.
+        source = ""
     for section in CHARACTER_SECTIONS:
         value = {
             "一句话": character.one_liner,
-            "外观特征": compose_look(
-                character.face,
-                character.hair,
-                character.body,
-                character.outfit,
-                character.outfit_top,
-                character.outfit_bottom,
-                character.socks,
-                character.shoes,
-                character.accessories,
-            )
-            or character.appearance,
+            "外观特征": look or source,
+            "原文描述": source if look else "",
             "服装配饰": compose_outfit(
                 character.outfit,
                 character.outfit_top,
@@ -254,6 +264,15 @@ class Prompt:
         return data
 
 
+def _parse_strength(value: Any, default: float = 0.8) -> float:
+    """LoRA 强度：0.20–1.50，读不懂就用默认值。"""
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return round(min(1.5, max(0.2, number)), 2)
+
+
 def _normalize_variants(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
@@ -313,6 +332,9 @@ class Character:
     assets: dict[str, Any] = field(default_factory=dict)
     base_image_id: str = ""
     variants: list[dict[str, Any]] = field(default_factory=list)
+    # LoRA 绑定：卡片外观仍然是一张角色图，身份改由权重文件承担。
+    lora_id: str = ""
+    lora_strength: float = 0.8
     created: str = ""
     updated: str = ""
     path: str = ""
@@ -384,6 +406,9 @@ class Character:
         image_items, prompt_items = self._links(images, prompts)
         cover = self._cover(images, prompts)
         primary_prompt = prompt_items[0] if prompt_items else None
+        # Display/copy the normalized split even for old cards whose face text
+        # still contains a body sentence; the stored value is migrated on save.
+        face, body = normalize_face_body(self.face, self.body)
         return {
             "id": self.id,
             "seq": self.seq,
@@ -399,10 +424,14 @@ class Character:
             "projectId": self.project,
             "styleWords": list(
                 dict.fromkeys(
-                    style_words_in(self.face)
+                    style_words_in(face)
                     + style_words_in(self.hair)
-                    + style_words_in(self.body)
-                    + style_words_in(self.appearance)
+                    + style_words_in(body)
+                    + (
+                        style_words_in(self.appearance)
+                        if not (face or self.hair or body)
+                        else []
+                    )
                     + style_words_in(self.outfit)
                     + style_words_in(self.outfit_top)
                     + style_words_in(self.outfit_bottom)
@@ -411,15 +440,17 @@ class Character:
                     + style_words_in(self.accessories)
                 )
             ),
-            "face": self.face,
+            "face": face,
             "hair": self.hair,
-            "body": self.body,
+            "body": body,
             "outfitTop": self.outfit_top,
             "outfitBottom": self.outfit_bottom,
             "socks": self.socks,
             "shoes": self.shoes,
             "accessories": self.accessories,
             "assets": self.assets,
+            "loraId": self.lora_id,
+            "loraStrength": self.lora_strength,
             "oneLiner": self.one_liner,
             "excerpt": clip_text(look_text(self) or self.one_liner or self.background, 150),
             "imageCount": len(image_items),
@@ -825,8 +856,13 @@ class Library:
             assets=normalize_assets(parse_asset_line(meta.get("资产") or "")),
             base_image_id=str(meta.get("基础图") or "").strip(),
             variants=variants,
+            lora_id=str(meta.get("LoRA") or "").strip(),
+            lora_strength=_parse_strength(meta.get("LoRA强度")),
             one_liner=str(sections.get("一句话", "")).strip(),
-            appearance=str(sections.get("外观特征", "")).strip(),
+            appearance=(
+                str(sections.get("原文描述", "")).strip()
+                or str(sections.get("外观特征", "")).strip()
+            ),
             face=str(meta.get("脸部") or "").strip(),
             hair=str(meta.get("头发") or "").strip(),
             body=str(meta.get("身材") or "").strip(),
@@ -1114,6 +1150,7 @@ class Library:
             face = str(data.get("face") or "").strip()
             hair = str(data.get("hair") or "").strip()
             body = str(data.get("body") or "").strip()
+            face, body = normalize_face_body(face, body)
             outfit = str(data.get("outfit") or "").strip()
             outfit_top = str(data.get("outfitTop") or "").strip()
             outfit_bottom = str(data.get("outfitBottom") or "").strip()
@@ -1123,9 +1160,11 @@ class Library:
             outfit = compose_outfit(
                 outfit, outfit_top, outfit_bottom, socks, shoes, accessories
             )
-            appearance = compose_look(
-                face, hair, body, outfit, outfit_top, outfit_bottom, socks, shoes, accessories
-            ) or str(data.get("appearance") or "").strip()
+            appearance = str(data.get("appearance") or "").strip()
+            if not appearance:
+                appearance = compose_look(
+                    face, hair, body, outfit, outfit_top, outfit_bottom, socks, shoes, accessories
+                )
             character = Character(
                 id=character_id,
                 seq=seq,
@@ -1154,6 +1193,8 @@ class Library:
                 assets=normalize_assets(data.get("assets")),
                 base_image_id=str(data.get("baseImageId") or "").strip(),
                 variants=_normalize_variants(data.get("variants")),
+                lora_id=str(data.get("loraId") or "").strip(),
+                lora_strength=_parse_strength(data.get("loraStrength")),
                 created=now,
                 updated=now,
             )
@@ -1175,6 +1216,7 @@ class Library:
             face = str(data.get("face", existing.face)).strip()
             hair = str(data.get("hair", existing.hair)).strip()
             body = str(data.get("body", existing.body)).strip()
+            face, body = normalize_face_body(face, body)
             outfit = str(data.get("outfit", existing.outfit)).strip()
             outfit_top = str(data.get("outfitTop", existing.outfit_top)).strip()
             outfit_bottom = str(data.get("outfitBottom", existing.outfit_bottom)).strip()
@@ -1189,9 +1231,12 @@ class Library:
                 outfit = compose_outfit(
                     outfit, outfit_top, outfit_bottom, socks, shoes, accessories
                 )
-                appearance = compose_look(
-                    face, hair, body, outfit, outfit_top, outfit_bottom, socks, shoes, accessories
-                ) or str(data.get("appearance", existing.appearance)).strip()
+                if "appearance" in data:
+                    appearance = str(data.get("appearance") or "").strip()
+                else:
+                    appearance = str(existing.appearance or "").strip() or compose_look(
+                        face, hair, body, outfit, outfit_top, outfit_bottom, socks, shoes, accessories
+                    )
             else:
                 appearance = str(data.get("appearance", existing.appearance)).strip()
             updated = Character(
@@ -1222,6 +1267,10 @@ class Library:
                 assets=normalize_assets(data.get("assets", existing.assets)),
                 base_image_id=str(data.get("baseImageId", existing.base_image_id)).strip(),
                 variants=_normalize_variants(data.get("variants", existing.variants)),
+                lora_id=str(data.get("loraId", existing.lora_id) or "").strip(),
+                lora_strength=_parse_strength(
+                    data.get("loraStrength", existing.lora_strength), existing.lora_strength
+                ),
                 created=existing.created,
                 updated=now_iso(),
                 path=existing.path,
@@ -1797,6 +1846,7 @@ class Library:
             "thumbs": self.config.thumb_dir,
             "videos": self.config.videos_dir,
             "episodes": self.config.episodes_dir,
+            "poses": self.config.poses_library_dir,
         }
         root = roots.get(kind)
         if not root:

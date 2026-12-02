@@ -74,6 +74,35 @@ EXPRESSION_PROMPT = """看这张影视截图，只回答画面里**最明显的�
 """
 
 
+LOOK_PROMPT = """看这张角色图，只提取画面主体人物**可见的外形**。不要评价、不要猜性格、剧情、关系或画风。
+
+只输出一个 JSON：
+{
+  "face": "脸型/五官/肤色/年龄感，例如：窄长脸，单眼皮细长眼，鼻梁高，冷白皮，二十岁上下",
+  "hair": "发色/长度/发型/发饰，例如：黑色长发，低马尾，银色发夹",
+  "body": "身高/体型/体态，例如：身形偏瘦，肩窄，站姿直",
+  "outfitTop": "上装：外套、衬衫、校服等",
+  "outfitBottom": "下装：长裤、裙子等",
+  "socks": "袜子；看不见就留空",
+  "shoes": "鞋子；看不见就留空",
+  "accessories": "发饰、帽子、包、首饰等；看不见就留空"
+}
+
+只写看得见的特征；看不清、被挡住或画面里没有的字段写空字符串，不要编造。
+如果画面里有多个人，只描述最靠前/最大的那个主体。"""
+
+LOOK_FIELDS = (
+    "face",
+    "hair",
+    "body",
+    "outfitTop",
+    "outfitBottom",
+    "socks",
+    "shoes",
+    "accessories",
+)
+
+
 def _encode(path: Path, max_side: int = 512) -> str:
     from PIL import Image
 
@@ -208,6 +237,39 @@ class VisualAuditor:
             except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 last_error = exc
         raise RuntimeError(f"读表情失败：{type(last_error).__name__}: {last_error}")
+
+    def describe_look(self, path: Path | str, *, max_side: int = 1024, attempts: int = 2) -> dict[str, str]:
+        """从一张角色参考图里提取可见外形，给「图生图建卡」补留空项用。
+
+        这是辅助解析，不是像素级复刻：看不清的字段留空，由人工核对。
+        """
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        if not self.key:
+            raise RuntimeError("没有配置 DeepSeek Key，无法解析参考图")
+        encoded = _encode(path, max_side)
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            budget = 3000 if attempt == 0 else 4200
+            try:
+                content = self._chat(LOOK_PROMPT, encoded, budget)
+                if not content:
+                    last_error = RuntimeError("视觉模型返回空内容（推理占满 max_tokens）")
+                    continue
+                return normalize_look(_parse_json(content))
+            except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                last_error = exc
+        raise RuntimeError(f"解析参考图失败：{type(last_error).__name__}: {last_error}")
+
+
+def normalize_look(data: dict[str, Any]) -> dict[str, str]:
+    """把参考图解析结果收成固定的八个外形字段，全部是短文本。"""
+    result: dict[str, str] = {}
+    for key in LOOK_FIELDS:
+        value = str(data.get(key) or "").strip()
+        result[key] = value[:300]
+    return result
 
 
 def normalize_expression(data: dict[str, Any]) -> dict[str, Any]:

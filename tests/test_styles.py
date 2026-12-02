@@ -142,13 +142,15 @@ class StylePresetTest(unittest.TestCase):
         self.assertNotIn("反向约束", asset)
 
     def test_presets_resolve_by_key_label_and_inference(self):
-        # 12 = 11 个旧预设 + gag3d（3D 国漫喜剧，2026-11-28）
-        self.assertEqual(len(STYLE_PRESETS), 12)
+        # 12 visible project presets; "original" is img2img-only and hidden.
+        visible = [preset for preset in STYLE_PRESETS.values() if not preset.get("hidden")]
+        self.assertEqual(len(visible), 12)
         self.assertEqual(DEFAULT_STYLE_KEY, "semi")
         self.assertIn("2.5D", style_visual("semi"))
         self.assertEqual(normalize_style_key("cel"), "cel")
         self.assertEqual(normalize_style_key("日漫赛璐璐"), "cel")
         self.assertEqual(normalize_style_key("2.5D 半写实"), "semi")
+        self.assertEqual(normalize_style_key("原图画风"), "original")
         self.assertEqual(infer_style_key("半写实国漫，真人比例"), "semi")
         self.assertEqual(infer_style_key("写实电影感，低饱和"), "realistic")
         self.assertEqual(infer_style_key("水墨国风，宣纸质感"), "ink")
@@ -180,6 +182,45 @@ class StylePresetTest(unittest.TestCase):
         self.assertNotIn("真实自然皮肤纹理", anime)
         realistic = self.episodes._character_image_prompt(character, "realistic")
         self.assertIn("自然皮肤纹理", realistic)
+
+    def test_original_style_is_img2img_only(self):
+        keys = {item["key"] for item in style_options()}
+        self.assertNotIn("original", keys)
+        preset = resolve_style("原图画风")
+        self.assertEqual(preset["key"], "original")
+        self.assertEqual(preset["label"], "原图画风")
+        self.assertEqual(preset["character"], "")
+
+    def test_reference_prompt_drops_txt2img_staging(self):
+        character = Character(
+            id="c0001",
+            seq=1,
+            name="莉娜",
+            face="脸型偏窄，眉眼温和",
+            hair="深棕色长发",
+            body="身高178cm，身形偏瘦",
+            outfit_top="白色女仆装",
+            style_key="gag3d",
+        )
+        prompt = self.episodes._character_reference_prompt(
+            character, "gag3d", reference_count=2
+        )
+        self.assertIn("参考图（2 张）", prompt)
+        self.assertIn("脸型偏窄", prompt)
+        self.assertIn("身高178cm", prompt)
+        self.assertIn("白色女仆装", prompt)
+        self.assertNotIn("半身像", prompt)
+        self.assertNotIn("中性灰背景", prompt)
+        self.assertNotIn("柔和棚拍光", prompt)
+        self.assertNotIn("人体比例", prompt)
+        self.assertIn("保持参考图的脸型", prompt)
+
+        original = self.episodes._character_reference_prompt(
+            character, "original", reference_count=1
+        )
+        self.assertIn("完全跟随参考图", original)
+        self.assertNotIn("3D 国漫", original)
+        self.assertNotIn("反向约束", original)
 
     def test_scene_prompt_carries_style_and_negative(self):
         episode = {"settings": {"styleKey": "ink"}, "visualStyle": style_visual("ink"), "cast": []}
