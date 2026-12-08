@@ -13,6 +13,28 @@ the scene card is also fed to keyframes as the space reference, the mismatch
 spreads into every shot.  The anchor states the medium first ("这是动画的一帧，
 不是实拍影像"); keep it short and punctuation-free enough to survive the 80-char
 clip in lean scene prompts.
+
+「一个部位只有一个主人」（2026-12-03）。  同一张人物卡会被四段文字围住：人物卡
+自己的外观、本文件的画风段、pipeline 的固定尾句、lab 的渲染参数。  只要两段文字
+描述同一格（眼睛大小、鼻梁、下颌、腮红、皮肤纹理、背景、光、画幅），模型不会挑
+一个听，它会取中间值 —— 实测里少女档在「娃娃」和「实拍」之间来回漂，就是卡上的
+「眼睛大小标准、鼻梁高挺、下颌线柔和」和画风段里的「眼睛大而圆长、鼻子极小、下巴
+尖而干净」在对撞（i0297–i0319）。
+
+所以本文件的画风段只允许写三样东西：
+
+1. **媒材**：模型据此选渲染管线（高级CG渲染 / 2.5D 半写实 / 赛璐璐 / 水墨…）。
+   i0315 零画风词 = 实拍照片；只加「高级CG渲染」就变成 CG 人像 —— 定画风的是这一格。
+2. **质感**：皮肤、发丝、布料（肤质细腻如瓷 / 发丝根根分明 / 接近实拍的布料）。
+3. **光**：光比与气质（浅景深、柔和轮廓光、低对比、体积光）。
+
+不允许写：五官、骨相、年龄、性别、发型、发色、服装、构图、画幅、背景、棚光。
+五官与骨相归人物卡，构图与背景归 CHARACTER_SHEET_TAIL（见下），一处只说一次。
+**唯一的例外是「比例」这一层**：2.5D 半写实需要一句「二次元五官比例」当媒材锚，
+删掉它整档会掉回实拍（i0320）；但它只能是一句概括，不能逐项规定眼睛多大、鼻子多小
+（那是 rev 7 的写法，和人物卡逐条对撞）。
+`negative` 只写媒材的反面，且不写正向里已经需要的部位词（曾在 semi 的正向写
+「上睫毛成束」、lab 的反向写「长睫毛」，等于同一条提示词自己打自己）。
 """
 
 from __future__ import annotations
@@ -31,13 +53,75 @@ STYLE_REVISIONS: dict[str, int] = {
     # 绝世魔女竟是个纯爷们》的 2.5D 漫剧半写实。旧定妆（revision 5）自动待重做。
     # 7 = 同日晚：6 版被写成了扁平 2D 插画（半厚涂/笔触那些词被模型当成了插画简报），
     # 换成「动漫五官 + 电影级半写实光照 + 极细发丝」的配方，6 版的图一并作废。
-    "semi": 7,
+    # 8 = 2026-12-03：画风段只留媒材/质感/光；rev 7 的「眼睛大而圆长、鼻子极小、
+    # 下巴尖」逐项清单换成一句「二次元五官比例」，构图与背景交还固定尾句。
+    # （清单与人物卡逐项对撞，模型取中间值；但整条比例锚不能删，删了会掉回实拍，
+    #   见 i0320 与 i0321/i0322 的对照。）
+    "semi": 8,
+    # cgcine 在此之前五件套全空（只出图、不带画风词），2026-12-03 按实测配方补齐，
+    # 空配方时期出的图不存在「同款」，因此从 1 起算。
+    "cgcine": 1,
 }
 
 
 def style_revision(value: Any = "") -> int:
     key = normalize_style_key(value)
+    if key in EXTRA_PRESETS:
+        return int(EXTRA_PRESETS[key].get("revision") or 1)
     return int(STYLE_REVISIONS.get(key, 0))
+
+
+# 从素材包导入的画风预设（vault/styles/extra_styles.json）。
+# 内置预设是手工调过的，这里只做「追加」，同名不会覆盖内置。
+EXTRA_PRESETS: dict[str, dict[str, Any]] = {}
+
+
+def _extra_entry(preset: dict[str, Any]) -> dict[str, Any]:
+    """把导入的预设补成与内置同构的字典。"""
+    entry = dict(preset)
+    entry.setdefault("visual", "")
+    entry.setdefault("character", "")
+    entry.setdefault("scene", "")
+    entry.setdefault("anchor", "")
+    entry.setdefault("negative", "")
+    entry.setdefault("note", "")
+    entry.setdefault("palette", [])
+    entry.setdefault("revision", 1)
+    return entry
+
+
+def register_extra_presets(presets: list[dict[str, Any]], *, source: str = "") -> int:
+    """登记一批外部预设，返回实际新增的数量（内置同名会被跳过）。"""
+    added = 0
+    for preset in presets:
+        if not isinstance(preset, dict):
+            continue
+        key = str(preset.get("key") or "").strip()
+        label = str(preset.get("label") or "").strip()
+        if not key or not label or key in STYLE_PRESETS or key in EXTRA_PRESETS:
+            continue
+        entry = _extra_entry(preset)
+        entry["source"] = source or str(preset.get("pack") or "")
+        EXTRA_PRESETS[key] = entry
+        added += 1
+    return added
+
+
+def load_user_styles(config: Any) -> int:
+    """读 vault/styles/extra_styles.json 并登记；坏文件不影响内置预设。"""
+    try:
+        import json
+        from pathlib import Path
+
+        path = Path(config.vault_dir) / "styles" / "extra_styles.json"
+        if not path.exists():
+            return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+        presets = data.get("presets") if isinstance(data.get("presets"), list) else []
+        return register_extra_presets(presets)
+    except Exception:  # noqa: BLE001 - 预设加载失败不该拖垮服务
+        return 0
+
 
 STYLE_PRESETS: dict[str, dict[str, Any]] = {
     # semi 是历史槽位 id：2026-11-28 之前它是「2.5D 半写实（3D 国漫高模）」，
@@ -47,33 +131,22 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "semi": {
         "label": "2.5D 漫剧半写实",
         "visual": (
-            "电影镜头下的 2.5D 半写实动漫角色（AI 漫剧成片）：二次元五官比例——"
-            "眼睛大而圆长、虹膜大而亮、层次与高光清楚、上睫毛成束；"
-            "鼻子极小、只留鼻梁一点高光；嘴小、唇形简化；脸颊平、下巴尖而干净；"
-            "皮肤瓷白通透、柔光、无毛孔无油光、薄腮红；"
-            "头发是极细发丝、边缘柔、带顺光光泽与轻微透光；"
-            "服装是接近实拍的布料与呢料，褶皱柔和；"
-            "环境半写实，浅景深与散景、柔和暖光加轮廓光、低对比、轻微空气雾；"
-            "画面像电影镜头拍出来的动画，不是实拍，也不是扁平插画"
+            "2.5D 半写实的电影级 CG 渲染，二次元五官比例，"
+            "肤质细腻如瓷、无毛孔，发丝根根分明且带柔光，衣料接近实拍；"
+            "浅景深与柔和轮廓光、低对比、轻微空气雾"
         ),
         "character": (
-            "电影镜头下的 2.5D 半写实角色设定图（AI 漫剧成片画风）："
-            "二次元五官比例——眼睛大而圆长、虹膜大而亮、高光与上睫毛清楚；"
-            "鼻子极小、只留鼻梁一点高光；嘴小、唇形简化；脸颊平、下巴尖而干净；"
-            "皮肤瓷白通透、柔光、无毛孔无油光、薄腮红；"
-            "头发是极细发丝、边缘柔、带顺光光泽；五官、发色与发型严格按人物卡；"
-            "服装是接近实拍的布料与呢料；"
-            "柔和暖棚光加轮廓光，干净浅灰或奶油背景；"
-            "半身像（腰部以上），不要全身和鞋子；画面是动画角色设定，不是实拍"
+            "2.5D 半写实的电影级 CG 渲染，二次元五官比例；"
+            "肤质细腻如瓷、无毛孔，发丝根根分明且带柔光，衣料接近实拍；"
+            "五官形状、骨相、发色、发型与服装按人物卡"
         ),
         "scene": (
-            "电影感的 2.5D 半写实场景（AI 漫剧成片背景）：接近实拍的建筑与陈设材质，"
-            "浅景深与散景、柔和暖光加轮廓光、低对比、轻微空气雾；"
-            "画面是动画的一帧，不是扁平插画，也不是写实概念图"
+            "场景：接近实拍的建筑与陈设材质，"
+            "浅景深与散景、柔和轮廓光、低对比、轻微空气雾"
         ),
         "anchor": "2.5D 半写实漫剧的电影感画面，不是实拍，也不是二维插画",
         "negative": (
-            "写实真人五官，欧式大鼻，写实人脸，真人照片，实拍，真实毛孔，皮肤纹理，油光，"
+            "真人照片，实拍，真实毛孔，皮肤纹理，油光，"
             "2D 平涂，赛璐璐，粗线稿，插画风，色块头发，厚涂笔触，"
             "手办，盲盒，BJD 娃娃，塑料皮肤，玩具感，Q 版，二头身，夸张大头，"
             "高饱和糖果色，过曝，HDR，水印，文字，画风漂移"
@@ -81,17 +154,21 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
         "palette": ["#f2e6d8", "#8e2f3a", "#232a3f", "#c8a04b"],
         "note": (
             "对标本剧《瞒不住了，绝世魔女竟是个纯爷们》（AI 漫剧，2026-11 首播）。"
-            "2026-11-28 两版对比的结论：写「半厚涂 / 笔触 / 手绘感」会被理解成扁平 2D 插画"
-            "（i0175 就是那样翻车的）；写「电影镜头 + 半写实材质 + 浅景深」才是原作的味道"
-            "（小样 i0177 最贴）。要抓的是四件事：①动漫五官比例（大眼、极小鼻、小嘴、尖下巴）"
-            "②瓷白柔光肌 + 极细发丝 ③暖光轮廓光 + 低对比 + 散景 ④立体感，不是平涂色块。"
+            "rev 8（2026-12-03）把「眼睛大而圆长 / 鼻子极小 / 下巴尖而干净 / 薄腮红」"
+            "逐项清单换成一句话的「二次元五官比例」：清单里那六项与人物卡上的"
+            "「眼睛大小标准 / 鼻梁高挺 / 下颌线柔和」逐项对撞，模型只能取中间值；"
+            "而整条锚不能删——i0320（删掉比例句）直接掉回实拍照片，i0321/i0322"
+            "（加回一句「二次元五官比例」）才是 2.5D。"
+            "另：i0315–i0319 的同人同题对照显示，定媒材的是「高级CG渲染 / 2.5D 半写实」"
+            "这类词，不是五官清单。所以现在这一段只负责三件事：①2.5D 半写实这个媒材"
+            "②瓷肌与极细发丝 ③浅景深轮廓光；脸长什么样归人物卡。"
         ),
     },
     "guoman": {
         "label": "国漫半厚涂",
-        "visual": "国漫半厚涂动画风，干净线稿与半厚涂上色，低饱和国风配色，光影通透，人物五官统一，表演克制",
-        "character": "国漫半厚涂角色设定图，清晰线稿，半厚涂上色，皮肤有柔和渐变与高光，服饰有布料与笔触质感，统一面部特征与发型",
-        "scene": "国漫半厚涂动画质感，干净线稿与半厚涂光影，画面层次分明，动作连贯，角色画风统一",
+        "visual": "国漫半厚涂动画风，干净线稿与半厚涂上色，低饱和国风配色，光影通透",
+        "character": "国漫半厚涂，清晰线稿，半厚涂上色，皮肤有柔和渐变与高光，服饰有布料与笔触质感；五官、骨相、发色、发型与服装一律按人物卡",
+        "scene": "国漫半厚涂动画质感，干净线稿与半厚涂光影，画面层次分明",
         "anchor": "国漫动画的一帧，不是实拍影像",
         "negative": "照片写实，真人皮肤纹理，写实摄影，3D 渲染，美式厚涂，五官变形，画风漂移",
         "palette": ["#1b2238", "#e4573f", "#f1d5a8", "#7f93b8"],
@@ -100,7 +177,7 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "cel": {
         "label": "日漫赛璐璐",
         "visual": "日系赛璐璐动画风，细线勾边，平涂上色与两层阴影，明亮通透，色调清爽",
-        "character": "日系赛璐璐角色设定图，细线勾边，平涂加两层阴影，发丝分组清晰，眼睛高光明确，统一面部特征与发型",
+        "character": "日系赛璐璐，细线勾边，平涂加两层阴影，发丝分组清晰；五官、骨相、发色、发型与服装一律按人物卡",
         "scene": "日系赛璐璐动画质感，细线勾边，平涂阴影，色彩明快，动作利落",
         "anchor": "日系动画的一帧，不是实拍影像",
         "negative": "厚涂，照片写实，3D 渲染，笔触粗粝，阴影过脏，五官比例漂移",
@@ -109,8 +186,8 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "korean": {
         "label": "韩漫厚涂",
-        "visual": "韩漫厚涂，柔和体积光影，精致五官，都市清冷配色，质感细腻",
-        "character": "韩漫厚涂角色设定图，柔和体积光影，精致五官与皮肤高光，发丝有层次，服装质感细腻",
+        "visual": "韩漫厚涂，柔和体积光影，都市清冷配色，质感细腻",
+        "character": "韩漫厚涂，柔和体积光影，皮肤高光有层次，发丝分层；五官、骨相、发色、发型与服装一律按人物卡",
         "scene": "韩漫厚涂动画质感，柔和体积光，都市冷调，人物轮廓干净",
         "anchor": "韩漫画面的一帧，不是实拍影像",
         "negative": "平涂赛璐璐，照片写实，3D 渲染，过度磨皮，五官扭曲",
@@ -120,27 +197,20 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "gag3d": {
         "label": "3D 国漫喜剧",
         "visual": (
-            "3D 国漫三渲二喜剧（AI 漫剧成片）：次世代建模的立体人物，动漫式五官——"
-            "眼睛大而亮、鼻子极小、嘴型清楚；皮肤干净通透、保留少量质感；"
-            "头发成组、有顺光光泽；服装有真实布料与硬表面细节；"
-            "电影感体积光、冷蓝霓虹的环境色、浅景深；"
-            "允许在同一画面里叠加扁平的 2D 卡通喜剧符号（纯白圆洞眼、O 型嘴、汗滴、"
-            "黑线、「？！」、方块头）——这些符号是贴在 3D 画面上的第二层，不是整帧平涂；"
-            "画面是 3D 动画的一帧，不是实拍"
+            "3D 国漫三渲二（卡通渲染）：次世代建模的立体人物，皮肤干净通透、保留少量质感，"
+            "头发成组、有顺光光泽，服装有真实布料与硬表面细节；"
+            "电影感体积光、冷蓝霓虹的环境色、浅景深"
         ),
         "character": (
-            "3D 国漫三渲二喜剧角色设定图：半身像，次世代模型质感与卡通渲染描边，"
-            "动漫式五官——大眼、小鼻、小嘴；五官、发色与发型严格按人物卡；"
+            "3D 国漫三渲二，次世代模型质感与卡通渲染描边，"
             "皮肤干净通透，服装有布料与硬表面细节；"
-            "柔和棚光加轮廓光，干净中性灰或奶油背景；"
-            "画面是 3D 动画角色设定，不是实拍"
+            "五官、骨相、发色、发型与服装一律按人物卡"
         ),
         "scene": (
-            "3D 国漫喜剧场景：电影感 3D 渲染的空间与陈设，冷蓝霓虹或暖金逆光，"
-            "浅景深与体积光；同一画面允许出现 Q 版路人与 2D 漫画符号作点缀，"
-            "但主画面必须仍是 3D 渲染"
+            "3D 国漫三渲二场景：电影感 3D 渲染的空间与陈设，"
+            "冷蓝霓虹或暖金逆光，浅景深与体积光"
         ),
-        "anchor": "3D 国漫动画的一帧，允许叠 2D 卡通喜剧符号，不是实拍，也不是整帧平涂",
+        "anchor": "3D 国漫动画的一帧，不是实拍，也不是整帧平涂",
         "negative": (
             "实拍真人，真人照片，真实毛孔，纪录片质感，整帧 2D 平涂，赛璐璐整帧，"
             "低模，塑料手办感，盲盒感，恐怖谷，五官崩坏，血污与写实伤口，"
@@ -156,13 +226,15 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
             "选中画风不会自动开梗；开了能力，pipeline 才会启用 gag 层的喜剧条款（放开夸张表演），"
             "场景文本里认出「变小/方块头/白眼」等关键词就自动生成变形提示词，"
             "详见 darkroom/gag.py 与 docs/COMEDY.md。"
+            "2026-12-03（rev 8）：画风段不再自带「允许叠 2D 卡通符号」——那句话只在开梗时由 gag.py 追加，"
+            "否则关着梗的剧也会被要求画方块头。"
         ),
     },
     "cg3d": {
         "label": "3D 国漫三渲二",
-        "visual": "3D 国漫三渲二，次世代建模与卡通渲染，材质细节丰富，光影电影化，动作流畅",
-        "character": "3D 国漫三渲二角色设定图，次世代模型质感，卡通渲染描边，布料与金属细节，统一面部结构",
-        "scene": "3D 国漫三渲二动画质感，卡通渲染描边，体积光与景深，动作连贯",
+        "visual": "3D 国漫三渲二，次世代建模与卡通渲染，材质细节丰富，光影电影化",
+        "character": "3D 国漫三渲二，次世代模型质感与卡通渲染描边，布料与金属细节；五官、骨相、发色、发型与服装一律按人物卡",
+        "scene": "3D 国漫三渲二动画质感，卡通渲染描边，体积光与景深",
         "anchor": "3D 国漫动画的一帧，不是实拍影像",
         "negative": "纯 2D 平涂，照片写实，低模，塑料质感，面部崩坏",
         "palette": ["#101820", "#d4af37", "#7f8c8d", "#c0392b"],
@@ -171,8 +243,8 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "ink": {
         "label": "水墨国风",
         "visual": "水墨国风，宣纸质感与墨色晕染，留白构图，青绿与赭石点缀，意境优先",
-        "character": "国风工笔人物设定图，墨线勾勒，淡彩晕染，衣纹有笔意，面部清雅，统一五官与发式",
-        "scene": "水墨动画质感，宣纸纹理，墨色晕染与留白，烟云雾气，镜头缓慢",
+        "character": "国风工笔，墨线勾勒，淡彩晕染，衣纹有笔意；五官、骨相、发色、发型与服装一律按人物卡",
+        "scene": "水墨动画质感，宣纸纹理，墨色晕染与留白，烟云雾气",
         "anchor": "水墨动画的一帧，不是实拍影像",
         "negative": "照片写实，厚涂，3D 渲染，高饱和大色块，线稿脏乱",
         "palette": ["#f2efe6", "#2c3e50", "#4a6b5d", "#a67c52"],
@@ -181,7 +253,7 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     "retro": {
         "label": "复古连环画",
         "visual": "八十年代连环画风，钢笔线描与淡彩，纸张泛黄，构图讲究，人物造型质朴",
-        "character": "复古连环画角色设定图，钢笔线描，淡彩平涂，纸张质感，五官朴素有年代感",
+        "character": "复古连环画，钢笔线描，淡彩平涂，纸张质感；五官、骨相、发色、发型与服装一律按人物卡",
         "scene": "复古连环画动画质感，线描与淡彩，纸纹颗粒，色调偏暖旧",
         "anchor": "连环画的一帧，不是实拍影像",
         "negative": "现代赛璐璐，照片写实，3D 渲染，荧光色，过度锐化",
@@ -190,9 +262,9 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "chibi": {
         "label": "Q 版沙雕",
-        "visual": "Q 版沙雕动画风，二头身比例，圆润线条，表情夸张，色块明快",
-        "character": "Q 版角色设定图，二头身，圆润线条，简化五官，表情包式夸张，统一配色",
-        "scene": "Q 版动画质感，二头身角色，圆润线条，明快色块，动作夸张",
+        "visual": "Q 版沙雕动画风，二头身比例，圆润线条，色块明快",
+        "character": "Q 版，二头身，圆润线条，简化五官，明快配色",
+        "scene": "Q 版动画质感，二头身角色，圆润线条，明快色块",
         "anchor": "Q 版动画的一帧，不是实拍影像",
         "negative": "写实比例，照片写实，3D 渲染，阴郁色调，五官复杂",
         "palette": ["#fff4d6", "#ff9f68", "#6ec6ff", "#3d3d3d"],
@@ -200,21 +272,21 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "realistic": {
         "label": "写实电影感",
-        "visual": "写实电影感，自然皮肤纹理，浅景深，胶片颗粒，克制表演",
-        "character": "写实角色设定图，自然皮肤纹理与毛孔，柔和棚拍光，统一面部特征与发型",
-        "scene": "电影级写实质感，自然光影，浅景深，胶片颗粒，动作自然",
+        "visual": "写实电影感，自然皮肤纹理，浅景深，胶片颗粒",
+        "character": "写实电影感，自然皮肤纹理与毛孔，真实肤色层次；五官、骨相、发色、发型与服装一律按人物卡",
+        "scene": "电影级写实质感，自然光影，浅景深，胶片颗粒",
         "negative": "卡通，赛璐璐，厚涂，3D 渲染，塑料皮肤，五官失真",
         "palette": ["#1c1c1c", "#8d7b68", "#d9cbb3", "#4b5d67"],
         "note": "AI 短剧常用；漫剧里容易撞脸、恐怖谷。",
     },
     "photo": {
         "label": "真人写真",
-        "visual": "真人感写真风，真实光影与肤色层次，侧逆光，干净背景，克制表演",
+        "visual": "真人感写真风，真实光影与肤色层次，侧逆光，浅景深",
         "character": (
-            "真人感写真类角色设定图，半身像，皮肤干净细腻保留真实肤色层次与质感，"
-            "侧逆光发丝透光，柔和棚拍补光，统一面部特征与发型"
+            "真人感写真，皮肤干净细腻，保留真实肤色层次与质感，"
+            "侧逆光发丝透光；五官、骨相、发色、发型与服装一律按人物卡"
         ),
-        "scene": "真人感写真质感，真实光影层次，侧逆光，干净背景，浅景深，动作自然",
+        "scene": "真人感写真质感，真实光影层次，侧逆光，浅景深",
         "negative": (
             "2D 平涂，赛璐璐，卡通，Q 版，盲盒感，手办感，中等建模，低模，塑料皮肤，硅胶感，"
             "国产 3D 动画角色，放大眼睛，锥子脸，削尖下巴，整容感，网红脸，水印，文字"
@@ -227,18 +299,26 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
     },
     "cgcine": {
         "label": "CG 电影感",
-        # 2026-11-28：用户要求保留这个选项、但把画风提示词清空，等新配方再补。
-        # 空串是合法状态——pipeline 里各拼装点都要跳过空片段，别把「画风：。」「反向约束：。」写进提示词。
-        "visual": "",
-        "character": "",
-        "scene": "",
-        "anchor": "",
-        "negative": "",
+        # 2026-11-28 曾按要求清空待补；2026-12-03 用实测配方补齐（见 note）。
+        "visual": (
+            "高级CG渲染，极繁主义的美术密度，梦幻且神秘；"
+            "肤质细腻如瓷，发丝根根分明且带有迷人光泽；8K 超高清，大师级光影刻画"
+        ),
+        "character": (
+            "高级CG渲染，肤质细腻如瓷，发丝根根分明且带有迷人光泽，"
+            "8K 超高清，大师级光影；五官、骨相、发色、发型与服装一律按人物卡"
+        ),
+        "scene": "极繁主义的美术密度，梦幻且神秘；8K 超高清，大师级光影刻画",
+        "anchor": "高级CG渲染的一帧，不是实拍",
+        "negative": "实拍照片，真人皮肤纹理，塑料手办感，2D 平涂，赛璐璐，低模，水印，文字，画风漂移",
         "palette": ["#e8c9a0", "#b0703c", "#3a2a1c", "#f2e6d6"],
         "note": (
-            "画风提示词已清空待补（2026-11-28 用户要求）：选中时只出图、不带任何画风词。"
-            "补齐时填 visual / character / scene / anchor / negative 五件套，"
-            "并 bump STYLE_REVISIONS，让旧图自动标成待重做。"
+            "配方来自用户给的稳定样张（2026-11 的「18岁少女·异域服饰」那条），"
+            "并由 i0315–i0319 的消融实验确认分工：同一段人物内容，零画风词出的是实拍照片；"
+            "只加「高级CG渲染」就回到 CG 人像；只加「肤质细腻如瓷、发丝根根分明」"
+            "只是柔光写真，拉不出 CG —— 所以媒材词是闸，质感词是皮。"
+            "「极繁主义 / 梦幻且神秘」是美术取向；哪部剧不想要这么满的装饰密度，"
+            "把这两句挪到项目风格（style_bible.promptSuffix）里，画风档本身可以不动。"
         ),
     },
     # 图生图专用：没有自己的提示词，画风完全交给参考图。它不能出现在
@@ -261,7 +341,7 @@ STYLE_PRESETS: dict[str, dict[str, Any]] = {
 
 
 def style_options() -> list[dict[str, Any]]:
-    return [
+    options = [
         {
             "key": key,
             "label": preset["label"],
@@ -272,10 +352,27 @@ def style_options() -> list[dict[str, Any]]:
             "negative": preset["negative"],
             "note": preset.get("note", ""),
             "palette": preset.get("palette", []),
+            "source": "",
         }
         for key, preset in STYLE_PRESETS.items()
         if not preset.get("hidden")
     ]
+    options.extend(
+        {
+            "key": key,
+            "label": preset["label"],
+            "visual": preset["visual"],
+            "character": preset["character"],
+            "scene": preset.get("scene", ""),
+            "anchor": preset.get("anchor", ""),
+            "negative": preset["negative"],
+            "note": preset.get("note", ""),
+            "palette": preset.get("palette", []),
+            "source": preset.get("source", ""),
+        }
+        for key, preset in EXTRA_PRESETS.items()
+    )
+    return options
 
 
 def img2img_style_options() -> list[dict[str, Any]]:
@@ -296,9 +393,9 @@ def normalize_style_key(value: Any) -> str:
     text = str(value or "").strip()
     if not text:
         return DEFAULT_STYLE_KEY
-    if text in STYLE_PRESETS:
+    if text in STYLE_PRESETS or text in EXTRA_PRESETS:
         return text
-    for key, preset in STYLE_PRESETS.items():
+    for key, preset in {**STYLE_PRESETS, **EXTRA_PRESETS}.items():
         if text == preset["label"]:
             return key
     return infer_style_key(text)
@@ -310,7 +407,7 @@ def infer_style_key(text: Any) -> str:
     rules = (
         ("gag3d", ("3D 国漫喜剧", "沙雕 3D", "3D 喜剧", "救世小队", "肘击")),
         ("semi", ("2.5D", "2.5d", "半写实", "拟真", "真人比例")),
-        ("cgcine", ("CG 电影感", "CG 角色", "3D CG", "PBR")),
+        ("cgcine", ("CG 电影感", "高级CG", "CG 渲染", "CG 角色", "3D CG", "PBR")),
         ("photo", ("写真",)),
         ("realistic", ("写实", "真人", "摄影", "电影感", "胶片")),
         ("cel", ("赛璐璐", "日漫", "日系", "漫画风", "anime")),
@@ -329,7 +426,7 @@ def infer_style_key(text: Any) -> str:
 
 def resolve_style(value: Any = "") -> dict[str, Any]:
     key = normalize_style_key(value)
-    preset = dict(STYLE_PRESETS[key])
+    preset = dict(EXTRA_PRESETS.get(key) or STYLE_PRESETS[key])
     preset["key"] = key
     return preset
 
@@ -397,6 +494,7 @@ STYLE_WORD_MARKERS: tuple[str, ...] = tuple(
             "3D 喜剧",
             "2.5D",
             "2.5d",
+            "写实电影感皮肤质感",
             "写实电影感",
             "写实电影",
             "写实风格",
@@ -448,6 +546,7 @@ STYLE_WORD_MARKERS: tuple[str, ...] = tuple(
             "线稿",
             "平涂",
             "磨皮",
+            "皮肤质感",
             "塑料感",
             "电影感",
             "画风",
@@ -512,6 +611,47 @@ _COMPOSITION_PHRASES = (
 
 # 共享的人体比例约束。半身像与全身像共用一套「不要大头」的硬约束：
 # 没有这句话时，Seedream 对 2.5D 少女的默认输出会头大肩窄（2026-11-29 实测）。
+#
+# 人物定妆图的固定尾句：画幅、背景、棚光、去水印只在这一处说一次。
+# 2026-12-03 之前 pipeline / http_api / web 各写一份，三份还不一样
+# （「三分之四侧身」「干净的中性灰背景」「电影级角色设定图」），
+# 于是同一条提示词里出现三个背景、两次「半身像」。改这里，三处一起改。
+CHARACTER_SHEET_TAIL = (
+    "半身像（腰部以上），不要全身和鞋子；干净中性灰背景，柔和棚拍光，"
+    "统一面部特征与发型，无文字、无水印。"
+)
+
+# 表情与脸朝向是「这一张怎么拍」，不是「这个人长什么样」。
+# 参数工坊把它们写进了卡片的 `face`（表情/脸朝向两个滑块），于是分镜和关键帧的
+# 「角色视觉锁定」里会带上一句「表情平静，嘴角自然不笑，正面，头部正对镜头」，
+# 和镜头自己的「回头看向门口」「收着演」直接顶牛。动作提示词在拼 cast 行时用这个
+# 函数剥掉它们；定妆图不剥（那张确实要正面、要中性表情）。
+_ACTION_POSE_PHRASES: tuple[str, ...] = (
+    "表情平静，嘴角自然不笑",
+    "嘴角自然不笑",
+    "嘴角微微上扬，浅笑",
+    "表情冷淡，嘴唇放松",
+    "轻微惊讶，眼睛睁大",
+    "正面，头部正对镜头",
+    "头部正对镜头",
+    "四分之三侧脸",
+    "头部微侧，眼睛看镜头",
+    "表情平静",
+)
+
+
+def strip_pose(text: Any) -> str:
+    """Drop staging instructions (expression / facing) from an action prompt's cast line."""
+    value = str(text or "")
+    if not value:
+        return ""
+    for phrase in _ACTION_POSE_PHRASES:
+        value = value.replace(phrase, "")
+    value = re.sub(r"[；;，,]{2,}", "，", value)
+    value = re.sub(r"[，,]\s*。", "。", value)
+    value = re.sub(r"^[\s；;，,。]+", "", value)
+    value = re.sub(r"[\s；;，,]+$", "", value)
+    return value.strip()
 PROPORTION_HALF = (
     "人体比例：即使是半身像，也保持正常头肩比——肩宽约为头宽的 2 倍，"
     "头部（含头发）占画面高度不超过 1/3；不要放大头部、不要缩窄肩膀或缩短脖颈。"

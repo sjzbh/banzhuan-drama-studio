@@ -9,6 +9,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -225,7 +226,15 @@ class FakeArkHandler(BaseHTTPRequestHandler):
             global LAST_CHAT_REQUEST
             LAST_CHAT_REQUEST = body
             text = json.dumps(body.get("messages", []), ensure_ascii=False)
-            if "SCRIPTIFY_V1" in text:
+            if "NARRATION_V1" in text:
+                # 分诊按原文句子编号回；把 prompt 里的 S12 这类编号抠出来
+                indexes = sorted({int(match) for match in re.findall(r"S(\d+):", text)})
+                payload = {
+                    "lines": [
+                        {"s": sid, "kind": "visual", "note": "测试：拍成画面"} for sid in indexes
+                    ]
+                }
+            elif "SCRIPTIFY_V1" in text:
                 payload = SCRIPTIFY_RESPONSE
             elif "SOURCE_SCAN_V1" in text:
                 payload = SOURCE_SCAN_RESPONSE
@@ -579,6 +588,8 @@ class TestBanzhuanStudio(unittest.TestCase):
         self.assertEqual(generated_payload["count"], 1)
         self.assertEqual(generated_payload["character"]["imageCount"], images_before + 1)
         self.assertTrue(generated_payload["images"][0]["id"] in generated_payload["character"]["imageIds"])
+        # 手改/前端拼的提示词也要补齐年龄与性别守卫（服务端唯一 owner，2026-12-03）
+        self.assertIn("年龄与体型按卡片", generated_payload["prompt"])
         reference_generated = requests.post(
             f"{self.base}/api/generate/image",
             json={
@@ -856,6 +867,23 @@ class TestBanzhuanStudio(unittest.TestCase):
         self.assertIn("image", LAST_IMAGE_REQUEST)
         self.assertTrue(LAST_IMAGE_REQUEST["image"][0].startswith("data:image/"))
         self.assertEqual(len(LAST_IMAGE_REQUEST["image"]), 1)
+
+    def test_11a_narration_triage_endpoint(self):
+        episodes = requests.get(f"{self.base}/api/episodes", timeout=10).json()["episodes"]
+        episode = requests.get(f"{self.base}/api/episodes/{episodes[0]['id']}", timeout=10).json()["episode"]
+        beat = episode["beats"][0]
+        response = requests.post(
+            f"{self.base}/api/episodes/{episode['id']}/beats/{beat['index']}/triage",
+            json={},
+            timeout=30,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()["episode"]
+        updated = next(item for item in result["beats"] if item["index"] == beat["index"])
+        narration = updated["narration"]
+        self.assertTrue(narration["lines"], "分诊应该落到 beat.narration")
+        self.assertEqual(sum(narration["counts"].values()), len(narration["lines"]))
+        self.assertIn(narration["lines"][0]["kind"], {"visual", "dialogue", "text", "voiceover", "cut"})
 
     def test_11_scriptify_preserves_visual_prompt(self):
         episodes = requests.get(f"{self.base}/api/episodes", timeout=10).json()["episodes"]

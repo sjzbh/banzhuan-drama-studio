@@ -78,6 +78,7 @@ LOOK_PROMPT = """看这张角色图，只提取画面主体人物**可见的外�
 
 只输出一个 JSON：
 {
+  "people": "人群：只能从 男童/女童/少年/少女/女性青年/男性青年/女性中年/男性中年/女性老人/男性老人 里选一个",
   "face": "脸型/五官/肤色/年龄感，例如：窄长脸，单眼皮细长眼，鼻梁高，冷白皮，二十岁上下",
   "hair": "发色/长度/发型/发饰，例如：黑色长发，低马尾，银色发夹",
   "body": "身高/体型/体态，例如：身形偏瘦，肩窄，站姿直",
@@ -92,6 +93,7 @@ LOOK_PROMPT = """看这张角色图，只提取画面主体人物**可见的外�
 如果画面里有多个人，只描述最靠前/最大的那个主体。"""
 
 LOOK_FIELDS = (
+    "people",
     "face",
     "hair",
     "body",
@@ -107,6 +109,17 @@ def _encode(path: Path, max_side: int = 512) -> str:
     from PIL import Image
 
     image = Image.open(path).convert("RGB")
+    image.thumbnail((max_side, max_side))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
+def _encode_bytes(data: bytes, max_side: int = 512) -> str:
+    """直接把 zip 里读出来的字节编码成 data URL，不落临时文件。"""
+    from PIL import Image
+
+    image = Image.open(io.BytesIO(data)).convert("RGB")
     image.thumbnail((max_side, max_side))
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=80)
@@ -249,6 +262,25 @@ class VisualAuditor:
         if not self.key:
             raise RuntimeError("没有配置 DeepSeek Key，无法解析参考图")
         encoded = _encode(path, max_side)
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            budget = 3000 if attempt == 0 else 4200
+            try:
+                content = self._chat(LOOK_PROMPT, encoded, budget)
+                if not content:
+                    last_error = RuntimeError("视觉模型返回空内容（推理占满 max_tokens）")
+                    continue
+                return normalize_look(_parse_json(content))
+            except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                last_error = exc
+        raise RuntimeError(f"解析参考图失败：{type(last_error).__name__}: {last_error}")
+
+
+    def describe_look_bytes(self, data: bytes, *, max_side: int = 1024, attempts: int = 2) -> dict[str, str]:
+        """同 describe_look，但输入是图片字节（素材包在 zip 里，先不解盘）。"""
+        if not self.key:
+            raise RuntimeError("没有配置 DeepSeek Key，无法解析参考图")
+        encoded = _encode_bytes(data, max_side)
         last_error: Exception | None = None
         for attempt in range(max(1, attempts)):
             budget = 3000 if attempt == 0 else 4200

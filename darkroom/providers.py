@@ -585,7 +585,36 @@ class DeepSeekClient:
                 status=401,
             )
 
+    # 推理型模型偶尔会吐出解析不了的 JSON（或空 content）。这是单次采样抖动，
+    # 不是配置问题：同一条请求重发一次基本就好。只对这两类错误补一次，
+    # 鉴权/额度/截断/连接超时一律不重试——重试它们只会让用户多等一遍。
+    RETRYABLE_OUTPUT_ERRORS = ("没有返回有效 JSON", "返回了空内容")
+
+    # 流式调用：只要上游还在出字，socket 就不会因为「连续 N 秒没有字节」被判超时。
+    # 非流式时 read() 要等整段生成完成，request_timeout 实际是「总时长上限」，长输出必被杀；
+    # 改成流式后它的含义变成「两次数据之间最多等多久」（空闲上限），单次生成可以跑很久。
+    STREAM_IDLE_TIMEOUT = 180
+
     def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        temperature: float = 0.3,
+        max_tokens: int = 5000,
+    ) -> dict[str, Any]:
+        for attempt in range(2):
+            try:
+                return self._chat_json_attempt(
+                    messages, model=model, temperature=temperature, max_tokens=max_tokens
+                )
+            except ProviderError as exc:
+                if attempt or not any(word in str(exc) for word in self.RETRYABLE_OUTPUT_ERRORS):
+                    raise
+                LOGGER.warning("DeepSeek 这次没吐合法 JSON（%s），自动重试一次", exc)
+        raise AssertionError("unreachable")
+
+    def _chat_json_attempt(
         self,
         messages: list[dict[str, str]],
         *,
@@ -599,7 +628,9 @@ class DeepSeekClient:
             "messages": messages,
             "temperature": temperature,
             "max_tokens": int(max_tokens),
-            "stream": False,
+            "stream": True,
+            # 末帧带 usage：截断判断（finish_reason=length）和成本统计都靠它
+            "stream_options": {"include_usage": True},
         }
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
@@ -609,13 +640,19 @@ class DeepSeekClient:
             headers={
                 "Authorization": f"Bearer {self.key}",
                 "Content-Type": "application/json",
-                "Accept": "application/json",
+                "Accept": "text/event-stream",
                 "User-Agent": "BanzhuanStudio/0.1",
             },
         )
+        idle = max(60, min(int(self.timeout), self.STREAM_IDLE_TIMEOUT))
         try:
-            with _urlopen(request, self.timeout, self.settings) as response:
-                raw = response.read()
+            with _urlopen(request, idle, self.settings) as response:
+                content_type = (response.headers.get("Content-Type") or "").lower()
+                if "text/event-stream" in content_type:
+                    content, finish_reason = _consume_sse(response)
+                else:
+                    # 个别代理会无视 stream 直接整包返回；这种回退照旧解析。
+                    content, finish_reason = _consume_completion(response.read())
         except urllib.error.HTTPError as exc:
             try:
                 upstream = exc.read().decode("utf-8", "replace")
@@ -625,24 +662,9 @@ class DeepSeekClient:
             raise ProviderError(_human_deepseek_error(exc.code, message), status=502) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
             raise ProviderError(f"连接 DeepSeek 失败：{exc}", status=502) from exc
-        try:
-            response = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ProviderError("DeepSeek 返回了无法解析的响应。", status=502) from exc
-        choices = response.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise ProviderError("DeepSeek 没有返回可用结果。", status=502, detail=json.dumps(response, ensure_ascii=False)[:400])
-        finish_reason = choices[0].get("finish_reason") if isinstance(choices[0], dict) else None
         if finish_reason == "length":
             raise ProviderError("DeepSeek 输出被截断：推理或 JSON 超出了 max_tokens。请重试，或缩短章节后再分析。", status=502)
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list):
-            content = "".join(
-                str(part.get("text", "")) if isinstance(part, dict) else str(part)
-                for part in content
-            )
-        if not isinstance(content, str) or not content.strip():
+        if not content.strip():
             raise ProviderError("DeepSeek 返回了空内容。", status=502)
         try:
             return _parse_json_object(content)
@@ -652,6 +674,65 @@ class DeepSeekClient:
                 status=502,
                 detail=str(exc)[:300],
             ) from exc
+
+
+def _consume_sse(response: Any) -> tuple[str, str | None]:
+    """读完一条 SSE 流，拼出正文与 finish_reason。
+
+    只取 ``delta.content``：``delta.reasoning_content`` 是模型的思考过程，
+    混进来会把 JSON 弄坏。usage（`stream_options.include_usage`）出现在
+    choices 为空的末帧里，这里不需要，忽略即可。
+    """
+    parts: list[str] = []
+    finish_reason: str | None = None
+    for raw in response:
+        line = (raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+        # 空行是 SSE 事件分隔，冒号开头是 keep-alive 注释
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        body = line[5:].strip()
+        if body == "[DONE]":
+            break
+        try:
+            frame = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        choices = frame.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        choice = choices[0]
+        delta = choice.get("delta")
+        if isinstance(delta, dict):
+            piece = delta.get("content")
+            if isinstance(piece, str):
+                parts.append(piece)
+            elif isinstance(piece, list):
+                parts.extend(str(item.get("text", "")) for item in piece if isinstance(item, dict))
+        if choice.get("finish_reason"):
+            finish_reason = str(choice["finish_reason"])
+    return "".join(parts), finish_reason
+
+
+def _consume_completion(raw: bytes) -> tuple[str, str | None]:
+    """非流式回退：把整包 chat/completions 响应拆成 (content, finish_reason)。"""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ProviderError("DeepSeek 返回了无法解析的响应。", status=502) from exc
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ProviderError(
+            "DeepSeek 没有返回可用结果。", status=502, detail=json.dumps(data, ensure_ascii=False)[:400]
+        )
+    choice = choices[0]
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in content
+        )
+    finish_reason = str(choice["finish_reason"]) if choice.get("finish_reason") else None
+    return (content if isinstance(content, str) else ""), finish_reason
 
 
 def _human_deepseek_error(code: int, upstream: str) -> str:
@@ -687,6 +768,7 @@ class ImageGenerationService:
         watermark: bool = False,
         character_id: str | None = None,
         reference_image_ids: list[str] | None = None,
+        reference_image_paths: list[Path] | None = None,
         title_suffix: str = "角色图",
         extra_tags: list[str] | None = None,
         style_key: str = "",
@@ -705,6 +787,11 @@ class ImageGenerationService:
                 if path.exists():
                     reference_paths.append(path)
                     reference_ids.append(image_id)
+        # 素材库里的外部图片（不在 vault/images 里）也可以直接当参考图。
+        for extra in reference_image_paths or []:
+            path = Path(extra)
+            if path.exists() and path not in reference_paths:
+                reference_paths.append(path)
         client = build_image_provider(self.config)
         source_name = str(getattr(client, "name", "seedream") or "seedream")
         source_label = "本地出图" if source_name == "comfyui" else "Seedream"

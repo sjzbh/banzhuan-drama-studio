@@ -1,0 +1,12 @@
+{
+  "out": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_2.5D人群_3s.mp4",
+  "preview": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_2.5D人群_3s_预览.png",
+  "duration": 3.0,
+  "fps": 30,
+  "size": [
+    1920,
+    1080
+  ],
+  "mode": "2.5D crowd transition: clean plates + real character sprites + push-in + match cut",
+  "note": "无火柴人；sprite 来自角色定妆图抠像；只用 4% 缓推，避免透视变形。"
+}

@@ -90,6 +90,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceEngine": "fake",
     "voicePythons": {},
     "voiceTakes": 1,
+    # 常驻 worker：模型只加载一次，之后逐句走同一进程（CPU 上从 ~35s/句降到 ~15s/句）。
+    # 旧 worker 不认 --serve 时会自动退回「一句一进程」。
+    "voiceServer": True,
+    "voiceServerTimeout": 900,
 }
 
 ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS)
@@ -469,6 +473,8 @@ class Config:
             "voicePython": settings["voicePython"],
             "voicePythons": settings["voicePythons"],
             "voiceTakes": settings["voiceTakes"],
+            "voiceServer": bool(settings.get("voiceServer", True)),
+            "voiceServerTimeout": int(settings.get("voiceServerTimeout") or 900),
             "hasApiKey": bool(key),
             "keySource": source,
             "hasPlanKey": bool(plan_key),

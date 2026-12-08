@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -16,17 +17,31 @@ import shutil
 import subprocess
 import threading
 import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from . import tone as tone_layer
 from . import voice as voice_layer
+from . import speech as speech_layer
+from . import timing as timing_layer
+from . import frame_check
+from . import voice_style
+from .seed_audio import SeedAudioClient, extract_audio
+from . import composite as composite_layer
+from . import graphic as graphic_layer
 from .config import Config
+from .gallery import Gallery
+from .people import AGE_BAND_LABELS, AGE_BAND_WORDS, FEMALE_WORDS, MALE_WORDS, age_band_of, gender_of
 from .assets import AssetService
 from .bible import CharacterBibleService
 from .cost import CostService
+from . import director_styles as director_style_layer
+from . import shot_lod as shot_lod_layer
+from . import world_culture as world_culture_layer
 from .director import action_plan_for_beat, format_action_plan, format_rules, rules_for
+from .graphic import detect as detect_graphic_blocks
 from .gag import (
     ability_line as gag_ability_line,
     coerce_enabled,
@@ -56,12 +71,14 @@ from .staging import (
     validate_scene as validate_scene_staging,
 )
 from .styles import (
+    CHARACTER_SHEET_TAIL,
     DEFAULT_STYLE_KEY,
     PROPORTION_HALF,
     infer_style_key,
     normalize_style_key,
     resolve_style,
     strip_composition,
+    strip_pose,
     strip_style_words,
     style_character,
     style_conflict_words,
@@ -182,7 +199,247 @@ def _beat_brief(beat: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+NARRATION_KINDS = ("visual", "dialogue", "text", "graphic", "voiceover", "cut")
+NARRATION_LABELS = {
+    "visual": "画面",
+    "dialogue": "台词",
+    "text": "画面文字",
+    "voiceover": "旁白",
+    "cut": "可删",
+}
+
+# 混音末级（带配音时）：只剩限幅。
+# 响度归一在「对白轨」上做（voice.master_voice_track：压缩 + 限幅 + 静态增益到 -16 LUFS），
+# 这样混音阶段没有动态压/归一，BGM 的 ducking 才不会被抹平。
+MIX_MASTER_CHAIN = "alimiter=limit=0.891:level=false"
+
+
+def _beat_sentences(episode: dict[str, Any], beat: dict[str, Any], limit: int = 60) -> list[dict[str, Any]]:
+    """这一拍覆盖的原文句子（带序号）。叙述分诊只按这些序号输出，避免改写原文。"""
+    sentences = episode.get("sentences") if isinstance(episode.get("sentences"), list) else []
+    try:
+        start = int(beat.get("sentenceStart") or 0)
+        end = int(beat.get("sentenceEnd") or 0)
+    except (TypeError, ValueError):
+        start = end = 0
+    picked = [
+        item
+        for item in sentences
+        if isinstance(item, dict) and start <= int(item.get("index") or 0) <= end
+    ]
+    if not picked:
+        text = str(beat.get("sourceText") or "").strip()
+        parts = [part for part in re.split(r"(?<=[。！？!?])", text) if part.strip()] if text else []
+        picked = [{"index": index, "text": part.strip()} for index, part in enumerate(parts, start=1)]
+    return [
+        {"index": int(item.get("index") or 0), "text": str(item.get("text") or "").strip()}
+        for item in picked
+    ][:limit]
+
+
+def _normalize_narration(raw: dict[str, Any], sentences: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把模型的分诊结果对齐到真实句子：越界序号丢掉，kind 兜底成 visual。"""
+    known = {int(item["index"]): item["text"] for item in sentences}
+    lines: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    items = raw.get("lines") if isinstance(raw.get("lines"), list) else []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("s"))
+        except (TypeError, ValueError):
+            continue
+        text = known.get(index)
+        if not text or index in seen:
+            continue
+        seen.add(index)
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in NARRATION_KINDS:
+            kind = "visual"
+        entry = {
+            "s": index,
+            "text": str(text)[:120],
+            "kind": kind,
+            "note": str(item.get("note") or "").strip()[:120],
+        }
+        if kind == "graphic":
+            # 程序制图层要留下类型和字段，下游渲染器靠它选画法。
+            note = entry["note"]
+            guess = ""
+            for name in ("panel", "notice", "newspaper", "ledger", "letter", "sign", "scoreboard"):
+                if name in note.lower():
+                    guess = name
+                    break
+            entry["graphicType"] = str(item.get("graphicType") or guess or "panel").strip().lower()[:24]
+            fields = item.get("fields")
+            if isinstance(fields, list) and fields:
+                entry["fields"] = [
+                    [str(pair[0])[:24], str(pair[1])[:40]]
+                    for pair in fields
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                ][:16]
+        lines.append(entry)
+    lines.sort(key=lambda item: item["s"])
+    return lines
+
+
+def _cap_voiceover(lines: list[dict[str, Any]], limit: int = 1) -> list[dict[str, Any]]:
+    """门禁：超出预算的旁白句降级成画面，并留下降级理由。"""
+    kept = 0
+    capped: list[dict[str, Any]] = []
+    for item in lines:
+        if item.get("kind") == "voiceover":
+            if kept >= limit:
+                item = dict(item)
+                item["kind"] = "visual"
+                item["note"] = f"门禁降级：每拍最多 {limit} 句旁白。" + str(item.get("note") or "")
+            else:
+                kept += 1
+        capped.append(item)
+    return capped
+
+
+def _narration_counts(lines: list[dict[str, Any]]) -> dict[str, int]:
+    counts = {kind: 0 for kind in NARRATION_KINDS}
+    for item in lines:
+        kind = str(item.get("kind") or "")
+        if kind in counts:
+            counts[kind] += 1
+    return counts
+
+
+def _graphic_candidates(sentences: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """规则预判程序制图块：返回 (块列表, 句号→块)。
+
+    这一层是**确定性**的：连续字段块、公文句、头条组直接判死，不靠模型自觉。
+    模型漏判就在事后强制纠回来（见 triage_narration）。
+    """
+    texts = [str(item.get("text") or "") for item in sentences]
+    try:
+        blocks = detect_graphic_blocks(texts)
+    except Exception as exc:  # 判定器不该拖垮分诊
+        LOGGER.warning("程序制图预判失败，跳过：%s", exc)
+        return [], {}
+    mapping: dict[int, dict[str, Any]] = {}
+    for block in blocks:
+        for position in block.get("sentences") or []:
+            if 0 <= position < len(sentences):
+                mapping[int(sentences[position]["index"])] = block
+    return blocks, mapping
+
+
+def _graphic_hint(blocks: list[dict[str, Any]], sentences: list[dict[str, Any]]) -> str:
+    if not blocks:
+        return ""
+    parts = []
+    for block in blocks[:8]:
+        first = sentences[block["start"]]["index"] if block["start"] < len(sentences) else "?"
+        last = sentences[block["end"]]["index"] if block["end"] < len(sentences) else "?"
+        parts.append(f"S{first}–S{last} → {block['type']}（{block['confidence']}）")
+    return (
+        "规则预判（硬性）：以下句子是程序制图候选，必须判成 graphic，不许判 visual/text：\n"
+        + "；".join(parts)
+    )
+
+
+def _force_graphic(lines: list[dict[str, Any]], mapping: dict[int, dict[str, Any]]) -> int:
+    """把模型漏判的 graphic 强制补上；返回纠正条数。"""
+    fixed = 0
+    for line in lines:
+        block = mapping.get(int(line.get("s") or 0))
+        if not block or line.get("kind") == "graphic":
+            continue
+        line["kind"] = "graphic"
+        line["graphicType"] = block["type"]
+        line["note"] = ("规则预判：" + str(block["type"]) + "；" + str(line.get("note") or ""))[:120]
+        fixed += 1
+    return fixed
+
+
+def _narration_block(beat: dict[str, Any]) -> str:
+    """把这一拍的叙述分诊写成 prompt 硬约束；没有分诊就返回空串。"""
+    data = beat.get("narration") if isinstance(beat.get("narration"), dict) else None
+    lines = data.get("lines") if isinstance(data, dict) else None
+    if not isinstance(lines, list) or not lines:
+        return ""
+    buckets: dict[str, list[str]] = {}
+    graphics: list[str] = []
+    for item in lines:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "")
+        text = str(item.get("text") or "").strip()
+        if kind in NARRATION_KINDS and text:
+            buckets.setdefault(kind, []).append(text[:60])
+            if kind == "graphic":
+                kind_tag = str(item.get("graphicType") or "panel")
+                graphics.append(f"[{kind_tag}] {text[:50]}")
+    if not buckets:
+        return ""
+    rules: list[str] = []
+    if buckets.get("visual"):
+        rules.append("必须拍成画面（不许写成旁白或台词）：" + " / ".join(buckets["visual"][:6]))
+    if buckets.get("dialogue"):
+        rules.append("交给在场角色说出来（注意知情范围）：" + " / ".join(buckets["dialogue"][:6]))
+    if buckets.get("text"):
+        rules.append("做成画面内文字（报纸/告示/招牌，每条 ≤12 字）：" + " / ".join(buckets["text"][:6]))
+    if graphics:
+        rules.append(
+            "做成程序绘制的界面/文书图层（**不写进画面提示词、不交给生图模型**；"
+            "镜头只拍人物看它/用它/被它影响）：" + " / ".join(graphics[:6])
+        )
+    if buckets.get("voiceover"):
+        rules.append("只允许这些做旁白（每拍最多 1 句、≤20 字）：" + " / ".join(buckets["voiceover"][:2]))
+    if buckets.get("cut"):
+        rules.append("不拍、不念：" + " / ".join(buckets["cut"][:6]))
+    return "叙述分诊（必须遵守）：\n" + "\n".join(rules)
+
+
+def prop_lock_lines(episode: dict[str, Any], scene: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """把这一镜用到的道具按「必画 / 禁止画法」拆成两行提示词。
+
+    以前只写「道具卡（黑面包棍）：外形…颜色…」，模型看到"面包"就画金黄法棍。
+    现在把**禁画清单**单独列出，并塞进反向约束——这才是真正管住形状的那一句。
+    """
+    props = {
+        str(item.get("id") or ""): item
+        for item in (episode.get("props") or [])
+        if isinstance(item, dict)
+    }
+    lines: list[str] = []
+    banned: list[str] = []
+    for prop_id in scene.get("propAssetIds") or []:
+        prop = props.get(str(prop_id))
+        if not prop:
+            continue
+        name = str(prop.get("name") or prop_id).strip()
+        lock = str(prop.get("visualLock") or "").strip()
+        if not lock:
+            bits = []
+            if prop.get("description"):
+                bits.append(f"外形：{prop.get('description')}")
+            if prop.get("material"):
+                bits.append(f"材质：{prop.get('material')}")
+            if prop.get("color"):
+                bits.append(f"颜色：{prop.get('color')}")
+            lock = "；".join(bits)
+        if lock:
+            lock = lock.strip().rstrip("。；;，,")
+            lines.append(
+                f"道具锁（{name}）：{lock[:260]}。"
+                f"本镜每一帧都必须保持这个外形、颜色和材质，任何镜头都不许漂移、不许换成同类常见物。"
+            )
+        forbidden = [str(item).strip() for item in (prop.get("forbidden") or []) if str(item).strip()]
+        if forbidden:
+            banned.append(f"{name}不要画成：" + "、".join(forbidden[:6]))
+    if banned:
+        lines.append("道具禁止画法（最容易画错的地方）：" + "；".join(banned) + "。")
+    return lines, banned
+
+
 def _cast_brief(member: dict[str, Any]) -> dict[str, Any]:
+
     """Visual identity + performance notes for shot-language prompts."""
     return {
         "identityCode": member.get("identityCode") or "",
@@ -239,6 +496,48 @@ def _normalize_locations(value: Any, sentence_count: int = 0) -> list[dict[str, 
             }
         )
     return clean[:40]
+
+
+def _location_usage(episode: dict[str, Any], name: str) -> int:
+    """这个地点在已有节拍/分镜里出现了几次。
+
+    `reuse` 是分析模型猜的，会猜错（ep0008 的集市被 19 个镜头用到，却被标成
+    reuse=false）。这个计数是确定性的兜底：用得多的场景，不该按一次性场景跳过
+    场景卡图。
+    """
+    clean = str(name or "").strip()
+    if not clean:
+        return 0
+    count = sum(
+        1
+        for beat in (episode.get("beats") or [])
+        if isinstance(beat, dict) and str(beat.get("location") or "").strip() == clean
+    )
+    count += sum(
+        1
+        for scene in (episode.get("scenes") or [])
+        if isinstance(scene, dict) and clean in str(scene.get("setting") or "")
+    )
+    return count
+
+
+def _recompute_location_reuse(
+    locations: list[dict[str, Any]], beats: list[dict[str, Any]]
+) -> None:
+    """按实际节拍用量修正 reuse：被两个以上节拍用到的地点一定不是一次性的。"""
+    usage: dict[str, int] = {}
+    for beat in beats:
+        if not isinstance(beat, dict):
+            continue
+        name = str(beat.get("location") or "").strip()
+        if name:
+            usage[name] = usage.get(name, 0) + 1
+    for location in locations:
+        if not isinstance(location, dict):
+            continue
+        name = str(location.get("name") or "").strip()
+        if name and usage.get(name, 0) > 1:
+            location["reuse"] = True
 
 
 def _normalize_props(value: Any, sentence_count: int = 0) -> list[dict[str, Any]]:
@@ -463,6 +762,308 @@ def reconcile_durations(
     return scaled
 
 
+def shot_cap_for_budget(budget: Any, minimum: int = SCENE_MIN_DURATION) -> int:
+    """一个节拍最多能放几个镜头：预算 ÷ 单镜最短秒数。
+
+    视频模型单镜下限 4 秒，所以 20 秒的节拍最多 5 镜。给 7 个 coverage 时
+    ``reconcile_durations`` 只能把 20 秒悄悄撑成 28 秒——节拍预算就失效了。
+    导演定 coverage、拆镜定镜头数、写盘前兜底，三处都按这个上限收口。
+    """
+    try:
+        seconds = int(budget)
+    except (TypeError, ValueError):
+        seconds = 0
+    return max(1, seconds // max(1, minimum))
+
+
+# 合并优先级：数值越小越先被并进邻镜。过场/插入/反应本来就是短节拍，
+# 先并它们，别把长台词并掉。
+_COVERAGE_MERGE_PRIORITY = {
+    "transition": 0,
+    "insert": 1,
+    "reaction": 2,
+    "establishing": 3,
+    "action": 4,
+    "dialogue": 5,
+    "climax": 6,
+}
+
+
+def _coverage_weight(item: dict[str, Any]) -> int:
+    return _COVERAGE_MERGE_PRIORITY.get(str(item.get("function") or "action"), 4)
+
+
+def _merge_coverage_pair(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    """把两个相邻 coverage 并成一个连续动作链，保留两边的可见信息。"""
+    def _join(field: str, sep: str = "；") -> str:
+        parts = [str(left.get(field) or "").strip(), str(right.get(field) or "").strip()]
+        return sep.join(part for part in parts if part)
+
+    merged = dict(left)
+    # 保留更早的那一镜的功能与动作键，后面的内容并进同一条动作链。
+    merged["content"] = _join("content")[:800]
+    merged["performance"] = _join("performance")
+    merged["camera"] = (str(left.get("camera") or "").strip() or str(right.get("camera") or "").strip())[:240]
+    merged["shotSize"] = (str(left.get("shotSize") or "").strip() or str(right.get("shotSize") or "").strip())[:60]
+    merged["lighting"] = (str(left.get("lighting") or "").strip() or str(right.get("lighting") or "").strip())[:240]
+    merged["foreground"] = _join("foreground", " / ")[:240]
+    merged["sound"] = _join("sound", "、")[:200]
+    merged["text"] = (str(left.get("text") or "").strip() or str(right.get("text") or "").strip())[:80]
+    merged["transition"] = str(right.get("transition") or left.get("transition") or "").strip()[:200]
+    try:
+        merged["duration"] = int(left.get("duration") or 5) + int(right.get("duration") or 5)
+    except (TypeError, ValueError):
+        merged["duration"] = 10
+    return merged
+
+
+def merge_coverage_to_cap(coverage: list[Any], cap: int) -> list[dict[str, Any]]:
+    """coverage 超过节拍能放下的镜数时，按优先级合并相邻项（顺序不变）。
+
+    这是兜底：导演按上限写就不会走到这里。真走到这里时优先并过场/插入/反应，
+    再并最短的一对，尽量让长台词独占镜头；不删内容、不丢首尾。
+    """
+    items = [dict(item) for item in coverage if isinstance(item, dict)]
+    if cap <= 0 or len(items) <= cap:
+        return items
+    while len(items) > cap:
+        best_index = 0
+        best_score: tuple[Any, ...] | None = None
+        for index in range(len(items) - 1):
+            left, right = items[index], items[index + 1]
+            weight = max(_coverage_weight(left), _coverage_weight(right))
+            try:
+                seconds = int(left.get("duration") or 5) + int(right.get("duration") or 5)
+            except (TypeError, ValueError):
+                seconds = 10
+            score = (weight, seconds, index)
+            if best_score is None or score < best_score:
+                best_index, best_score = index, score
+        items[best_index:best_index + 2] = [
+            _merge_coverage_pair(items[best_index], items[best_index + 1])
+        ]
+    return items
+
+
+def shot_budget_line(budget: Any, speech_seconds: Any = None) -> str:
+    """给导演/拆镜提示词用的预算硬约束（模型自己算不出 4 秒下限的后果）。"""
+    try:
+        seconds = int(budget)
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds <= 0:
+        return ""
+    cap = shot_cap_for_budget(seconds)
+    spoken = ""
+    try:
+        spoken_seconds = round(float(speech_seconds or 0), 1)
+    except (TypeError, ValueError):
+        spoken_seconds = 0.0
+    if spoken_seconds > 0:
+        spoken = (
+            f"这一拍的台词按语速要念 {spoken_seconds} 秒（不是估算，是按字数和 delivery 量的）："
+            "长句独占一个 6–10 秒的镜头，别把两句塞进一镜，也别把长句拆到语气断掉。"
+        )
+    return (
+        f"本拍时长预算：{seconds} 秒；单镜 {SCENE_MIN_DURATION}–{SCENE_MAX_DURATION} 秒，"
+        f"所以这一拍最多 {cap} 个镜头（{seconds}÷{SCENE_MIN_DURATION}）。{spoken}"
+        "每镜的秒数要有理由：取 max(台词按语速、运镜跨度、动作段数、特写读图)；"
+        "单镜最少 4 秒，所以**不要给纯环境单独一个镜头**——把它压进首镜的起幅"
+        "（航拍/大远景 → 前景擦镜 → 落幅到人物，落幅后带第一句台词）；"
+        "特写/插入也优先并进相邻镜头的末段，只有读图（报纸/通告/面板）才单独一镜。"
+        f"所有 duration 之和必须等于 {seconds} 秒。"
+    )
+
+
+def allocate_shot_durations(
+    items: list[dict[str, Any]],
+    budget: Any,
+    *,
+    minimum: int = SCENE_MIN_DURATION,
+    maximum: int = SCENE_MAX_DURATION,
+    pad: float = 0.5,
+) -> tuple[list[int], int]:
+    """先让每一镜都能"成立"，再把剩下的秒数分给画面。
+
+    每镜下限不再只看台词，而是四件事取最大（见 `timing.shot_floor`）：
+    **台词 / 运镜 / 动作 / 特写读图**。所以航拍俯冲落到人物那一镜会自己挣到 5–6 秒，
+    不需要再单独给环境一个 4 秒空镜；而眼睛特写、铜章、读报这些也会拿到该有的时间。
+
+    - 预算比下限之和短时，把这一拍**加长**（返回值第二项 > 预算），不压语速、不砍动作；
+    - 预算有富余时，按模型给的权重分余量，单镜不超过 15 秒。
+
+    返回 ``(每个镜头的秒数, 实际合计)``。
+    """
+    if not items:
+        return [], 0
+    count = len(items)
+    floors: list[int] = []
+    for item in items:
+        info = timing_layer.shot_floor(item)
+        floor = int(info.get("floor") or minimum)
+        floors.append(min(maximum, max(minimum, floor)))
+    try:
+        total = int(budget or 0)
+    except (TypeError, ValueError):
+        total = 0
+    total = max(minimum * count, min(maximum * count, total))
+    base = sum(floors)
+    if total < base:
+        # 内容装不下：这一拍变长，不压语速、不砍动作。
+        total = base
+    spare = total - base
+    durations = list(floors)
+    if spare > 0:
+        weights: list[float] = []
+        for item, floor in zip(items, floors):
+            wanted = _clamp_scene_duration(item.get("duration"), default=5) if isinstance(item, dict) else 5
+            weights.append(max(0.0, float(wanted) - floor) + 0.5)
+        weight_sum = sum(weights) or 1.0
+        for index, weight in enumerate(weights):
+            durations[index] = min(maximum, floors[index] + int(spare * weight / weight_sum))
+        # 取整余量 + 上限回收
+        diff = total - sum(durations)
+        order = sorted(range(count), key=lambda i: weights[i], reverse=True)
+        guard = 0
+        while diff and guard < 10000:
+            moved = False
+            for index in order:
+                if diff > 0 and durations[index] < maximum:
+                    durations[index] += 1
+                    diff -= 1
+                    moved = True
+                elif diff < 0 and durations[index] > floors[index]:
+                    durations[index] -= 1
+                    diff += 1
+                    moved = True
+                if not diff:
+                    break
+            guard += 1
+            if not moved:
+                break
+    return durations, sum(durations)
+
+
+ACTION_MOTIFS = (
+    "敲手指", "指节敲", "敲", "点两下", "指尖点", "转笔", "搓硬币", "摸下巴",
+    "推眼镜", "撩头发", "挑眉", "点头",
+)
+
+
+def action_motifs(episode: dict[str, Any], exclude_beat: str = "") -> list[str]:
+    """这一集里已经用过的手部/表情母题。
+
+    拆镜模型有个顽固习惯：每个对话镜头都让人物"敲两下""点两下"手指。
+    把已经用过的母题列出来，明确禁止再用；通用小动作全章最多一次。
+    """
+    found: list[str] = []
+    for scene in episode.get("scenes") or []:
+        if not isinstance(scene, dict) or scene.get("trashed"):
+            continue
+        if exclude_beat and str(scene.get("beatId") or "") == str(exclude_beat):
+            continue
+        text = " ".join(
+            str(scene.get(key) or "") for key in ("action", "performance", "prompt")
+        )
+        for motif in ACTION_MOTIFS:
+            if motif in text and motif not in found:
+                found.append(motif)
+    return found
+
+
+def _warn_once(episode: dict[str, Any], key: str, text: str) -> None:
+    """同一条提醒只写一次（反复重拆不要越堆越多）。"""
+    if not isinstance(episode, dict):
+        return
+    warnings = episode.setdefault("warnings", [])
+    if any(key in str(item) for item in warnings):
+        return
+    warnings.append(text)
+
+
+def beat_speech_seconds(beat: dict[str, Any] | None) -> float:
+    """一拍里真正要开口的台词总时长（说话人为空的旁白/图形不算）。"""
+    if not isinstance(beat, dict):
+        return 0.0
+    lines = [
+        item
+        for item in (beat.get("dialogue") or [])
+        if isinstance(item, dict) and str(item.get("speaker") or "").strip()
+    ]
+    return round(speech_layer.lines_seconds(lines), 2)
+
+
+def plan_beat_durations(
+    beats: list[dict[str, Any]],
+    target_seconds: Any,
+    *,
+    duration: int = 5,
+    warnings: list[str] | None = None,
+) -> tuple[int, float]:
+    """规划层：把节拍时长归一到目标时长，但绝不压到台词秒数以下。
+
+    返回 ``(归一后的总秒数, 台词总秒数)``。装不下目标时长时只报警，不动台词。
+    """
+    notes = warnings if warnings is not None else []
+    try:
+        target = int(target_seconds or 0)
+    except (TypeError, ValueError):
+        target = 0
+    planned = sum(int(beat.get("targetDuration") or duration) for beat in beats)
+    floors: list[int] = []
+    for beat in beats:
+        speech = beat_speech_seconds(beat)
+        beat["speechSeconds"] = speech
+        floors.append(int(math.ceil(speech + 2.0)) if speech else 0)
+    speech_total = round(sum(float(beat.get("speechSeconds") or 0) for beat in beats), 2)
+    if target and planned and (planned > target * 1.15 or planned < target * 0.85):
+        factor = target / planned
+        for beat, floor in zip(beats, floors):
+            current = int(beat.get("targetDuration") or duration)
+            scaled = max(5, min(60, int(round(current * factor / 5.0)) * 5))
+            beat["durationPlanned"] = current
+            beat["targetDuration"] = max(floor, scaled)
+        planned = sum(int(beat.get("targetDuration") or duration) for beat in beats)
+        notes.append(
+            f"节拍目标时长已按本章目标 {target}s 归一（归一后合计 {planned}s）；"
+            "如果节拍仍偏多，优先合并纯描写/过场节拍，不要靠压缩每个事件。"
+        )
+    # 兜底：任何情况下都不许低于台词下限
+    for beat, floor in zip(beats, floors):
+        if floor and int(beat.get("targetDuration") or 0) < floor:
+            beat["targetDuration"] = floor
+    planned = sum(int(beat.get("targetDuration") or duration) for beat in beats)
+    if target and speech_total and planned > target * 1.15:
+        notes.append(
+            f"按语速，这些台词本身要 {speech_total}s；加上画面，{len(beats)} 拍实际需要 "
+            f"{planned}s（目标 {target}s）。要压回目标只能删/合并台词，"
+            "程序不会替你把台词念快。"
+        )
+    return planned, speech_total
+
+
+def effective_beat_budget(beat: dict[str, Any] | None) -> tuple[int, float]:
+    """这一拍实际该有多少秒：节拍预算 vs 台词按语速念完需要的时间，取大的。
+
+    返回 ``(预算秒数, 台词秒数)``。台词是硬下限——预算给少了不压语速，加时长。
+    """
+    if not isinstance(beat, dict):
+        return 0, 0.0
+    try:
+        budget = int(beat.get("targetDuration") or 0)
+    except (TypeError, ValueError):
+        budget = 0
+    speech = beat_speech_seconds(beat)
+    if speech:
+        budget = max(budget, int(math.ceil(speech + 2.0)))
+    return budget, speech
+
+
+def _prompt_budget(beat: dict[str, Any] | None) -> tuple[int, float]:
+    """写进提示词的 (秒数, 台词秒数)；和真正分配时长用的是同一套数。"""
+    return effective_beat_budget(beat)
+
+
 def _format_srt_time(seconds: float) -> str:
     total_ms = max(0, int(round(float(seconds) * 1000)))
     hours, rem = divmod(total_ms, 3_600_000)
@@ -474,32 +1075,55 @@ def _format_srt_time(seconds: float) -> str:
 def build_subtitles(
     episode: dict[str, Any],
     scenes: list[dict[str, Any]] | None = None,
+    config: Any = None,
 ) -> str:
     """Turn per-shot dialogue into an SRT for the composed episode.
 
     Seedance renders the actual speech, so timing here is an estimate: each
     shot gets its own window and the lines inside it are split by character
     count (about 3 chars/second).  Only shots carrying dialogue contribute.
+    旁白（scene.narration）单独占本场开头一小段，前缀「旁白：」。
+
+    有独立配音轨时以**实测音频时长**为准（``voicePlan``），并且按成片里镜头
+    的实际时长推进，而不是按计划时长。
     """
     if scenes is None:
         scenes = [
             scene for scene in (episode.get("scenes") or [])
             if isinstance(scene, dict) and scene.get("selected", True) and not scene.get("trashed")
         ]
-    voice_srt = voice_layer.build_voice_subtitles(episode, scenes)
+    voice_srt = voice_layer.build_voice_subtitles(episode, scenes, config)
     if voice_srt:
         return voice_srt
     cues: list[tuple[float, float, str]] = []
     cursor = 0.0
     for scene in scenes:
         duration = max(1.0, float(scene.get("duration") or 5))
+        narration_text = str(scene.get("narration") or "").strip().replace("\n", " ")
+        if narration_text:
+            # 旁白时间按语速（含标点停顿）算，别按字数拍脑袋
+            span = min(
+                max(1.2, speech_layer.line_seconds(narration_text)),
+                max(1.2, duration - 0.3),
+            )
+            cues.append(
+                (
+                    cursor + 0.1,
+                    min(cursor + duration - 0.05, cursor + 0.1 + span),
+                    f"旁白：{narration_text}",
+                )
+            )
         lines = [
             line for line in (scene.get("dialogue") or [])
             if isinstance(line, dict) and str(line.get("line") or "").strip()
         ]
         if lines:
             texts = [str(line.get("line") or "").strip().replace("\n", " ") for line in lines]
-            weights = [max(1.0, float(len(text))) for text in texts]
+            # 字幕停留时间跟语速走：长句/慢语气给更长，快嘴短句压短
+            weights = [
+                max(0.8, speech_layer.line_seconds(text, line.get("delivery")))
+                for text, line in zip(texts, lines)
+            ]
             total_weight = sum(weights) or 1.0
             usable = max(0.5, duration - 0.35)
             offset = 0.0
@@ -620,8 +1244,17 @@ PLAN_SYSTEM_PROMPT = """你是中文短剧/漫剧的章节策划、选角和节�
 
 规则：
 1. 先逐句阅读输入句子（S1、S2…），再按**连续句子范围**划分节拍；每个句子只能属于一个节拍，必须按顺序覆盖全部句子。
-2. 场景/时间/地点切换、焦点人物切换、叙事任务切换时，开新节拍。同一场景、同一焦点人物的连续描写应合并为一个节拍；例如前两句建立环境可以合并，第三至第六句转到主角可以合并，第七至第八句转到阿吉再开一个节拍。
-3. 同一场景、同一焦点下，如果一段内容预计超过 40 秒或超过 4 个镜头，不要硬压成一个节拍；按“目标/动作/情绪转折”拆成连续子节拍，setting 和地点保持一致，并在标题/摘要里写明承接关系。普通短节拍仍应合并，避免碎切。
+2. 先分层再拆拍：环境/人物/道具/过场是资产，进 locations / characters / props，不占节拍时间。
+   节拍只收“剧情进度”：谁想要什么、做了什么决定/动作、信息/关系/状态发生了什么变化。
+   - 纯环境、纯人物出场/外形、纯心理/旁白、纯过场：不进节拍。
+   - 场景/地点/焦点人物变化本身不构成新节拍；需要新场景时，把 establishing 作为该事件节拍开头的 1–2 秒插入。
+   - 人物首次露脸/外形揭示，除非它改变剧情（伪装被识破、身份暴露），否则进人物卡，不单独成拍。
+   - 只有“状态变化”才是事件：面包砸下、门被踹开、灯灭、雨停、人群突然安静、某人做出决定、说出关键信息。
+   - 同一事件跨多句描写时合并；不同事件按“目标/阻碍/转折/结果”拆连续子节拍。
+   - 前史/背景/设定说明（前世、家世、世界观、报纸内容）如果是旁白/内心/说明文字，进人物卡/旁白，不占节拍；只有本章当下发生的动作/决定/信息揭示才成拍。需要闪回时，最多给 1 个短节拍/插入，不要把整段前史逐条拍。
+   - 报纸/公告/面板等信息：如果只是信息展示，进道具卡/旁白；只有“看到信息→做出决定”才成拍；信息蒙太奇压缩在 1 个短节拍内。
+   - 纯描写句子可以并入相邻事件节拍的 sentence 范围（作为 setting 来源），但不得因此增加节拍或时长。
+3. 同一事件预计超过 40 秒或超过 4 个镜头时，按“目标/阻碍/转折/结果”拆子节拍，不要按“换场景/换焦点”拆。普通短事件合并，避免碎切。
 4. estimatedShots 估计这个节拍需要几个镜头（普通 1–4 个；长场景可到 8 个）；targetDuration 是该节拍的总秒数预算（5–60 秒，5 秒步进）：拆镜头时所有镜头秒数之和会按它归一（每镜 4–15 秒）。快切/蒙太奇节拍给短预算，重点叙述节拍给长预算。
 5. 对话密集、动作连续或情绪转折明显的地方可以多给镜头；过渡、环境交代少给。不要把同一个动作拆成很多重复镜头。逐字保留台词时，节拍必须按说话轮次/语义完整切开，不能把后面的台词塞进摘要里。
 6. 为每个节拍做制作模式分类：
@@ -649,8 +1282,12 @@ PLAN_SYSTEM_PROMPT = """你是中文短剧/漫剧的章节策划、选角和节�
 10. 已有角色卡按 姓名 + 形态 复用（identity_code 对应同一形态）；同一形态不要重复造卡，不同形态必须分开建卡，不要因为「看起来是同一个人」就合并。
 11. 所有未成年角色只写安全、非性化、非暴力的内容；不写露骨性、血腥细节、仇恨或真实人物。
 12. 不引用真实影视、演员、品牌、标志性台词或可识别 IP。
-13. 所有节拍的 targetDuration 之和，以及 estimatedShots × 单镜头时长，都应尽量贴近用户给出的目标总时长（上下浮动不超过约 20%）。如果内容不足，宁可增加节拍/镜头，不要只给两三个节拍就结束。
-14. 每个节拍必须提供准确的 sentenceStart/sentenceEnd 和 summary；服务端会按句子范围自动截取连续原文作为 sourceText，不要让你重复输出原文。summary 只负责快速浏览，写清楚这一节拍“谁想要什么、发生了什么、关系/信息如何变化”，80–160 字。
+13. 节拍预算（硬约束）：目标总时长 T 秒。
+   - 事件节拍数量控制在 max(3, round(T/12)) 左右（T=60 → 5 左右；T=120 → 10 左右；T=300 → 20 左右）；不要为了凑时长增加纯描写/过场节拍。
+   - 所有节拍的 targetDuration 之和必须接近 T（上下浮动不超过约 15%）；estimatedShots × 单镜头时长也要接近 T。
+   - 内容不够 T 时，宁可缩短总时长或让事件节拍更长，不得新增环境/人物/过场节拍来凑。
+   - 纯描写 0s；establishing 1–2s 插入首拍，不单独占 5s。
+14. 每个节拍必须提供准确的 sentenceStart/sentenceEnd 和 summary；服务端会按句子范围自动截取连续原文作为 sourceText，不要让你重复输出原文。summary 只负责快速浏览，写清楚这一节拍“谁想要什么、发生了什么、关系/信息如何变化”，80–160 字；**只写事件/状态变化，不写环境、外形、过场描写**，那些进 setting/locations/characters。
 15. 不允许用 summary 代替原文；sentenceStart/sentenceEnd 必须准确覆盖该节拍的连续原句。sourceText 只用于人工追溯和定位（找出问题视频对应哪段原文），**不会进入镜头语言或人物卡提示词**；镜头语言请依赖 summary / intent / dialogue / setting 来表达意图。
 20. 空间与动作必须可拍：先建立房间/楼道/家具位置，再发生动作；除明确从门外/画面外进入的角色外，角色不能凭空出现。一个 5 秒镜头只完成一个主动作，破门、抓人、扛人、冲出等多步骤动作要拆成多镜或明确的长镜头链。机位必须有真实落脚点，住宅/室内不要航拍、高位俯压、穿墙或穿门。
 16. 每个节拍输出 intent：写这一拍的戏眼、潜台词和关系变化——谁在掩饰、争夺、害怕或让步，观众应该感到什么。不要复述 summary，不要写镜头、景别或动作设计。
@@ -661,11 +1298,27 @@ PLAN_SYSTEM_PROMPT = """你是中文短剧/漫剧的章节策划、选角和节�
    - 会反复出现的（主角家、常去的教室、贯穿道具、变身信物）→ reuse=true。
    只有 reuse=true 的条目才需要写清视觉细节并生成一致性资产图；reuse=false 的条目写一句能认出它的特征即可，画面交给镜头语言临场生成。
 19. characters / locations / props 都可以带 evidence：填支撑这条卡的句子编号（S 编号数组，如 [3,4,9]）。evidence 只用于人工追溯，不会进入镜头语言或人物卡提示词。
+21. 原文只给了线索、没写外形时（配角/路人最常见），按常识做**最小推断**，并在字段值前加「推定：」：
+    - 年龄：从称呼、声音、职业推（「报童的声音」→ 男童，约 8–12 岁）；
+    - 性别：从称呼/职业推；实在推不出时按 people 默认（男童/少年→男，女童/少女→女），不要留空；
+    - 衣物：从谋生方式推（街头报童→粗布旧衣、袖口脏、挎报袋；面包商贩→围裙沾面粉、手指干裂）；
+    - 阶层：从货币/物价推（铜鹿这类最小货币且单价低廉→手工业者/工坊主阶层，不是贵族）；
+    - 依据写进 inference 字段；已经有原文描写的角色不要用「推定：」，直接用原文。
 
 JSON schema：
 {
   "episodeTitle": "不超过24字的章节视觉标题",
   "summary": "80字以内的本章摘要",
+  "worldCulture": {
+    "culture": "western_fantasy_industrial | eastern_xianxia | chinese_historical | modern_urban | cyberpunk | mixed",
+    "label": "一句话中文标签，例如 西幻·魔导工业",
+    "confidence": 0.9,
+    "evidence": ["原文依据：音译名/政体/技术/组织/货币/建筑"],
+    "script": "latin_or_constructed | chinese | mixed | none",
+    "architecture": "一句话建筑基线",
+    "signagePolicy": "画面内招牌/文字策略；中文只进哪里",
+    "forbidden": ["画面内中文长句", "现代黑体", "霓虹字"]
+  },
   "characters": [
     {
       "name": "角色名；形态卡用「本名·形态」，如 星瑕·变身后",
@@ -687,6 +1340,7 @@ JSON schema：
       "appearance": "原文外形摘录：只抄原文里的连续原句，供人工核对；不进入图像提示词",
       "personality": "可见表演方式（进镜头语言，不进定妆图）",
       "background": "身份/关系/目的（理解用，不进定妆图）",
+      "inference": "只在有「推定：」值时填：这条外形是从哪句线索推出来的",
       "tags": ["标签"],
       "evidence": [1, 3]
     }
@@ -769,11 +1423,14 @@ DIRECTOR_SYSTEM_PROMPT = """DIRECTOR_V1
    例子：原文写“捆绑式招生”，不是用绳子绑人；用老师强行搂抱、扛在肩上或夹在腋下带走、学生挣扎失衡来表达受胁迫和荒诞。原文写“被绑架”，不是绳索特写，而是被控制、无法脱身的关系。
 4. 每一镜只承担一个新信息，但必须把这个信息拍成具体画面。可见细节从 summary / intent / dialogue / setting 里提炼，不要复述 summary，也不要依赖原文。
 5. 新地点、新组织、新时代第一次出现时，第一个 coverage 必须是 establishing：先空间/尺度/痕迹，后人物；establishing 不完成主角动作。**内部视角（机位在角色所在空间里）必须让在场角色已经在画面里**（静止、背对、虚焦或只露局部都可以）；外部视角（航拍、建筑外壳、隔窗看不到内部）可以无人。
+   - **环境不要单独占一个镜头**：单镜最少 4 秒，一个只交代"这里很好看"的镜头等于白扔 4 秒节奏。第一次出现的空间用**一个运镜镜头**吃掉它：起幅航拍/大远景（街区、尺度、人流、烟汽、光）→ 俯冲/下降，让前景（布棚、木柱、蒸汽、人群、屋檐）扫过镜头做**擦镜**→ 落幅到人物身上，落幅后带出这一拍的第一句台词。一次生成里完成「环境 + 转场 + 人物 + 台词」：观众第一帧看不到主角，也不为环境单付 4 秒。
+   - **特写/插入不单独成镜**：眼睛、泪痣、铜章、面包裂口、硬币这类细节，优先并进相邻镜头的**末段**（推近或落幅），不要每个特写都占一个 4 秒镜头。只有「读图」——报纸头条、考试通告、状态面板——才值得单独一镜，因为观众要读完。
 6. 同一节拍内所有 coverage 保持节拍 setting 的地点、时间、光线和服装；只有节拍本身换场景，才允许换空间。
 7. 每个镜头只承担一个新信息；每 5 秒只完成一个新动作；actionKey 必须短且全章唯一。coverage 的 duration 之和应等于节拍 targetDuration（服务端会按预算归一，重点段可给 10–15 秒，快切段给 4–6 秒）。
+   **coverage 个数有硬上限 = targetDuration ÷ 4**（视频模型单镜最少 4 秒）：20 秒的节拍最多 5 个 coverage，10 秒最多 2 个，5 秒只能 1 个。超了不是"更多镜头"，而是把这一拍撑长、把台词挤成速读——必须把相邻的小动作并成一个连续动作链，而不是加 coverage。
 8. 动作必须有唯一归属：mustNotDo 中列出的动作，本 coverage 绝对不能出现。
 9. revealOrder 写清观众的信息顺序；focusObject 写这一镜真正要让观众看的东西。
-10. 每个 coverage 都写 subtext 和 performance：角色嘴上说什么、心里想什么、身体如何泄露；不要只写“表情复杂”。表演要生活化、克制，靠停顿/呼吸/眼神/手部小动作，不靠夸张表情和大动作；不要用“用力过猛”演情绪。
+10. 每个 coverage 都写 subtext 和 performance：角色嘴上说什么、心里想什么、身体如何泄露；不要只写“表情复杂”。表演要生活化、克制，靠停顿/呼吸/眼神/身体重心和距离，不靠夸张表情和大动作；也可以什么都不做。**手部小动作要慎用**：敲手指、点桌面、转笔这类通用动作最多用一次，优先用这一场独有的动作（攥钱、把面包推回去、按住摊板）。
 11. sound 写画外/环境/动作音；transition 写与下一镜的衔接方式（切、声音先入、动作接、视线接等）。
 12. 真实影视、演员、品牌、标志性台词或可识别 IP 一律不引用。
 13. 剧情内实景文字（宗门匾额、石碑、招牌、书页）可以出现；把必要文字简短写进 coverage 的 text。只禁止字幕、水印、签名、UI 文字和额外乱码。
@@ -808,19 +1465,61 @@ JSON schema：
 }
 """
 
+PACING_SYSTEM_PROMPT = """PACING_V1
+你是配音导演。给你一批台词（角色、台词原文、剧本给的语气、这一镜的意图），给每句做**分句配速**。
+
+为什么：真人说话不是匀速的。追问会慢半拍，吐槽会突然加速，正事一句话说完就收。
+整句给一个倍率听起来像播报；按分句给，才有"人味"。
+
+规则：
+1. 每句切成 2–4 段，**拼接后必须与台词原文一字不差**（只许原样保留，不许增删改字、不许改标点）。
+2. 每段给一个倍率 rate：
+   - 追问、反问、确认、故意拖住的半句：0.90–1.00（慢半拍）；
+   - 吐槽、连珠、情绪爆发、抢话：1.20–1.35（快）；
+   - 正常陈述、讲道理：1.05–1.15；
+   - 收尾/落重音的那半句：1.00–1.10，不要冲到最快。
+3. **整句别普遍拖慢**：整句平均倍率控制在 1.02–1.22；最多一段低于 1.00。
+4. 语气线索（delivery）与 intent 冲突时，以 intent 为准——他说这句话是要赢、要装、要解释，就按那个来。
+5. 不要为了配速把一句话切得稀碎：按语义（小句、转折、感叹）切，不要在词中间断。
+
+输出 JSON：
+{"lines": [{"scene": "s2", "index": 0, "style": "quarrel", "segments": [{"text": "两个？", "rate": 1.0}, {"text": "价格一模一样……", "rate": 1.25}]}]}
+index 是该镜 dialogue 数组里的序号。
+style 从这些里选一个：quarrel（吵架顶嘴）/ daily（日常）/ sweet（撒娇软下来）/ plead（恳求着急）/ tired（疲惫认命）/ proud（得意）/ cold（冷淡疏离）/ threat（威胁警告）。按这一句在这一场里真正要干的事选，不要按台词字面选。
+"""
+
+PROP_LOCK_SYSTEM_PROMPT = """PROP_LOCK_V1
+你是电影道具师。给你若干张道具卡（名称/描述/材质/颜色/状态/原文证据），为每一件写两样东西：
+
+1. **visualLock**（80–140 字）：只写**看得见**的东西——形状、比例、表面处理、颜色（要具体到"深褐近黑"这种层级，不要"面包色"）、材质、磨损/缺口、反光程度；并且写清**它不是什么**（容易混淆的现代物品、别的文化的同类物）。
+2. **forbidden**（3–6 条，每条 ≤14 字）：模型最容易把它画错成什么样。要具体到颜色/形状/材质，例如「金黄色的蓬松面包」「法棍的斜切口」。
+
+原则：
+- 按**这个世界**的常识判断。中世纪西方的日常面包是黑麦/全麦的深色硬面包，金黄松软的白面包是奢侈品，画成金黄就是把时代和阶级画错了；
+- 描述里的比喻（"硬如板砖"）不要照抄成画面，要翻成可见的表面特征（干裂起壳、冷哑光、棱角硬）；
+- 不要在 visualLock 里写剧情动作、镜头或人物。
+
+只输出 JSON：
+{"props": [{"name": "道具名", "visualLock": "……", "forbidden": ["……", "……"]}]}
+"""
+
 BREAKDOWN_SYSTEM_PROMPT = """BREAKDOWN_V1
 你是中文短剧的镜头设计师。把一个已成形的叙事节拍拆成可直接生成视频的镜头语言。只输出 JSON。
 
 规则：
 1. 严格按导演给到的 coverage 顺序和 function 输出镜头，不要新增 coverage 之外的镜头；普通节拍 coverage 1–4 个，长场景最多 8 个，每个镜头 4–15 秒。所有镜头 duration 之和应等于节拍的 targetDuration（服务端会归一，但请一次给准）。
+   **镜头数上限 = 节拍 targetDuration ÷ 4**（单镜最少 4 秒）：20 秒最多 5 镜、10 秒最多 2 镜、5 秒只能 1 镜。上限写进输入时以输入为准；一镜放不下两个动作，就合并成一个连续动作链，不要多拆一镜。
 2. establishing 镜头先空间/尺度/痕迹，不完成主角动作。**能不能无人出镜，取决于机位是否看得到角色所在的空间**：
    - 外部视角（航拍、大远景、建筑外壳、隔窗/隔墙看不到内部）→ 可以无人，用来交代环境与尺度；
    - 内部视角（机位就在角色所在的空间里：舱内、房间、车内、走廊、门内）→ 在场角色必须从第一帧起就在画面里（静止、背对、虚焦、只露背影或局部都可以），绝对不许"无人出镜"，也不许先拍空椅空桌、再让角色凭空出现。
    只有原文明确这一空间当时没有人，内部视角才可以拍纯空镜，且 characters 必须留空数组。mustNotDo 中的动作绝对不能在 establishing 或错误的镜头里提前发生。
+   **环境不要单独占一镜**：单镜最少 4 秒，只交代"这里好看"的镜头等于白扔 4 秒节奏。第一次出现的空间用一个**运镜镜头**吃掉它——起幅航拍/大远景（街区、尺度、人流、烟汽、光）→ 俯冲下降，让前景（布棚、木柱、蒸汽、人群、屋檐）扫过镜头做**擦镜**→ 落幅到人物，并在落幅后带出这一拍的第一句台词。一次生成完成「环境 + 转场 + 人物 + 台词」：第一帧看不到主角，也不为环境单付 4 秒。
+   **特写/插入不单独成镜**：眼睛、泪痣、铜章、面包裂口、硬币这类细节，优先并进相邻镜头的**末段**（推近/落幅）；只有「读图」（报纸头条、考试通告、状态面板）才值得单独一镜，因为观众要读完。
+   **镜头时长要有理由**：每镜的秒数 = max(台词按语速、运镜跨度、动作段数、特写读图)，写不出理由就不要给这个镜头。
 3. 同一节拍内所有镜头保持 setting 的地点、时间、光线和服装一致；一个长节拍可以多镜头，但不能偷偷换场景。
 4. 每个镜头只完成一个新动作；actionKey 必须与 coverage 的 actionKey 一致，且全章唯一。已使用动作不能重复。
-5. 每个镜头写一个明确、可在 5 秒内开始并结束的视觉动作；只写可见内容：地点、时间/天气、人物动作、表情、景别、镜头运动、光线、质感。不要写成剧情摘要。
-6. prompt 是给 Seedance 的完整视觉提示词，至少 180 字，建议 180–400 字，最多 900 字；必须包含：景别/机位、镜头运动（起幅/落幅）、构图与前景层次、人物站位/走位、具体手部或身体动作、呼吸/眼神/嘴角等微表演、服装与头发受动作影响、光线方向/色温/阴影、空气与材质质感。室内生活场景必须写生活痕迹（桌面物品、鞋架、椅背衣物、墙面便签等），不要只写一把孤立空椅和空墙。禁止只写“人物站着”“看着前方”“气氛紧张”这类空泛句。
+5. 每个镜头写一个明确、可在 5 秒内开始并结束的视觉动作；只写可见内容：地点、时间/天气、人物动作、表情、景别、镜头运动、光线、质感。不要写成剧情摘要。**道具必须按道具卡写外形、材质、颜色**（道具卡里 visualLock/forbidden 写了"不要画成什么"的，把那条写进 mustNotDo）；不要用"面包""箱子"这类类别词代替具体外形，模型会按它的常识画成现代/别的文化的样子。
+6. prompt 是给 Seedance 的完整视觉提示词，至少 180 字，建议 180–400 字，最多 900 字；必须包含：景别/机位、镜头运动（起幅/落幅）、构图与前景层次、人物站位/走位、**具体可见动作**、呼吸/眼神/嘴角等微表演、服装与头发受动作影响、光线方向/色温/阴影、空气与材质质感。**手不是必须动**：对话里手可以垂着、攥着、扶着、压在桌上不动；不要为了「这一条要有动作」硬塞一个手部小动作。室内生活场景必须写生活痕迹（桌面物品、鞋架、椅背衣物、墙面便签等），不要只写一把孤立空椅和空墙。禁止只写“人物站着”“看着前方”“气氛紧张”这类空泛句。
    过肩构图要特别小心：实测“机位在X左后方、前景是X的肩线”会被模型画成**两个X**（前景一个后脑、画面中一个本人），观众读成“他跟对面的人说话”。所以：
    - 双人对话优先写“侧向双人中景/侧前方机位”，把两人的左右位置写死（X 在画面左坐，Y 在画面右站/坐）；
    - 确实要过肩时，必须写明“前景的后脑和肩膀就是X本人，不是第二个人”，并写清他的视线落在谁身上；
@@ -828,13 +1527,16 @@ BREAKDOWN_SYSTEM_PROMPT = """BREAKDOWN_V1
 7. 镜头语言表达的是节拍的 intent（戏眼/潜台词/关系变化），不是把 summary 或原文逐句翻译成画面。从 intent / summary / dialogue / setting 提炼可见动作、距离、姿态、权力关系和环境压迫；不要画比喻、修辞、心理活动或抽象评价的字面物体。
    例子：原文写“捆绑式招生”，不是用绳子绑人；用老师强行搂抱、扛在肩上或夹在腋下带走、学生挣扎失衡来表达受胁迫和荒诞。原文写“被绑架”，不是绳索特写，而是被控制、无法脱身的关系。
 8. prompt 是给 Seedance 的视觉提示词，不写“首帧/参考图/上一张图”。剧情内实景文字（匾额、石碑、招牌、书页）允许出现，用 readableText 列出最多 1–2 个短词；不要字幕、水印、签名、UI 文字或额外乱码。文字是关键剧情信息时，提示词仍可写，但建议后期叠准确字。
+   **叙述分诊里标成 graphic 的句子不要写进 prompt**：那些是程序绘制的界面/文书图层（面板、通告、报纸），镜头只拍人物看它/用它/被它影响的反应，图层由后期叠加；不要描述面板内容，也不要让模型把字画进画面。
 9. dialogue 只能来自输入的节拍 dialogue / 当前镜头已有台词，逐字保留并为每句绑定说话角色和语气；没有台词就返回空数组。不要把旁白、心理活动或动作说明硬改成台词，不要新增人物或新增台词。
-10. 台词要短，控制在 5 秒内能自然说完；过长时只保留这一镜最关键的一句，其余留给后续镜头。delivery 只写具体的语速、停顿、气息、音量和轻微重音；有季设定 / 基调时按基调的配音规则写（例如「语速偏快、句尾上扬、带一点气声」），没有基调时默认收着说；任何情况下都不要写吼叫/哭喊/声嘶力竭/播音腔，不要用「开心/悲伤/愤怒」这类情绪形容词代替物理描述。
+10. 台词不要为了塞进固定秒数而改写或砍短：**镜头时长由台词长度决定**（服务端会按语速量出来并给这一镜足够的秒数，单镜上限 15 秒）。一句台词能在一镜里说完就整句说完，超过 15 秒才拆成两镜。delivery 只写具体的语速、停顿、气息、音量和轻微重音；有季设定 / 基调时按基调的配音规则写（例如「语速偏快、句尾上扬、带一点气声」），没有基调时按正常人说话写。**语速默认就是正常人说话的 1.0–1.1×，不要写 0.9× 这种偏慢倍率**——除非原文明确写「压低声音/喃喃/慢慢说」；争执、砍价、叫卖这类当街场面，音量要放开（原文若写了旁人回头/围观，就是证据），写成「音量抬高、语速偏快（1.05–1.15×）、一句顶一句、句尾不拖」，不要写成「气声、收着说」。任何情况下都不要写吼叫/哭喊/声嘶力竭/播音腔，不要用「开心/悲伤/愤怒」这类情绪形容词代替物理描述。
 11. 严格复用输入的角色名；不新增角色，不改变身份、年龄、发型和固定服装。
 12. 不引用真实影视、演员、品牌、标志性台词或可识别 IP；不使用露骨性、血腥或仇恨内容。
 13. 每个镜头给出 entryState 和 exitState，下一镜必须从上一镜的 exitState 接上；sound 写清画外/环境/动作音；transition 写清与下一镜的接法。
+   航拍/大跨度运镜的镜头：entryState 写**起幅**（俯瞰集市、街区尺度、人流），exitState 写**落幅**（摊前两人、谁站哪侧、手在干什么），首帧和尾帧分别按它们生成。
    entryState 会被**直接用来生成这一镜的首帧图**，所以必须写成「一张照片就能成立的静止状态」：谁在画面哪一侧、坐还是站、手在哪、视线落在谁身上、身上有没有还没完成的动作。不要写成动作流程（“他推开门走进去坐下”），也不要写这一镜结束后的结果。exitState 同理，写成能画出来的静止状态。
 14. 输出覆盖每个镜头；每个 prompt 不低于 180 字，不超过 900 字。缺少上述任一视觉层次时，重写到满足为止。
+14a. **动作母题去重**：同一个通用小动作（敲手指、指节敲桌、指尖点两下、转笔、搓硬币、摸下巴、推眼镜、撩头发、挑眉、点头）**全章最多用一次**；输入里的「已用过的手部母题」出现过的，这一镜不许再用。对话镜头优先用：眼神落在哪、呼吸停在哪、对方怎么反应、身体重心和距离变化、把东西推回去/收起来这类**这一场特有的动作**。宁可让人物什么都不做地听着，也不要给一个通用紧张小动作。
 15. 两人以上同框必须给 staging（几何字段，服务端会拿它算合法景别，写错会拦）：
     {"distance": 机位到两人中点的米数, "separation": 两人间距米数,
      "between": none/table/desk/coffee_table/counter/rail/glass/car/bed,
@@ -911,6 +1613,7 @@ CRITIC_SYSTEM_PROMPT = """CRITIC_V1
 4. 上一镜 exitState 是否能接上下一镜 entryState；镜头之间是否跳轴、跳空间或跳时间。
 5. dialogue 是否属于该镜头、说话角色是否正确、台词是否过长、是否要求画面显示字幕文字。
 6. 是否出现真实影视、演员、品牌、标志性台词或可识别 IP；是否出现不安全的未成年内容。
+6a. **动作母题是否重复**：几个镜头都在用同一种手部小动作（敲、点、转、搓）表达不同情绪？同一个通用小动作全章最多一次，重复的把其中一个改成这一场特有的动作，或者干脆让人物不动。
 7. prompt 是否混入“首帧/参考图/上一张图”等无效指令；字幕、水印、签名和 UI 文字要拦，剧情内匾额/石碑文字允许。
 8. prompt 是否过于摘要化、少于 180 字，是否只有“人物站着/看着/气氛紧张”这类空泛句；必须补足景别、镜头运动、走位、手部/呼吸/眼神微表演、前景层次、光线和材质。补细节时从导演 coverage、节拍 intent / summary / dialogue 中提炼，不要依赖原文，也不要把意图写成字面物体。
 9. 是否缺少 performance 或 subtext；台词 delivery 是否只有“平静地说”而没有停顿、气声、重音或尾音。发现问题必须补写，不能删减细节。
@@ -932,7 +1635,7 @@ SCRIPT_SYSTEM_PROMPT = """SCRIPTIFY_V1
 规则：
 1. script 是给人看的短剧本：每场包含【场景】（内/外景、时间、地点）、【动作】、按需的【台词】（角色名：「……」）、【表演】和【镜头】。台词只能来自输入的 dialogue，逐字保留；没有输入台词就不要新增。
 2. videoPrompt 是给 Seedance 的纯视觉提示词：只写地点、时间/天气、景别/机位、镜头运动、人物站位与走位、可见动作、微表情/呼吸/眼神、服装和头发受动作影响、前景层次、光线、质感；至少 180 字，建议 220–500 字，最多 1200 字。不要写“首帧/参考图/上一张图”，不要用剧情摘要或“气氛紧张”代替画面。剧情内匾额/石碑/招牌文字可以保留，字幕、水印、签名和台词字卡不要写。
-3. videoPrompt 要表达这一场的 intent（戏眼/潜台词/关系变化），不是把 summary 或原文逐句翻译成画面；不要画比喻、修辞、心理活动或抽象评价的字面物体。先写清空间和所有角色的初始位置，除明确从门外/画面外进入的角色外，不得凭空生成角色；家具位置在镜内固定，空椅必须对应被抱走角色原本坐的那把椅子。如果有台词，只描述人物说这句话时的可见口型、停顿、气声、表情和身体动作；不要把台词原文当作画面文字。每场必须有明确的表演节拍，不能站桩棒读；但表演要生活化、克制，靠停顿/呼吸/眼神/手部小动作推进，不要舞台腔、播音腔、吼叫、哭喊或用力过猛。一个镜头只完成一个主动作；破门、抓人、扛人、冲出等多步骤动作要拆成多镜或明确的长镜头链。机位必须有真实落脚点，住宅/室内不要航拍、高位俯压、穿墙或穿门。
+3. videoPrompt 要表达这一场的 intent（戏眼/潜台词/关系变化），不是把 summary 或原文逐句翻译成画面；不要画比喻、修辞、心理活动或抽象评价的字面物体。先写清空间和所有角色的初始位置，除明确从门外/画面外进入的角色外，不得凭空生成角色；家具位置在镜内固定，空椅必须对应本镜角色原本坐的那把椅子。如果有台词，只描述人物说这句话时的可见口型、停顿、气声、表情和身体动作；不要把台词原文当作画面文字。每场必须有明确的表演节拍，不能站桩棒读；但表演要生活化、克制，靠停顿/呼吸/眼神/重心推进，不要舞台腔、播音腔、吼叫、哭喊或用力过猛；通用的小动作（敲手指、点桌面、转笔）每章最多一次。一个镜头只完成一个主动作；破门、抓人、扛人、冲出等多步骤动作要拆成多镜或明确的长镜头链。机位必须有真实落脚点，住宅/室内不要航拍、高位俯压、穿墙或穿门。
 4. 严格复用给定的角色名和身份码，不新增角色，不改变身份、年龄、发型和固定服装；如果剧情需要换装，先保持现有造型，不要自行发明。
 5. 不引用真实影视作品、演员、品牌、标志性台词或可识别 IP；不写露骨性内容、血腥细节和仇恨内容。
 6. 输出必须覆盖输入中的每个 scene id；script 不超过 2000 字，videoPrompt 不低于 180 字、不超过 1200 字。
@@ -952,6 +1655,37 @@ JSON schema：
 """
 
 
+NARRATION_SYSTEM_PROMPT = """NARRATION_V2
+你是漫剧的分镜策划。任务：把小说的叙述句分到最合适的呈现载体，让成片尽量没有旁白。
+对输入的每一句输出一个对象：{"s": 句号, "kind": "...", "note": "..."}。
+
+kind 只能取这六个：
+- visual：能直接拍成画面/动作/环境。note 写"拍什么"（具体可见的东西）。
+- dialogue：能交给在场角色或路人说出来。note 写"谁来说"。
+- text：做成画面内文字（报纸、告示、招牌、票根、账本）。note 写"写在哪、写什么"，不超过 12 字。
+- graphic：**由程序绘制的界面/文书图层**（游戏面板、状态栏、系统提示、公告、榜单、成绩单、账本表格）。
+  判据：内容是成组的"字段/条文/数值"，形制固定、要逐字准确、会重复出现。
+  这类句子**不交给生图模型、也不写进画面提示词**，而是按字段数据在后期画出来。
+  note 写 graphicType + 关键字段，例如 "panel: 用户名/等级/金钱" 或 "notice: 考试日期/考场"。
+- voiceover：只能靠旁白。note 必须写清"为什么拍不出来"。
+- cut：不承载剧情，删。note 写"为什么可以删"。
+
+规则：
+1. 优先级：画面 > 台词 > 图形层 > 画面文字 > 旁白。能用画面解决就不许用旁白。
+2. 心理活动一律先想"用什么可见的表演/动作表达"，不要直接判成旁白。
+3. 交给角色说时必须符合他的知情范围，不能让人说出他不可能知道的事。
+4. 只有时间跳跃、空间跳跃、世界规则这三类才考虑 voiceover；动作和情绪不许用旁白。
+5. 全片 voiceover 目标 ≤8%：拿不准的句子优先 visual 或 cut。
+6. **字段化/条文式的句子必须判 graphic**，不许判 visual 让生图模型去画：
+   - 连续多行 "X：Y"（用户名、等级、金钱、装备…）→ panel
+   - 带"通告/告示/公告/须知/守则"的整条公文 → notice
+   - 连续多条引号短句、且都是新闻标题口吻 → newspaper
+   这些内容生图模型会写错字，程序画才准。
+7. 判 graphic 时只管"这一段由谁画"，不要管它怎么排版；不要为了凑 graphic 把普通读信、看告示的动作也判进去——**动作和反应永远是 visual**。
+8. 只输出 JSON：{"lines":[{"s":12,"kind":"visual","note":"..."}]}，不要解释、不要 Markdown。
+"""
+
+
 class EpisodeService:
     def __init__(
         self,
@@ -964,11 +1698,16 @@ class EpisodeService:
         self.config = config
         self.library = library
         self.asset_service = AssetService(config)
+        self.gallery = Gallery(config)
         self.bibles = bibles or CharacterBibleService(config, library)
         self.style_bible = style_bible or StyleBibleService(config)
         self.taste = taste or TasteStore(config)
         self.costs = CostService(config)
         self.lock = threading.RLock()
+        self.seed_audio = SeedAudioClient(config)
+        # 配音是分钟级任务（CPU 上 ~15s/句），不能挂在一次 HTTP 请求里。
+        # job 只是内存里的进度牌：页面刷新就重来，产物始终在 episode.json。
+        self._voice_jobs: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
     # taste (人工参与 → 偏好)
@@ -1008,6 +1747,27 @@ class EpisodeService:
                 numbers.append(int(match.group(1)))
         number = max(numbers, default=0) + 1
         return f"ep{number:04d}"
+
+    @staticmethod
+    def _novel_key(value: Any) -> str:
+        """小说名的归一化键：去空白、忽略大小写；空名归到 __untitled__。"""
+        return re.sub(r"\s+", "", str(value or "")).strip().lower() or "__untitled__"
+
+    def _next_project_no(self, novel_title: str) -> int:
+        """同一本小说下的下一个项目编号（不同画风/重制各占一个号）。"""
+        key = self._novel_key(novel_title)
+        highest = 0
+        for path in self._episode_files():
+            raw = read_json(path, None)
+            if not isinstance(raw, dict):
+                continue
+            if self._novel_key(raw.get("novelTitle")) != key:
+                continue
+            try:
+                highest = max(highest, int(raw.get("projectNo") or 0))
+            except (TypeError, ValueError):
+                continue
+        return highest + 1
 
     def _path(self, episode_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9_-]", "", episode_id)[:60]
@@ -1136,7 +1896,9 @@ class EpisodeService:
         first = next((item for item in keyframes if item.get("role") == "first"), None)
         if first and first.get("imageId"):
             scene["firstFrameImageId"] = first["imageId"]
-            scene["firstFrameKind"] = "keyframe"
+            # 从上一镜末帧接过来的首帧（chain）不能被改标签，否则视频提示词会少掉衔接说明
+            if str(scene.get("firstFrameKind") or "").strip().lower() != "chain":
+                scene["firstFrameKind"] = "keyframe"
         last = next((item for item in keyframes if item.get("role") == "last"), None)
         if last and last.get("imageId"):
             scene["lastFrameImageId"] = last["imageId"]
@@ -1324,6 +2086,18 @@ class EpisodeService:
                 return None
             return image
 
+        # 卡片封面优先：人工「设为封面」的那张，就是这一档要用的参考。
+        # 以前只按 image_ids 顺序取第一张，导致新生成的图挂上卡也换不掉旧参考。
+        cover = usable(character.base_image_id) if character.base_image_id else None
+        if cover is not None:
+            cover_style = normalize_style_key(cover.style_key) if cover.style_key else ""
+            if not current:
+                return cover.id, f"/media/thumbs/{quote(cover.thumb)}"
+            if cover_style == current and cover.style_revision >= current_revision:
+                return cover.id, f"/media/thumbs/{quote(cover.thumb)}"
+            if not cover_style and (not card_style or card_style == current):
+                return cover.id, f"/media/thumbs/{quote(cover.thumb)}"
+
         if current:
             for image_id in character.image_ids:
                 image = usable(image_id)
@@ -1345,6 +2119,72 @@ class EpisodeService:
             if image:
                 return image.id, f"/media/thumbs/{quote(image.thumb)}"
         return None
+
+    def _seed_reference_image(
+        self,
+        character: Character,
+        style_key: str = "",
+        exclude_image_ids: set[str] | None = None,
+    ) -> str:
+        """给「原文没写长相」的角色挑一张现有立绘当 img2img 种子。
+
+        只在性别和年龄带都对得上时才用：同人群加分、同风格加分、已被别的卡占用减分。
+        同集其它角色的脸必须排除（报童不能长成面包贩的样子）。
+        找不到合格的就返回空——宁可用纯提示词，也不拿错性别的脸去带偏。
+        """
+        drop = {str(item) for item in (exclude_image_ids or set()) if str(item)}
+        want_text = " ".join(
+            [character.name] + list(character.people or []) + list(character.tags or [])
+        )
+        want_band = age_band_of(want_text)
+        want_gender = gender_of(want_text)
+        want_people = {str(item).strip() for item in (character.people or []) if str(item).strip()}
+        if not (want_band or want_gender or want_people):
+            return ""
+        current = normalize_style_key(style_key) if str(style_key or "").strip() else ""
+        used = {
+            str(getattr(item, "base_image_id", "") or "")
+            for item in getattr(self.library, "characters", {}).values()
+        }
+        best_id = ""
+        best_score = 0
+        for image in getattr(self.library, "images", {}).values():
+            if image.source == "placeholder":
+                continue
+            if image.id in drop:
+                continue
+            if not (self.config.images_dir / image.file).exists():
+                continue
+            tags_text = " ".join(
+                list((image.categories or {}).get("人群") or [])
+                + list(image.tags or [])
+                + [image.title or ""]
+            )
+            band = age_band_of(tags_text)
+            gender = gender_of(tags_text)
+            # 缺标就不敢用：宁可纯文字，也别再把错脸当锚点
+            if want_band and band != want_band:
+                continue
+            if want_gender and gender != want_gender:
+                continue
+            score = 0
+            if {str(item) for item in ((image.categories or {}).get("人群") or [])} & want_people:
+                score += 5
+            if band and band == want_band:
+                score += 3
+            if gender and gender == want_gender:
+                score += 3
+            image_style = normalize_style_key(image.style_key) if image.style_key else ""
+            if current and image_style == current:
+                score += 3
+            elif current and image_style:
+                score -= 2
+            if image.id in used:
+                score -= 2
+            if score > best_score:
+                best_score = score
+                best_id = image.id
+        return best_id if best_score >= 6 else ""
 
     def _auto_link_cast(self, episode: dict[str, Any]) -> bool:
         """Resolve existing cards + their canonical reference without generating."""
@@ -1687,6 +2527,48 @@ class EpisodeService:
             self._save(episode)
             return self._public(episode)
 
+    def _scene_asset_for_location(self, episode_id: str, name: str) -> dict[str, Any] | None:
+        """按「地点名 + 本集 tag」找已存在的场景资产，避免重复建卡/图找不到。"""
+        clean = str(name or "").strip()
+        if not clean:
+            return None
+        episode_id = str(episode_id or "").strip()
+        for asset in self.asset_service.list("scene"):
+            if not isinstance(asset, dict):
+                continue
+            if str(asset.get("name") or "").strip() != clean:
+                continue
+            tags = [str(tag) for tag in (asset.get("tags") or [])]
+            if not episode_id or episode_id in tags:
+                return asset
+        return None
+
+    def _fixed_set_dressing(self, value: str) -> str:
+        """场景卡只留固定陈设；人物/载具/报童/步行机是另一层资产。"""
+        movable = (
+            "魔导步行机", "报童", "行人", "人群", "路人", "主角", "马车", "载具",
+            "牲口", "动物", "坐骑", "宠物", "卫兵", "商贩",
+        )
+        parts = [part.strip() for part in re.split(r"[、,，;；]", str(value or "")) if part.strip()]
+        kept = [part for part in parts if not any(term in part for term in movable)]
+        return "、".join(kept)
+
+    def _world_master_image_id(self, episode_id: str) -> str:
+        """找本集的世界母版图；场景卡生成时当参考，防止每次从文字重新发明建筑。"""
+        for asset in self.asset_service.list("scene"):
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            tags = [str(tag) for tag in (asset.get("tags") or [])]
+            if "世界母版" not in name and "world master" not in name.lower():
+                continue
+            if episode_id and episode_id not in tags:
+                continue
+            image_ids = [str(value) for value in (asset.get("imageIds") or []) if str(value).strip()]
+            if image_ids:
+                return image_ids[-1]
+        return ""
+
     def _ensure_asset_ids(self, episode: dict[str, Any]) -> dict[str, Any]:
         """Give episode-local cards stable IDs: SCN / PRP / CAST."""
         for index, item in enumerate(episode.get("locations") or [], start=1):
@@ -1783,12 +2665,105 @@ class EpisodeService:
                 best_len = len(name)
         return best
 
-    def _keyframe_prompt(self, episode: dict[str, Any], scene: dict[str, Any], refs: list[str], scene_ref: bool = False) -> str:
+    @staticmethod
+    def _frame_scale_label(scale: str) -> str:
+        return {
+            "wide": "全景/远景（先给空间与尺度）",
+            "close": "近景/特写（细节优先）",
+        }.get(str(scale or ""), "中景/中近景")
+
+    def _frame_mode(self, scene: dict[str, Any]) -> dict[str, Any]:
+        """这一镜的首尾帧属于哪一类（决定尾帧该怎么出、要不要出）。
+
+        - fixed      固定机位/只推进动作 → 尾帧用首帧派生，只改动作；
+        - same_scale 同景别小运镜       → 尾帧用首帧派生，只改构图位移；
+        - cross_scale 跨景别大运镜      → 首尾帧差异太大，一起送视频容易中途变形，
+                                          建议只用首帧 + 运镜，或拆成两镜。
+        """
+        start, end = timing_layer.framing_pair(scene.get("shotSize"))
+        delta = abs(end - start) if start is not None and end is not None else 0
+        camera = f"{scene.get('camera') or ''} {scene.get('action') or ''}"
+        if delta >= 3 or any(hint in camera for hint in ("航拍", "俯冲", "穿过", "擦过", "掠过", "钻过")):
+            return {
+                "mode": "cross_scale",
+                "delta": delta,
+                "label": "跨景别运镜",
+                "hint": "起落幅差得远：首尾帧一起送视频容易中途变形。建议只用首帧 + 运镜提示，或拆成两镜硬切。",
+            }
+        if delta >= 1:
+            return {
+                "mode": "same_scale",
+                "delta": delta,
+                "label": "同景别运镜",
+                "hint": "尾帧要以首帧为底图派生（只改构图位移），两张各自文生图一定会漂。",
+            }
+        return {
+            "mode": "fixed",
+            "delta": delta,
+            "label": "固定机位 / 只推进动作",
+            "hint": "尾帧要以首帧为底图派生（只改动作与道具位置），不要重新构图。",
+        }
+
+    def _frame_plan(self, scene: dict[str, Any], role: str) -> dict[str, Any]:
+        """这一镜的**首帧**和**尾帧**分别画什么。
+
+        同一镜的首帧是起幅、尾帧是落幅，景别、状态、人物是否入画都可能不同：
+        航拍俯冲的开场，首帧是集市全景（人物可以完全不出现），尾帧才是摊前两人中景。
+        以前两者共用一份「只画第一帧」的提示词，所以首帧和尾帧长得一样。
+        """
+        role = "last" if str(role or "").strip().lower() == "last" else "first"
+        start, end = timing_layer.framing_pair(scene.get("shotSize"))
+        depth = start if role == "first" else end
+        if depth is None:
+            scale = shot_lod_layer.classify(scene.get("shotSize") or scene.get("title") or "")
+        elif depth <= 2:
+            scale = "wide"
+        elif depth <= 5:
+            scale = "medium"
+        else:
+            scale = "close"
+        state = str(
+            (scene.get("exitState") if role == "last" else scene.get("entryState")) or ""
+        ).strip()
+        if not state:
+            state = str(scene.get("prompt") or "").strip()
+        names = [str(name) for name in (scene.get("characters") or []) if str(name).strip()]
+        cast_in_frame = bool(names)
+        if role == "first" and scale == "wide":
+            # 大远景/航拍的起幅常常还没落到人：只有写明人在画面里才算入画，
+            # 否则不许把主角放大成特写（这正是之前「首帧只给莉娜特写」的成因）。
+            body = state + " " + str(scene.get("action") or "")
+            if re.search(r"尚未|还没|未落到|还没落到|只有人流|无人|不见人|空镜|还没入画", body):
+                cast_in_frame = False
+            elif not any(name in body for name in names):
+                cast_in_frame = False
+        return {
+            "role": role,
+            "depth": depth,
+            "scale": scale,
+            "state": state,
+            "castInFrame": cast_in_frame,
+            "label": "尾帧（落幅）" if role == "last" else "首帧（起幅）",
+        }
+
+    def _keyframe_prompt(
+        self,
+        episode: dict[str, Any],
+        scene: dict[str, Any],
+        refs: list[str],
+        scene_ref: bool = False,
+        role: str = "first",
+        prev_frame_note: str = "",
+        anchor_note: str = "",
+    ) -> str:
+        plan = self._frame_plan(scene, role)
         style_key = _episode_style_key(episode)
         tone_data = tone_layer.tone_for_episode(episode)
         preset = resolve_style(style_key)
         style_suffix = self.style_bible.prompt_suffix(str(episode.get("id") or ""))
         style_negative = self.style_bible.negative_suffix(str(episode.get("id") or ""))
+        director_block = self._director_image_block(episode)
+        world_line = self._world_culture_line(episode)
         taste_hint, taste_bans = self._taste_hints(episode)
         negative = "；".join(
             part.strip("；;。 ")
@@ -1796,17 +2771,37 @@ class EpisodeService:
             if part.strip()
         )
         cast_by_name = {str(member.get("name")): member for member in (episode.get("cast") or [])}
+        shot_scale = plan["scale"]
         cast_lines: list[str] = []
         ability_lines: list[str] = []
-        for name in scene.get("characters") or []:
+        lod_lines: list[str] = []
+        for name in (scene.get("characters") if plan["castInFrame"] else []) or []:
             member = cast_by_name.get(str(name)) or {}
             character_id = str(member.get("characterId") or "")
             character = self.library.get_character(character_id) if character_id else None
             if character:
-                cast_lines.append(f"{name}：{look_text(character)}")
+                # 表情/脸朝向属于「这一张怎么拍」，镜头自己有；cast 行里剥掉，
+                # 否则卡片上的「正面，头部正对镜头」会和「回头看向门口」打架。
+                lod = shot_lod_layer.lod_for(member, shot_scale)
+                lod_text = str(lod.get("text") or "").strip()
+                if lod_text:
+                    cast_lines.append(f"{name}：{lod_text}")
+                    if lod.get("line"):
+                        lod_lines.append(str(lod["line"]))
+                else:
+                    cast_lines.append(f"{name}：{strip_pose(look_text(character))}")
+                    lod_lines.append(shot_lod_layer.generic_line(str(name), shot_scale))
                 line = gag_ability_line(str(name), character) if gag_enabled(episode) else ""
                 if line:
                     ability_lines.append(line)
+        visibility_text = str(scene.get("entryState") or "").strip()
+        if not visibility_text:
+            visibility_text = str(scene.get("prompt") or "")
+        if shot_scale == "close" and re.search(r"看不到|遮住|压住|挡住|背对|只露|只剩", visibility_text):
+            lod_lines.append(
+                "遮挡优先：本帧被帽檐/前景遮住的细节不要强行露出；LOD 只在可见时生效，"
+                "不要为了展示泪痣/眼睛把帽子掀开或改机位。"
+            )
         gag_on = gag_enabled(episode)
         comedy_negative = gag_negative_extra(scene, style_key, enabled=gag_on) if gag_on else ""
         if comedy_negative:
@@ -1822,6 +2817,11 @@ class EpisodeService:
             refs_note = (
                 f"第 1 张是**场景参考图**：只锁定空间结构、家具位置、陈设和光线方向，不要复制其中的人物、文字或水印；"
                 f"其余 {len(refs) - 1} 张是**角色参考图**：只锁定脸型、发型、发色、体型和固定服装。"
+            )
+        if anchor_note and refs and not scene_ref:
+            refs_note = (
+                "参考图就是本镜首帧：只锁定人物、服装、光线方向、背景陈设与机位，"
+                "不要复刻它的动作状态；动作要往前推进一点点。"
             )
         cast_lock = ""
         eyeline_lock = ""
@@ -1842,17 +2842,29 @@ class EpisodeService:
             )
         shot_body = str(scene.get("videoPrompt") or scene.get("prompt") or "").strip()
         camera_line = re.split(r"[。；;]", shot_body, maxsplit=1)[0].strip() if shot_body else ""
-        entry_state = str(scene.get("entryState") or "").strip()
-        # 首帧只画「开始的那一瞬」。整条镜头的动作描述交给视频，不进这一张图——
-        # 否则图片模型会把推杯、缩肩、转身全塞进一帧，画出「事情已经做完」的画面。
-        frame_content = "；".join(
-            part
-            for part in (
-                f"机位与景别：{camera_line[:120]}" if camera_line else "",
-                f"这一镜开始的一瞬：{(entry_state or '动作刚开始、尚未完成的那一瞬')[:220]}",
+        state_text = plan["state"]
+        role = plan["role"]
+        # 首帧只画「起幅那一瞬」，尾帧只画「落幅那一瞬」。整条镜头的动作交给视频，
+        # 不进单帧图——否则一张图里会出现"事情已经做完"或"首尾帧长一样"。
+        if role == "last":
+            frame_content = "；".join(
+                part
+                for part in (
+                    f"机位与景别：落幅 {self._frame_scale_label(plan['scale'])}",
+                    f"这一镜结束的一瞬（落幅）：{(state_text or '动作已经完成、人物停在落幅位置')[:220]}",
+                )
+                if part
             )
-            if part
-        )
+        else:
+            frame_content = "；".join(
+                part
+                for part in (
+                    f"机位与景别：起幅 {self._frame_scale_label(plan['scale'])}"
+                    + (f"（{camera_line[:100]}）" if camera_line else ""),
+                    f"这一镜开始的一瞬（起幅）：{(state_text or '动作刚开始、尚未完成的那一瞬')[:220]}",
+                )
+                if part
+            )
         gag_lines = gag_image_lines(scene, style_key, enabled=gag_enabled(episode))
         if gag_lines:
             # 喜剧镜头的关键帧要画「笑点定格」，正剧的「只画第一帧、别画结果」会把它掐掉。
@@ -1860,47 +2872,80 @@ class EpisodeService:
                 "这一镜的笑点本身就是一张定格：直接画变形完成后的那一瞬（方块头 / 缩小 / 白眼都要画出来），"
                 "不要画「准备变形」的过程，也不要把整条镜头的动作压进同一张图。"
             )
+        elif role == "last":
+            timing_lock = (
+                "只画这一镜的**最后一帧**（落幅）：动作已经完成、人物已经停在该停的位置，"
+                "不要画成动作刚开始的样子，也不要把整条镜头压进同一张图。"
+            )
         else:
             timing_lock = (
-                "只画这一镜的第一帧：表现动作开始之前或刚开始的瞬间，不是中段，也不是结尾。"
+                "只画这一镜的**第一帧**（起幅）：表现动作开始之前或刚开始的瞬间，不是中段，也不是结尾。"
                 "不要提前画出动作结果（杯子已经递到手里、人已经坐下、人已经转身、门已经关上等）；"
                 "也不要把整条镜头的动作压进同一张图。"
+            )
+        if plan["role"] == "first" and plan["scale"] == "wide" and (scene.get("characters") or []):
+            # 起幅是大远景/航拍：这里是环境与尺度，不要为了"角色出场"把人放大成特写。
+            lod_lines.append(
+                "起幅是大远景/航拍：先给空间、尺度、人流和光；绑定角色只以剪影、局部或人群中的一小点出现，"
+                "不要在这一帧给人物近景/特写，也不要为了露脸改机位。"
             )
         # 构图不再用固定常数（“中近景 60% 以上”）：先算机位距离、两人间距、
         # 中间物与画幅，再推头高区间和遮挡预算。换场景/换桌子/换画幅时，
         # 这一层会跟着变，阈值与标定方法见 docs/STAGING.md。
         staging_info = staging_from_scene(scene, episode)
-        framing_lock = staging_framing_lock(staging_info)
+        if plan["scale"] == "wide":
+            # 起幅是全景/航拍：不能套用"中景 + 吧台遮挡"的人物构图锁，
+            # 否则图片模型会把这一帧直接画成莉娜特写（首帧/尾帧就长一样了）。
+            framing_lock = (
+                "景别锁定：大远景/全景。先给空间、尺度、人流、陈设和光；"
+                "绑定角色只作为环境里的小剪影、局部或人群中的一点出现，"
+                "不要把任何角色放大成中景/近景，这一帧不是人物特写。"
+            )
+        else:
+            framing_lock = staging_framing_lock(staging_info)
         tone_lock = tone_layer.keyframe_block(tone_data, scene) if tone_data else ""
+        # 关键帧/尾帧以前完全不带道具卡，尾帧把黑面包画成金黄面包就是这么来的
+        prop_locks, prop_banned = prop_lock_lines(episode, scene)
+        if prop_banned:
+            negative = "；".join(part for part in (negative, "；".join(prop_banned)) if part)
         return "\n".join(
             part for part in (
                 "单帧关键画面，电影级构图，画面只表现一个瞬间，不要多格/分镜排版/漫画格。",
                 f"画面比例：{episode.get('ratio') or '16:9'}。",
+                (f"镜头衔接：{prev_frame_note}" if prev_frame_note else ""),
+                (f"与首帧一致：{anchor_note}" if anchor_note else ""),
                 frame_content,
                 timing_lock,
                 framing_lock,
                 tone_lock,
                 f"场景：{scene.get('setting') or ''}",
+                *prop_locks,
                 "角色：" + "；".join(cast_lines) if cast_lines else "",
                 cast_lock,
+                *lod_lines,
                 *(ability_lines),
                 *gag_lines,
                 eyeline_lock,
                 (
-                    "关键帧必须同时出现本镜的所有绑定角色，并让他们处在可被抱起/被控制/被注视的合理位置；"
+                    "关键帧必须同时出现本镜的所有绑定角色，并让他们处在彼此可交互、可被注视的合理位置；"
                     "不能只画空椅、空房间或空荡门口，再把角色留给视频模型凭空生成。"
                     if cast_lines else ""
                 ),
-                "空间布局锁定：门、桌、椅、窗和家具位置固定；空椅只能是被抱走角色原本坐的同一把椅子，不要新增家具。",
+                "空间布局锁定：门、桌、椅、窗和家具位置固定；空椅只能对应本镜角色原本坐的那把椅子，不要新增家具。",
                 "室内生活场景要有生活痕迹：桌面物品、鞋架、衣物、墙面便签等；不要只画一把孤立椅子或空墙。",
-                f"项目风格：{style_suffix}。" if style_suffix else "",
+                f"{style_suffix}。" if style_suffix else "",
                 (
                     f"画风：{style_visual_line(style_key)}。"
                     if style_visual_line(style_key) else ""
                 ),
+                f"{world_line}。" if world_line else "",
+                (
+                    f"导演风格：\n{director_block}"
+                    if director_block else ""
+                ),
                 f"习惯偏好（保留这些细节）：{taste_hint}。" if taste_hint else "",
                 refs_note,
-                "保持人物身份、服装和场景空间一致；动作自然，允许抓拍感；不要字幕、水印、签名、UI 文字、额外人物或乱码。",
+                "保持人物身份、服装和场景空间一致；动作自然，允许抓拍感；不要字幕、UI 文字、额外人物或乱码。",
                 (
                     f"反向约束（画面不要出现）：{negative}。"
                     if negative else ""
@@ -1933,6 +2978,824 @@ class EpisodeService:
         except Exception:
             return 0.0, "评分不可用"
 
+    def link_prev_last_frame(self, episode_id: str, scene_id: str) -> dict[str, Any]:
+        """把**上一镜的尾帧**直接接成这一镜的首帧（长镜头首尾相连，不花出图钱）。
+
+        长镜头被拆成多段时，切点两边应该是同一帧：上一段的末帧就是下一段的首帧，
+        否则接起来会跳（人物位置、构图、光位都会重来一遍）。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            ordered = sorted(
+                [s for s in (episode.get("scenes") or []) if isinstance(s, dict) and not s.get("trashed")],
+                key=lambda s: int(s.get("index") or 0),
+            )
+            position = next(
+                (index for index, scene in enumerate(ordered) if str(scene.get("id")) == str(scene_id)),
+                None,
+            )
+            if position is None:
+                raise KeyError("分镜不存在")
+            if position == 0:
+                raise ValueError("这是第一镜，前面没有上一镜可接")
+            scene = ordered[position]
+            previous = ordered[position - 1]
+            image_id = str(previous.get("lastFrameImageId") or "").strip()
+            if not image_id:
+                raise ValueError(
+                    f"上一镜（{previous.get('id')}）还没有尾帧：先给它出尾帧，"
+                    "或用长镜头生成后自动提取末帧"
+                )
+            image = self.library.get_image(image_id)
+            if not image:
+                raise ValueError("上一镜尾帧的图片文件不存在")
+            keyframes = [item for item in (scene.get("keyframes") or []) if isinstance(item, dict)]
+            existing = next((item for item in keyframes if item.get("role") == "first"), None)
+            note = f"（沿用上一镜 {previous.get('id')} 的尾帧）"
+            if existing:
+                existing["imageId"] = image_id
+                existing["prompt"] = note
+            else:
+                keyframes.append(
+                    {
+                        "keyframeId": self._new_keyframe_id(str(scene.get("id") or ""), 0),
+                        "imageId": image_id,
+                        "sceneId": str(scene.get("id") or ""),
+                        "role": "first",
+                        "order": 0,
+                        "event": "",
+                        "prompt": note,
+                        "created": now_iso(),
+                    }
+                )
+            scene["keyframes"] = keyframes
+            # 让这张图也出现在首帧候选里：否则弹窗里只有一行 ID，人工挑选时看不到图
+            candidates = [item for item in (scene.get("keyframeCandidates") or []) if isinstance(item, dict)]
+            if not any(str(item.get("imageId")) == str(image_id) for item in candidates):
+                candidates.append(
+                    {
+                        "imageId": image_id,
+                        "imageUrl": f"/media/images/{getattr(image, 'file', '')}",
+                        "thumbUrl": f"/media/thumbs/{getattr(image, 'thumb', '') or ''}",
+                        "score": 0.0,
+                        "scoreNote": f"沿用上一镜 {previous.get('id')} 尾帧",
+                        "source": "prev_last",
+                        "created": now_iso(),
+                    }
+                )
+            scene["keyframeCandidates"] = candidates[-16:]
+            scene["keyframeImageIds"] = [
+                str(item.get("imageId")) for item in scene["keyframeCandidates"] if item.get("imageId")
+            ]
+            scene["keyframeStatus"] = "selected"
+            scene["firstFrameImageId"] = image_id
+            scene["keyframeImageId"] = image_id
+            scene["firstFrameKind"] = "chain"
+            scene["firstFrameSource"] = "prev_last"
+            scene["firstFrameFromSceneId"] = str(previous.get("id") or "")
+            scene["firstFrameFromImageId"] = image_id
+            scene["chainFromExitState"] = str(previous.get("exitState") or "")
+            scene["chainFromCamera"] = str(previous.get("camera") or "")
+            scene["updated"] = now_iso()
+            self._sync_scene_keyframe_fields(scene)
+            self._save(episode)
+            return self._public(episode)
+
+    def autofill_prop_locks(self, episode_id: str, force: bool = False) -> dict[str, Any]:
+        """用文本模型给道具卡补「必画特征 + 禁画清单」。
+
+        为什么需要：模型不认识"中世纪黑面包"，看到"面包"就画金黄法棍。
+        人写一遍很累，而且每换一本书都要重来——让文本模型按道具卡 + 世界观写，
+        写完存进卡片，之后每次出图/出视频都自动带上，不用再靠运气。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            props = [item for item in (episode.get("props") or []) if isinstance(item, dict)]
+            targets = [
+                item for item in props
+                if force or not str(item.get("visualLock") or "").strip()
+            ]
+            if not targets:
+                return self._public(episode)
+            settings = self.config.load_settings()
+            client, text_model, provider = self._text_llm(settings)
+            culture = episode.get("worldCulture") or {}
+            payload = {
+                "世界观": {
+                    "label": culture.get("label") or "",
+                    "script": culture.get("script") or "",
+                    "signagePolicy": culture.get("signagePolicy") or "",
+                },
+                "道具": [
+                    {
+                        key: item.get(key)
+                        for key in ("id", "name", "description", "material", "color", "state")
+                    }
+                    for item in targets
+                ],
+            }
+        raw = client.chat_json(
+            [
+                {"role": "system", "content": PROP_LOCK_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            model=text_model,
+            temperature=0.3,
+            max_tokens=4000,
+        )
+        written = 0
+        with self.lock:
+            episode = self._load(episode_id)
+            by_name = {
+                str(item.get("name") or "").strip(): item
+                for item in (episode.get("props") or [])
+                if isinstance(item, dict)
+            }
+            by_id = {
+                str(item.get("id") or "").strip(): item
+                for item in (episode.get("props") or [])
+                if isinstance(item, dict)
+            }
+            for item in raw.get("props") or []:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or "").strip()
+                prop = by_name.get(name) or by_id.get(str(item.get("id") or "").strip())
+                if prop is None:
+                    continue
+                lock = str(item.get("visualLock") or "").strip()
+                forbidden = [
+                    str(value).strip()[:24]
+                    for value in (item.get("forbidden") or [])
+                    if str(value).strip()
+                ][:6]
+                if lock:
+                    prop["visualLock"] = lock[:400]
+                    written += 1
+                if forbidden:
+                    prop["forbidden"] = forbidden
+                prop["lockModel"] = text_model
+                prop["lockProvider"] = provider
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
+    def frame_consistency(self, episode_id: str, scene_id: str) -> dict[str, Any]:
+        """比这一镜锁定的首帧和尾帧（本地像素比较，不花钱）。"""
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (item for item in (episode.get("scenes") or []) if str(item.get("id")) == str(scene_id)),
+                None,
+            )
+            if not scene:
+                raise KeyError("分镜不存在")
+            first_id = str(scene.get("firstFrameImageId") or "").strip()
+            last_id = str(scene.get("lastFrameImageId") or "").strip()
+            if not first_id or not last_id:
+                raise ValueError("这一镜还没有同时锁定首帧和尾帧")
+            first_image = self.library.get_image(first_id)
+            last_image = self.library.get_image(last_id)
+            if not first_image or not last_image:
+                raise ValueError("首帧或尾帧的图片文件不存在")
+            first_path = self.config.images_dir / first_image.file
+            last_path = self.config.images_dir / last_image.file
+            result = frame_check.compare(first_path, last_path)
+            result.update(
+                {
+                    "sceneId": str(scene.get("id") or ""),
+                    "firstFrameImageId": first_id,
+                    "lastFrameImageId": last_id,
+                    "frameMode": self._frame_mode(scene),
+                }
+            )
+            return result
+
+    @staticmethod
+    def _speech_rate_for(rate: float) -> int:
+        """把 1.25× 这种倍率换成 Seed-Audio 的 speech_rate。
+
+        API 用的是整数档，具体刻度没有公开文档，先按「每 1% 记 1」线性映射，
+        再用实测时长回读校准（见 tools/voice_first.py）。
+        """
+        try:
+            value = float(rate)
+        except (TypeError, ValueError):
+            value = 1.0
+        return int(max(-60, min(80, round((value - 1.0) * 100))))
+
+    def _ffmpeg(self) -> str:
+        binary = shutil.which("ffmpeg")
+        if not binary:
+            raise ValueError("找不到 ffmpeg，无法拼接语音")
+        return binary
+
+    def _merge_audio(self, parts: list[Path], target: Path, gap: float = 0.06) -> Path:
+        """把分句音频拼成一条，句间留一点点气口。"""
+        if not parts:
+            raise ValueError("没有可拼接的音频")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if len(parts) == 1:
+            shutil.copy2(parts[0], target)
+            return target
+        ffmpeg = self._ffmpeg()
+        silence = target.with_name(f".silence-{secrets.token_hex(4)}.wav")
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+             "-t", f"{gap:.3f}", str(silence)],
+            capture_output=True,
+        )
+        list_file = target.with_name(f".concat-{secrets.token_hex(4)}.txt")
+        lines = []
+        for index, part in enumerate(parts):
+            lines.append(f"file '{part.as_posix()}'")
+            if index < len(parts) - 1:
+                lines.append(f"file '{silence.as_posix()}'")
+        list_file.write_text("\n".join(lines), encoding="utf-8")
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+             "-ar", "44100", "-ac", "1", str(target)],
+            capture_output=True,
+        )
+        for temp in (silence, list_file):
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not target.exists():
+            raise ValueError("语音拼接失败")
+        return target
+
+    @staticmethod
+    def _director_voice_prompt(
+        *,
+        setting: str,
+        role: str,
+        emotion: str,
+        tone: str,
+        line_text: str,
+        performance: str = "像真的在跟对面的人吵架，说给对方听，不是念给观众听",
+        forbidden: list[str] | None = None,
+    ) -> str:
+        """导演式配音提示词（v3 模板）。
+
+        Seed-Audio 没有情绪参数，表演只能靠 prompt；实测把"场景/角色/情绪/语气/表演"
+        分开写，比堆形容词管用得多——尤其是「说给对面的人听，不是念给观众听」这句，
+        它把"朗读腔"按下去，语气才立得住。
+        """
+        parts = [
+            f"场景：{str(setting or '室内')[:120]}",
+            f"角色：{str(role or '成年女性，声音中性')[:120]}",
+            f"情绪：{str(emotion or '平静')[:80]}",
+            f"语气：{str(tone or '自然说话')[:160]}",
+            f"表演：{str(performance or '像真的在说话，不是念稿')[:160]}",
+            f"台词只说这一段：「{line_text}」。不得增删台词。",
+        ]
+        bans = [str(item).strip() for item in (forbidden or []) if str(item).strip()]
+        parts.append("禁止：" + "、".join(bans[:8]) + "。")
+        parts.append("不得添加背景音乐或其他人声。")
+        return "".join(parts)
+
+    def _apply_voice_fx(self, path: Path, semitones: float = 0.0, compress: bool = False) -> Path:
+
+        """给整句语音做后处理：降/升调 + 压缩。
+
+        模型对"年轻女声"的先验偏甜，光靠提示词压不住；降 2–3 个半音 + 压缩
+        能立刻把"娇"削掉，而且不改变时长（asetrate + atempo 抵消）。
+        """
+        try:
+            semitones_value = float(semitones)
+        except (TypeError, ValueError):
+            semitones_value = 0.0
+        if not semitones_value and not compress:
+            return path
+        ffmpeg = self._ffmpeg()
+        ratio = 2.0 ** (semitones_value / 12.0)
+        tempo = 1.0 / ratio
+        filters = []
+        if semitones_value:
+            filters.append(f"asetrate=44100*{ratio:.6f},aresample=44100,atempo={tempo:.6f}")
+        if compress:
+            filters.append("acompressor=threshold=-20dB:ratio=3:attack=5:release=120")
+        if not filters:
+            return path
+        target = path.with_name(path.stem + "-fx.wav")
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
+             "-af", ",".join(filters), "-ar", "44100", "-ac", "1", str(target)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0 or not target.exists():
+            LOGGER.warning("语音后处理失败，保留原声：%s", (result.stderr or "")[:200])
+            return path
+        return target
+
+    @staticmethod
+    def _wav_seconds(path: Path) -> float:
+
+        import wave
+
+        with wave.open(str(path), "rb") as handle:
+            return round(handle.getnframes() / float(handle.getframerate() or 1), 3)
+
+    def synthesize_dialogue(
+        self,
+        episode_id: str,
+        scene_ids: list[str] | None = None,
+        *,
+        force: bool = False,
+        voice_hint: str = "",
+    ) -> dict[str, Any]:
+        """语音先行：把台词念出来，量出真实时长，写回镜头时长。
+
+        顺序是「先声音、后画面」：镜头时长不再靠估，而是这条语音真有多长。
+        分句倍率会换算成 speech_rate 分别合成，再拼成整句。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            selected = {str(value) for value in (scene_ids or [])}
+            jobs: list[dict[str, Any]] = []
+            for scene in episode.get("scenes") or []:
+                if not isinstance(scene, dict) or scene.get("trashed"):
+                    continue
+                if selected and str(scene.get("id")) not in selected:
+                    continue
+                for index, line in enumerate(scene.get("dialogue") or []):
+                    if not isinstance(line, dict):
+                        continue
+                    text_value = str(line.get("line") or "").strip()
+                    if not text_value:
+                        continue
+                    if line.get("audioFile") and not force:
+                        continue
+                    segments = [
+                        seg for seg in (line.get("segments") or [])
+                        if isinstance(seg, dict) and str(seg.get("text") or "").strip()
+                    ] or [{"text": text_value, "rate": 1.0}]
+                    intent = ""
+                    for beat in episode.get("beats") or []:
+                        if str(beat.get("id")) == str(scene.get("beatId")):
+                            intent = str(beat.get("intent") or "")
+                            break
+                    jobs.append(
+                        {
+                            "sceneId": str(scene.get("id")),
+                            "index": index,
+                            "segments": segments,
+                            "speaker": str(line.get("speaker") or ""),
+                            "delivery": str(line.get("delivery") or ""),
+                            "setting": str(scene.get("setting") or ""),
+                            "intent": intent[:120],
+                            "sceneStyle": str(scene.get("voiceStyle") or ""),
+                            "lineStyle": str(line.get("voiceStyle") or ""),
+                        }
+                    )
+            if not jobs:
+                return self._public(episode)
+            audio_dir = self.config.episodes_dir / str(episode.get("id") or episode_id) / "audio"
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            # 角色音色卡：cast[].voice = {refAudio, hint}；没有就用全局 voice_hint
+            voice_by_speaker: dict[str, dict[str, Any]] = {}
+            for member in episode.get("cast") or []:
+                if not isinstance(member, dict):
+                    continue
+                card = member.get("voice") if isinstance(member.get("voice"), dict) else None
+                if not card:
+                    continue
+                ref_path = None
+                ref_value = str(card.get("refAudio") or "").strip()
+                if ref_value:
+                    candidate = self.config.vault_dir / ref_value
+                    if candidate.exists():
+                        ref_path = candidate
+                post = card.get("postProcess") if isinstance(card.get("postProcess"), dict) else {}
+                base = card.get("base") if isinstance(card.get("base"), dict) else {}
+                voice_by_speaker[str(member.get("name") or "")] = {
+                    "ref": ref_path,
+                    # 基本音色：这个人是谁，不随场景变
+                    "role": str(base.get("role") or card.get("role") or card.get("hint") or ""),
+                    "defaultStyle": str(base.get("defaultStyle") or card.get("defaultStyle") or "daily"),
+                    "semitones": float(post.get("semitones") or 0),
+                    "compress": bool(post.get("compress")),
+                }
+
+        from .seed_audio import SeedAudioClient
+
+        client = SeedAudioClient(self.config)
+        results: list[dict[str, Any]] = []
+        for job in jobs:
+            parts: list[Path] = []
+            segment_seconds: list[float] = []
+            tag = f"{job['sceneId']}-{job['index']}"
+            for seg_index, segment in enumerate(job["segments"]):
+                target = audio_dir / f"line-{tag}-{seg_index}.wav"
+                rate = self._speech_rate_for(segment.get("rate") or 1.0)
+                try:
+                    speaker_voice = voice_by_speaker.get(job.get("speaker") or "", {})
+                    # 风格：这一句指定的 > 这一场指定的 > 从语气/意图推断 > 角色的默认
+                    style_id = (
+                        job.get("lineStyle")
+                        or job.get("sceneStyle")
+                        or voice_style.infer(job.get("delivery"), job.get("intent"))
+                        or speaker_voice.get("defaultStyle")
+                        or voice_style.DEFAULT_STYLE
+                    )
+                    style = voice_style.resolve(style_id)
+                    director_prompt = voice_style.build_prompt(
+                        setting=job.get("setting") or "",
+                        role=str(speaker_voice.get("role") or voice_hint),
+                        style=style,
+                        line_text=str(segment["text"]),
+                    )
+                    client.generate(
+                        str(segment["text"]),
+                        target,
+                        speech_rate=rate,
+                        ref_audio=speaker_voice.get("ref"),
+                        raw_prompt=director_prompt,
+                    )
+                except Exception as exc:
+                    results.append({"job": job, "error": f"{type(exc).__name__}: {exc}"})
+                    break
+                parts.append(target)
+                segment_seconds.append(self._wav_seconds(target))
+            else:
+                merged = self._merge_audio(parts, audio_dir / f"line-{tag}.wav")
+                speaker_voice = voice_by_speaker.get(job.get("speaker") or "", {})
+                if speaker_voice.get("semitones") or speaker_voice.get("compress"):
+                    merged = self._apply_voice_fx(
+                        merged,
+                        semitones=float(speaker_voice.get("semitones") or 0),
+                        compress=bool(speaker_voice.get("compress")),
+                    )
+                results.append(
+                    {
+                        "job": job,
+                        "path": merged,
+                        "seconds": self._wav_seconds(merged),
+                        "segments": segment_seconds,
+                    }
+                )
+
+        written = 0
+        with self.lock:
+            episode = self._load(episode_id)
+            by_id = {
+                str(scene.get("id")): scene
+                for scene in (episode.get("scenes") or [])
+                if isinstance(scene, dict)
+            }
+            for result in results:
+                if result.get("error"):
+                    continue
+                scene = by_id.get(result["job"]["sceneId"])
+                if not scene:
+                    continue
+                dialogue = scene.get("dialogue") or []
+                index = result["job"]["index"]
+                if index >= len(dialogue) or not isinstance(dialogue[index], dict):
+                    continue
+                line = dialogue[index]
+                line["audioFile"] = str(result["path"].relative_to(self.config.vault_dir)).replace("\\", "/")
+                line["audioSeconds"] = result["seconds"]
+                line["audioSegments"] = result["segments"]
+                written += 1
+            # 用真实语音重排镜头时长：语音 + 0.6s 表演留白，夹在 4–15 秒
+            for scene in episode.get("scenes") or []:
+                audio_total = round(
+                    sum(
+                        float(line.get("audioSeconds") or 0)
+                        for line in (scene.get("dialogue") or [])
+                        if isinstance(line, dict)
+                    ),
+                    2,
+                )
+                if not audio_total:
+                    continue
+                scene["audioSeconds"] = audio_total
+                # 语音只是下限之一：航拍落幅、动作链、读图需要的秒数同样不能砍
+                floor = int(timing_layer.shot_floor(scene).get("floor") or SCENE_MIN_DURATION)
+                desired = max(
+                    SCENE_MIN_DURATION,
+                    min(SCENE_MAX_DURATION, max(floor, int(math.ceil(audio_total + 0.6)))),
+                )
+                if int(scene.get("duration") or 0) != desired:
+                    scene["durationPlanned"] = int(scene.get("duration") or 0)
+                    scene["duration"] = desired
+                    scene["durationSource"] = "voice"
+                    scene["durationReason"] = f"{desired}s = 实测语音 {audio_total}s + 0.6s 表演留白"
+                if audio_total + 0.6 > SCENE_MAX_DURATION:
+                    _warn_once(
+                        episode,
+                        f"{scene.get('id')}：语音超长",
+                        f"{scene.get('id')}「{scene.get('title') or ''}」的语音实测 {audio_total}s，"
+                        f"超过单镜 {SCENE_MAX_DURATION}s 上限，需要拆镜或删句。",
+                    )
+            # 节拍跟着镜头走
+            for beat in episode.get("beats") or []:
+                rows = [
+                    scene for scene in (episode.get("scenes") or [])
+                    if str(scene.get("beatId")) == str(beat.get("id")) and not scene.get("trashed")
+                ]
+                if not rows:
+                    continue
+                total = sum(int(scene.get("duration") or 0) for scene in rows)
+                beat["durationPlanned"] = int(beat.get("targetDuration") or 0)
+                beat["targetDuration"] = total
+                beat["actualSeconds"] = total
+                beat["audioSeconds"] = round(
+                    sum(float(scene.get("audioSeconds") or 0) for scene in rows), 2
+                )
+                if beat["audioSeconds"]:
+                    beat["speechSeconds"] = beat["audioSeconds"]
+            episode["measuredSeconds"] = sum(
+                int(scene.get("duration") or 0)
+                for scene in (episode.get("scenes") or [])
+                if isinstance(scene, dict) and not scene.get("trashed")
+            )
+            episode["measuredSpeechSeconds"] = round(
+                sum(float(beat.get("audioSeconds") or 0) for beat in (episode.get("beats") or [])), 2
+            )
+            episode["updated"] = now_iso()
+            self._save(episode)
+            payload = self._public(episode)
+            payload["voiceFirst"] = {
+                "written": written,
+                "failed": [
+                    {"scene": item["job"]["sceneId"], "error": item["error"]}
+                    for item in results if item.get("error")
+                ],
+                "measuredSeconds": episode["measuredSeconds"],
+                "speechSeconds": episode["measuredSpeechSeconds"],
+            }
+            return payload
+
+    @staticmethod
+    def _voice_srt_time(seconds: float) -> str:
+        seconds = max(0.0, float(seconds))
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        millis = int(round((seconds - int(seconds)) * 1000))
+        if millis >= 1000:
+            secs += 1
+            millis -= 1000
+        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+    def _voice_srt_by_segment(self, episode: dict[str, Any], scenes: list[dict[str, Any]]) -> str:
+        """按分句写字幕：每段一条，时间用实测的分段时长。
+
+        真人一句话里节奏是变的，字幕跟着句子走，读起来才不像一块砖。
+        """
+        cues: list[tuple[float, float, str]] = []
+        cursor = 0.0
+        for scene in scenes:
+            duration = float(scene.get("duration") or 5)
+            playhead = cursor + 0.15
+            for line in scene.get("dialogue") or []:
+                if not isinstance(line, dict):
+                    continue
+                segments = [
+                    seg for seg in (line.get("segments") or [])
+                    if isinstance(seg, dict) and str(seg.get("text") or "").strip()
+                ]
+                durations = [float(value) for value in (line.get("audioSegments") or [])]
+                speaker = str(line.get("speaker") or "").strip()
+                if segments and len(durations) == len(segments):
+                    for index, segment in enumerate(segments):
+                        text_value = str(segment.get("text") or "").strip()
+                        span = max(0.4, durations[index])
+                        start = playhead
+                        end = min(cursor + duration - 0.03, start + max(0.35, span - 0.02))
+                        if end > start:
+                            cues.append((start, end, f"{speaker}：{text_value}" if speaker else text_value))
+                        playhead += span + 0.06
+                else:
+                    text_value = str(line.get("line") or "").strip()
+                    span = float(line.get("audioSeconds") or 0) or max(0.8, len(text_value) * 0.18)
+                    start = playhead
+                    end = min(cursor + duration - 0.03, start + span)
+                    if end > start and text_value:
+                        cues.append((start, end, f"{speaker}：{text_value}" if speaker else text_value))
+                    playhead += span + 0.12
+            cursor += duration
+        if not cues:
+            return ""
+        blocks = []
+        for index, (start, end, text_value) in enumerate(cues, start=1):
+            blocks.append(f"{index}\n{self._voice_srt_time(start)} --> {self._voice_srt_time(end)}\n{text_value}\n")
+        return "\n".join(blocks)
+
+    def build_dialogue_track(self, episode_id: str) -> dict[str, Any]:
+
+        """把已合成的台词按镜头排成一条对白轨，并出字幕。
+
+        不重生成视频：原声在**合成时**关掉（audioMode=tts_post），已生成的镜头
+        原文件不动，想回退成原声只改一个开关。
+        """
+        import wave
+
+        with self.lock:
+            episode = self._load(episode_id)
+            scenes = [
+                scene for scene in (episode.get("scenes") or [])
+                if isinstance(scene, dict) and not scene.get("trashed")
+            ]
+            audio_dir = self.config.episodes_dir / str(episode.get("id") or episode_id) / "audio"
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            plan_lines: list[dict[str, Any]] = []
+            missing: list[str] = []
+            for scene in scenes:
+                for index, line in enumerate(scene.get("dialogue") or []):
+                    if not isinstance(line, dict):
+                        continue
+                    wav_value = str(line.get("audioFile") or "").strip()
+                    if not wav_value:
+                        continue
+                    source = self.config.vault_dir / wav_value
+                    if not source.exists():
+                        missing.append(f"{scene.get('id')}-{index}")
+                        continue
+                    target = audio_dir / f"line-{scene.get('id')}-{index}-24k.wav"
+                    result = subprocess.run(
+                        [self._ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
+                         "-i", str(source), "-ar", "24000", "-ac", "1",
+                         "-c:a", "pcm_s16le", str(target)],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if result.returncode != 0 or not target.exists():
+                        missing.append(f"{scene.get('id')}-{index}(转码)")
+                        continue
+                    plan_lines.append(
+                        {
+                            "sceneId": str(scene.get("id")),
+                            "index": index,
+                            "text": str(line.get("line") or ""),
+                            "speaker": str(line.get("speaker") or ""),
+                            "status": "ready",
+                            "wav": str(target.relative_to(self.config.vault_dir)).replace("\\", "/"),
+                            "duration": float(line.get("audioSeconds") or 0)
+                            or round(self._wav_seconds(target), 3),
+                            "voiceStyle": str(line.get("voiceStyle") or scene.get("voiceStyle") or ""),
+                        }
+                    )
+            if not plan_lines:
+                raise ValueError("还没有合成好的台词音频；先跑「语音先行」")
+            episode["voicePlan"] = {
+                "engine": "seed-audio",
+                "model": "doubao-seed-audio-1-5-261128",
+                "lines": plan_lines,
+            }
+            settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+            settings["audioMode"] = "tts_post"   # 合成时关掉镜头原声，只留对白轨
+            episode["settings"] = settings
+            episode["updated"] = now_iso()
+            self._save(episode)
+
+            from . import voice as voice_layer
+
+            track = None
+            try:
+                track = voice_layer.build_episode_voice_track(episode, self.config, scenes=scenes)
+            except Exception as exc:
+                LOGGER.warning("对白轨生成失败：%s", exc)
+            subtitle_text = self._voice_srt_by_segment(episode, scenes)
+            if not subtitle_text:
+                subtitle_text = voice_layer.build_voice_subtitles(episode, scenes, self.config)
+            srt_path = None
+            if subtitle_text:
+                media_dir = self._media_dir(str(episode.get("id") or episode_id))
+                media_dir.mkdir(parents=True, exist_ok=True)
+                srt_path = media_dir / "subtitles-voice.srt"
+                srt_path.write_text(subtitle_text, encoding="utf-8-sig")
+            episode = self._load(episode_id)
+            episode["voiceTrackFile"] = str(track.name) if track else None
+            episode["voiceSubtitlesFile"] = str(srt_path.name) if srt_path else None
+            self._save(episode)
+            payload = self._public(episode)
+            payload["dialogueTrack"] = {
+                "track": str(track) if track else None,
+                "subtitles": str(srt_path) if srt_path else None,
+                "lines": len(plan_lines),
+                "missing": missing,
+                "audioMode": "tts_post",
+            }
+            return payload
+
+    def _auto_pacing_enabled(self) -> bool:
+
+
+        """设置里的 autoVoicePacing（默认开）：拆完镜头自动给台词断句配速。"""
+        try:
+            settings = self.config.load_settings()
+        except Exception:
+            return True
+        value = settings.get("autoVoicePacing")
+        return True if value is None else bool(value)
+
+    def plan_line_pacing(self, episode_id: str, scene_ids: list[str] | None = None, force: bool = False) -> dict[str, Any]:
+        """让文本模型给台词断句 + 配速（分句倍率），写回 dialogue[].segments。
+
+        只改语速提示，不改台词原文：切完必须能拼回原句，拼不回就整句丢弃。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            selected = {str(value) for value in (scene_ids or [])}
+            payload = []
+            for scene in episode.get("scenes") or []:
+                if not isinstance(scene, dict) or scene.get("trashed"):
+                    continue
+                if selected and str(scene.get("id")) not in selected:
+                    continue
+                dialogue = scene.get("dialogue") or []
+                if not dialogue:
+                    continue
+                intent = ""
+                for beat in episode.get("beats") or []:
+                    if str(beat.get("id")) == str(scene.get("beatId")):
+                        intent = str(beat.get("intent") or "")
+                        break
+                for index, line in enumerate(dialogue):
+                    if not isinstance(line, dict) or not str(line.get("line") or "").strip():
+                        continue
+                    if line.get("segments") and line.get("pacingSource") == "ai" and not force:
+                        continue
+                    payload.append(
+                        {
+                            "scene": str(scene.get("id")),
+                            "index": index,
+                            "speaker": str(line.get("speaker") or ""),
+                            "line": str(line.get("line") or ""),
+                            "delivery": str(line.get("delivery") or ""),
+                            "intent": intent[:160],
+                        }
+                    )
+            if not payload:
+                return self._public(episode)
+            settings = self.config.load_settings()
+            client, text_model, provider = self._text_llm(settings)
+            originals = {(item["scene"], item["index"]): item["line"] for item in payload}
+
+        raw = client.chat_json(
+            [
+                {"role": "system", "content": PACING_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps({"lines": payload}, ensure_ascii=False)},
+            ],
+            model=text_model,
+            temperature=0.2,
+            max_tokens=4000,
+        )
+        written = 0
+        rejected = 0
+        with self.lock:
+            episode = self._load(episode_id)
+            by_id = {
+                str(scene.get("id")): scene
+                for scene in (episode.get("scenes") or [])
+                if isinstance(scene, dict)
+            }
+            for item in raw.get("lines") or []:
+                if not isinstance(item, dict):
+                    continue
+                scene = by_id.get(str(item.get("scene") or ""))
+                if not scene:
+                    continue
+                try:
+                    index = int(item.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                dialogue = scene.get("dialogue") or []
+                if index < 0 or index >= len(dialogue) or not isinstance(dialogue[index], dict):
+                    continue
+                original = originals.get((str(scene.get("id")), index), "")
+                segments = speech_layer.normalize_segments(original, item.get("segments"))
+                if not segments:
+                    rejected += 1
+                    continue
+                dialogue[index]["segments"] = segments
+                style_id = str(item.get("style") or "").strip().lower()
+                if style_id in voice_style.STYLES:
+                    dialogue[index]["voiceStyle"] = style_id
+                dialogue[index]["pacingSource"] = "ai"
+                dialogue[index]["pacingModel"] = text_model
+                written += 1
+            episode["updated"] = now_iso()
+            self._save(episode)
+            result = self._public(episode)
+            if rejected:
+                result.setdefault("warnings", []).append(
+                    f"分句配速：{rejected} 句切完拼不回原句，已丢弃（保留整句倍率）。"
+                )
+            return result
+
     def generate_keyframes(
         self,
         episode_id: str,
@@ -1941,7 +3804,19 @@ class EpisodeService:
         count: int = 4,
         size: str = "",
         model: str = "",
+        role: str = "first",
+        use_prev_last: bool = False,
     ) -> dict[str, Any]:
+        """生成关键帧候选。role=first 出首帧（起幅），role=last 出尾帧（落幅）。
+
+        两者提示词不同：首帧按 entryState + 起幅景别，尾帧按 exitState + 落幅景别。
+        首帧是大远景/航拍时不会强行把角色放大成特写；尾帧按落幅给近景细节。
+
+        ``use_prev_last=True``（只对首帧有效）：把上一镜的尾帧当参考图一起送进去，
+        让这一镜的首帧顺着上一镜的位置/构图/光位继续，适合长镜头分段后的接点。
+        想**完全不花钱**地首尾相连，用 ``link_prev_last_frame()`` 直接沿用那张图。
+        """
+        role = "last" if str(role or "").strip().lower() == "last" else "first"
         with self.lock:
             episode = self._load(episode_id)
             self._ensure_asset_ids(episode)
@@ -1970,6 +3845,11 @@ class EpisodeService:
                 if isinstance(member, dict)
             }
             generated = 0
+            ordered_scenes = sorted(
+                [scene for scene in (episode.get("scenes") or [])
+                 if isinstance(scene, dict) and not scene.get("trashed")],
+                key=lambda item: int(item.get("index") or 0),
+            )
             for scene in scenes:
                 refs: list[str] = []
                 for name in scene.get("characters") or []:
@@ -1985,9 +3865,58 @@ class EpisodeService:
                 if scene_image and scene_image not in refs:
                     refs = [scene_image] + refs
                     scene_ref = True
+                prev_note = ""
+                if role == "first" and use_prev_last:
+                    position = next(
+                        (index for index, item in enumerate(ordered_scenes)
+                         if str(item.get("id")) == str(scene.get("id"))),
+                        None,
+                    )
+                    previous = ordered_scenes[position - 1] if position else None
+                    prev_image = str((previous or {}).get("lastFrameImageId") or "").strip()
+                    if prev_image and prev_image not in refs:
+                        refs = refs[:3] + [prev_image]
+                        prev_note = (
+                            f"第 {len(refs)} 张是上一镜（{previous.get('id')}）的尾帧："
+                            "延续它的构图轴线、人物位置、朝向和光线方向，只把动作推进半步；"
+                            "不要重新构图，也不要把它当成另一场戏的人。"
+                        )
+                        scene["firstFrameSource"] = "generated_from_prev"
+                        scene["firstFrameFromSceneId"] = str(previous.get("id") or "")
+                        scene["chainFromExitState"] = str(previous.get("exitState") or "")
+                        scene["chainFromCamera"] = str(previous.get("camera") or "")
+                anchor_note = ""
+                if role == "last":
+                    first_id = str(scene.get("firstFrameImageId") or "").strip()
+                    if first_id:
+                        # 尾帧必须以首帧为底图：两张各自文生图，脸、光、背景都会不一样，
+                        # 视频只能在中途硬变——这就是"中途变形"的来源。
+                        refs = [first_id]
+                        scene_ref = False
+                        anchor_note = (
+                            "第 1 张是本镜首帧：只改动作进展和道具位置，"
+                            "人物、服装、光线方向、背景陈设、机位与景别必须与首帧一致；"
+                            "不要重新构图、不要换角度、不要换光、不要换服装。"
+                        )
+                    else:
+                        _warn_once(
+                            episode,
+                            f"{scene.get('id')}：还没有首帧就出尾帧",
+                            f"{scene.get('id')}「{scene.get('title') or ''}」还没有首帧就出尾帧："
+                            "两张图各画各的，视频中途一定会变形。建议先锁首帧，再用它派生尾帧。",
+                        )
                 refs = refs[:4]
-                prompt = self._keyframe_prompt(episode, scene, refs, scene_ref=scene_ref)
-                candidates = list(scene.get("keyframeCandidates") or [])
+                prompt = self._keyframe_prompt(
+                    episode,
+                    scene,
+                    refs,
+                    scene_ref=scene_ref,
+                    role=role,
+                    prev_frame_note=prev_note,
+                    anchor_note=anchor_note,
+                )
+                candidate_key = "lastFrameCandidates" if role == "last" else "keyframeCandidates"
+                candidates = list(scene.get(candidate_key) or [])
                 for index in range(count):
                     result = ImageGenerationService(self.library, self.config).generate(
                         prompt=prompt,
@@ -1997,8 +3926,9 @@ class EpisodeService:
                         watermark=False,
                         character_id=None,
                         reference_image_ids=refs,
-                        title_suffix=f"关键帧·{str(scene.get('title') or '镜头')[:24]}-{index + 1}",
-                        extra_tags=["关键帧", str(episode.get("id") or ""), str(scene.get("id") or "")],
+                        title_suffix=f"{'尾帧' if role == 'last' else '关键帧'}·{str(scene.get('title') or '镜头')[:24]}-{index + 1}",
+                        extra_tags=["关键帧", "尾帧" if role == "last" else "首帧",
+                                    str(episode.get("id") or ""), str(scene.get("id") or "")],
                         style_key=style_key,
                     )
                     for image in result.get("images") or []:
@@ -2017,10 +3947,47 @@ class EpisodeService:
                             }
                         )
                         generated += 1
-                scene["keyframeCandidates"] = candidates[-16:]
-                scene["keyframeImageIds"] = [item.get("imageId") for item in scene["keyframeCandidates"] if item.get("imageId")]
-                scene["keyframePrompt"] = prompt
-                scene["keyframeStatus"] = "candidates" if scene["keyframeImageIds"] else "none"
+                scene[candidate_key] = candidates[-16:]
+                image_ids = [item.get("imageId") for item in scene[candidate_key] if item.get("imageId")]
+                if role == "last":
+                    # 尾帧单独存：不覆盖首帧候选，也不改首帧那边选的图
+                    first_id = str(scene.get("firstFrameImageId") or "").strip()
+                    first_image = self.library.get_image(first_id) if first_id else None
+                    first_path = (
+                        self.config.images_dir / getattr(first_image, "file", "")
+                        if first_image else None
+                    )
+                    if first_path and first_path.exists():
+                        for entry in scene[candidate_key][-count:]:
+                            candidate_image = self.library.get_image(str(entry.get("imageId") or ""))
+                            candidate_path = (
+                                self.config.images_dir / getattr(candidate_image, "file", "")
+                                if candidate_image else None
+                            )
+                            if not candidate_path or not candidate_path.exists():
+                                continue
+                            try:
+                                result = frame_check.compare(first_path, candidate_path)
+                            except Exception as exc:
+                                LOGGER.warning("首尾帧比对失败：%s", exc)
+                                continue
+                            entry["similarity"] = result["score"]
+                            entry["similarityNote"] = frame_check.describe(result)
+                            if result["score"] < 0.62:
+                                _warn_once(
+                                    episode,
+                                    f"{scene.get('id')}：尾帧和首帧差得多",
+                                    f"{scene.get('id')}「{scene.get('title') or ''}」的尾帧候选与首帧只有 "
+                                    f"{round(result['score'] * 100)}%（{result['note']}）；"
+                                    "这种组合送进视频，中段只能靠变形过渡。建议改用首帧派生、或把这一镜拆开。",
+                                )
+                    scene["lastFrameImageIds"] = image_ids
+                    scene["lastFramePrompt"] = prompt
+                    scene["lastFrameStatus"] = "candidates" if image_ids else "none"
+                else:
+                    scene["keyframeImageIds"] = image_ids
+                    scene["keyframePrompt"] = prompt
+                    scene["keyframeStatus"] = "candidates" if image_ids else "none"
                 scene["keyframeError"] = ""
             if generated:
                 self.costs.record(
@@ -2033,7 +4000,15 @@ class EpisodeService:
                 )
             episode["updated"] = now_iso()
             self._save(episode)
-            auto_picked = self._auto_pick_frames(episode_id, [str(s.get("id")) for s in scenes], palette)
+            scene_id_list = [str(s.get("id")) for s in scenes]
+            auto_picked = (
+                self._auto_pick_frames(episode_id, scene_id_list, palette)
+                if role == "first" else []
+            )
+            auto_picked_last = (
+                self._auto_pick_last_frames(episode_id, scene_id_list)
+                if role == "last" else []
+            )
             fresh = self._load(episode_id)
             alerts = [
                 item
@@ -2046,8 +4021,52 @@ class EpisodeService:
                 "count": count,
                 "size": size,
                 "autoPicked": auto_picked,
+                "autoPickedLast": auto_picked_last,
+                "role": role,
                 "alerts": alerts[-1:],
             }
+
+    def _auto_pick_last_frames(
+        self,
+        episode_id: str,
+        scene_ids: list[str],
+    ) -> list[dict[str, Any]]:
+        """尾帧自动选片：按色板分挑一张即可，人工点过的不会被覆盖。
+
+        尾帧只用来兜住"落幅长什么样"，不像首帧那样要求身份一致性，
+        所以不走人脸审核那一套，只挑候选里分最高的一张。
+        """
+        picked: list[dict[str, Any]] = []
+        for scene_id in scene_ids:
+            episode = self._load(episode_id)
+            scene = next(
+                (item for item in (episode.get("scenes") or []) if str(item.get("id")) == scene_id),
+                None,
+            )
+            if scene is None or scene.get("lastFrameImageId"):
+                continue
+            candidates = [
+                item for item in (scene.get("lastFrameCandidates") or [])
+                if str(item.get("imageId") or "").strip()
+            ]
+            if not candidates:
+                continue
+            best = max(candidates, key=lambda item: float(item.get("score") or 0))
+            try:
+                self.set_keyframe(
+                    episode_id, scene_id, str(best["imageId"]), role="last", source="auto"
+                )
+                picked.append(
+                    {
+                        "sceneId": scene_id,
+                        "imageId": str(best["imageId"]),
+                        "score": best.get("score"),
+                        "scoreNote": best.get("scoreNote"),
+                    }
+                )
+            except Exception as exc:  # 尾帧选片失败不该打断整批
+                LOGGER.warning("尾帧自动选片失败 %s/%s：%s", episode_id, scene_id, exc)
+        return picked
 
     def _auto_pick_frames(
         self,
@@ -2466,19 +4485,46 @@ class EpisodeService:
             if part.strip()
         )
         style_line = style_scene_line(style_key)
+        world_line = self._world_culture_line(episode) if isinstance(episode, dict) else ""
+        landmark_line = self._world_landmark_line(episode) if isinstance(episode, dict) else ""
+        if world_line:
+            # 有文化锁时，招牌/价目牌是实景资产，不能再用「无文字」一刀切；
+            # 只禁字幕/标题/水印/UI。反向约束里的「画面文字」也要改成「字幕/UI文字」。
+            signage_rule = (
+                "不要字幕、标题、水印、UI 文字；"
+                "招牌/价目牌按世界文化规则保留（拉丁/构造文字或图形），不要乱码。"
+            )
+            negative = negative.replace("画面文字", "字幕/UI文字")
+        else:
+            signage_rule = "不要字幕、标题、水印、UI 文字；招牌/价目牌做旧、不要乱码。"
+        movable_rule = (
+            "只表现固定陈设和建筑；不要人物、可移动载具、魔导步行机、报童、行人；"
+            "这些另做资产，不要塞进空镜场景卡。"
+        )
         parts = [f"{body}。"]
         if style_line:
             parts.append(f"画风：{style_line}。")
+            if world_line:
+                parts.append(f"{world_line}。")
+            if landmark_line:
+                parts.append(f"{landmark_line}。")
+            director_block = self._director_image_block(episode).replace("\n", "；") if episode else ""
+            if director_block:
+                parts.append(f"导演风格：{director_block}。")
             parts.append(
                 "空镜，画面里不要出现人物，只表现一个地点；"
                 "渲染语言与人物定妆图同一套，不要另起画风。"
-                "不要分格、不要拼图。无文字、无水印。"
+                "不要分格、不要拼图。"
+                + movable_rule
+                + signage_rule
             )
         else:
             # 预设提示词被清空时（cgcine 待补）只给空镜约束，不硬塞画风词。
             parts.append(
                 "空镜，画面里不要出现人物，只表现一个地点。"
-                "不要分格、不要拼图。无文字、无水印。"
+                "不要分格、不要拼图。"
+                + movable_rule
+                + signage_rule
             )
         if taste_hint:
             parts.append(f"习惯偏好（保留这些细节）：{taste_hint}。")
@@ -2494,6 +4540,7 @@ class EpisodeService:
         model: str = "",
         size: str = "",
         style_key: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """按 episode.locations[index] 生成场景空镜，并落成可复用的 SCENE 资产。"""
         with self.lock:
@@ -2504,18 +4551,21 @@ class EpisodeService:
             location = dict(locations[index])
             name = str(location.get("name") or "").strip() or "未命名场景"
             # 一次性场景不产出一致性场景卡图：它只出现一次，出图的钱花在镜头上更值。
-            # reuse=false 由分镜规划阶段判定（这个地点后面还会不会再出现）。
-            if location.get("reuse") is False:
+            # 但 reuse 是分析模型猜的，会猜错；先用实际用量兜底，再看是不是用户
+            # 在场景卡上明确点了“生成”（force），明确点击永远优先。
+            usage = _location_usage(episode, name)
+            if location.get("reuse") is False and usage <= 1 and not force:
                 return {
                     "episode": self._public(episode),
                     "location": location,
                     "asset": None,
                     "images": [],
+                    "usage": usage,
                     "skipped": "一次性场景，不生成场景卡图；直接在镜头语言里画",
                 }
             description = str(location.get("description") or "").strip()
             light = str(location.get("light") or "").strip()
-            dressing = str(location.get("setDressing") or "").strip()
+            dressing = self._fixed_set_dressing(str(location.get("setDressing") or "").strip())
             time_text = str(location.get("time") or "").strip()
             ie_text = str(location.get("interiorExterior") or "").strip()
             body_parts = [
@@ -2535,6 +4585,8 @@ class EpisodeService:
             preset = resolve_style(current_style)
             asset_id = str(location.get("assetId") or "")
             asset = self.asset_service.get(asset_id) if asset_id else None
+            if not asset:
+                asset = self._scene_asset_for_location(str(episode.get("id") or ""), name)
             payload = {
                 "category": "scene",
                 "name": name,
@@ -2559,6 +4611,18 @@ class EpisodeService:
                 project_id=str(episode.get("id") or ""),
                 episode=episode,
             )
+            reference_paths: list[Path] = []
+            master_id = self._world_master_image_id(str(episode.get("id") or ""))
+            if master_id:
+                master_image = self.library.get_image(master_id)
+                if master_image:
+                    reference_paths.append(self.config.images_dir / master_image.file)
+            for landmark_id in [str(value) for value in (episode.get("landmarkImageIds") or []) if str(value).strip()]:
+                landmark_image = self.library.get_image(landmark_id)
+                if landmark_image:
+                    landmark_path = self.config.images_dir / landmark_image.file
+                    if landmark_path not in reference_paths:
+                        reference_paths.append(landmark_path)
             result = ImageGenerationService(self.library, self.config).generate(
                 prompt=prompt,
                 prompt_id=None,
@@ -2566,7 +4630,7 @@ class EpisodeService:
                 size=str(size or settings.get("defaultImageSize") or "2048x1152"),
                 watermark=False,
                 character_id=None,
-                reference_image_ids=[],
+                reference_image_paths=reference_paths,
                 title_suffix=f"{asset.get('code') or 'SCENE'} 场景图",
                 # 地点名进标题和标签：资产库里按「星门通道」搜得到这张图，
                 # 而不是只能靠提示词原文或 SCENE 编号去翻。
@@ -2655,19 +4719,23 @@ class EpisodeService:
             if role not in {"first", "last", "key", "event"}:
                 raise ValueError("关键帧角色只能是 first / last / event")
             normalized = "first" if role == "first" else ("last" if role == "last" else "event")
-            candidates = list(scene.get("keyframeCandidates") or [])
+            normalized_role = "first" if str(role or "first").strip().lower() == "first" else (
+                "last" if str(role or "").strip().lower() == "last" else "event"
+            )
+            candidate_key = "lastFrameCandidates" if normalized_role == "last" else "keyframeCandidates"
+            candidates = list(scene.get(candidate_key) or [])
             if not any(str(item.get("imageId")) == str(image_id) for item in candidates):
                 candidates.append(
                     {
                         "imageId": image.id,
-                        "imageUrl": f"/media/images/{image.file}",
-                        "thumbUrl": f"/media/thumbs/{image.thumb}",
+                        "imageUrl": f"/media/images/{getattr(image, 'file', '')}",
+                        "thumbUrl": f"/media/thumbs/{getattr(image, 'thumb', '') or ''}",
                         "score": 0.0,
                         "scoreNote": "手动选择",
                         "created": now_iso(),
                     }
                 )
-            scene["keyframeCandidates"] = candidates[-16:]
+            scene[candidate_key] = candidates[-16:]
             keyframes = [item for item in (scene.get("keyframes") or []) if isinstance(item, dict)]
             scene_id_text = str(scene.get("id") or "")
             if normalized == "first":
@@ -2894,11 +4962,122 @@ class EpisodeService:
                 if not any(item.get("role") == "first" for item in keyframes):
                     scene["keyframeImageId"] = ""
                     scene["firstFrameImageId"] = ""
+                    scene.pop("firstFrameKind", None)
+                    scene.pop("firstFrameSource", None)
+                # 删掉的如果是尾帧，lastFrameImageId 也要跟着清掉，
+                # 否则"删除尾帧锁定"看起来没生效，视频还会带着旧尾帧去生成。
+                if removed.get("role") == "last" and str(scene.get("lastFrameImageId") or "") == str(
+                    removed.get("imageId") or ""
+                ):
                     scene["lastFrameImageId"] = ""
+                if not any(item.get("role") == "last" for item in keyframes):
+                    scene["lastFrameStatus"] = "candidates" if (scene.get("lastFrameCandidates") or []) else "none"
                 self._sync_scene_keyframe_fields(scene)
                 self._save(episode)
                 return {"episode": self._public(episode), "removed": removed.get("keyframeId")}
             raise KeyError("关键帧不存在")
+
+    @staticmethod
+    def _frame_candidate_key(role: str) -> str:
+        return "lastFrameCandidates" if str(role or "").strip().lower() == "last" else "keyframeCandidates"
+
+    def _unlock_frame(self, scene: dict[str, Any], role: str) -> None:
+        """只解除锁定，不动候选列表。"""
+        if str(role or "").strip().lower() == "last":
+            scene["lastFrameImageId"] = ""
+            scene.pop("lastFrameKind", None)
+            keyframes = [
+                item for item in (scene.get("keyframes") or [])
+                if not (isinstance(item, dict) and item.get("role") == "last")
+            ]
+            scene["keyframes"] = keyframes
+            scene["lastFrameStatus"] = "candidates" if (scene.get("lastFrameCandidates") or []) else "none"
+            return
+        scene["firstFrameImageId"] = ""
+        for key in ("firstFrameKind", "firstFrameSource", "firstFrameFromSceneId", "firstFrameFromImageId",
+                    "chainFromExitState", "chainFromCamera"):
+            scene.pop(key, None)
+        keyframes = [
+            item for item in (scene.get("keyframes") or [])
+            if not (isinstance(item, dict) and item.get("role") == "first")
+        ]
+        scene["keyframes"] = keyframes
+        scene["keyframeImageId"] = ""
+        scene["keyframeStatus"] = "candidates" if (scene.get("keyframeCandidates") or []) else "none"
+
+    def delete_frame_candidate(
+        self,
+        episode_id: str,
+        scene_id: str,
+        image_id: str,
+        role: str = "first",
+    ) -> dict[str, Any]:
+        """删掉一张首帧/尾帧候选；如果它正锁着，顺手解锁。"""
+        role = "last" if str(role or "").strip().lower() == "last" else "first"
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (item for item in (episode.get("scenes") or []) if str(item.get("id")) == str(scene_id)),
+                None,
+            )
+            if not scene:
+                raise KeyError("分镜不存在")
+            key = self._frame_candidate_key(role)
+            items = [item for item in (scene.get(key) or []) if isinstance(item, dict)]
+            kept = [item for item in items if str(item.get("imageId")) != str(image_id)]
+            if len(kept) == len(items):
+                raise KeyError("候选不存在")
+            scene[key] = kept
+            ids = [str(item.get("imageId")) for item in kept if item.get("imageId")]
+            locked_id = str(
+                (scene.get("lastFrameImageId") if role == "last" else scene.get("firstFrameImageId")) or ""
+            )
+            if locked_id == str(image_id):
+                self._unlock_frame(scene, role)
+            if role == "last":
+                scene["lastFrameImageIds"] = ids
+                if not scene.get("lastFrameImageId"):
+                    scene["lastFrameStatus"] = "candidates" if ids else "none"
+            else:
+                scene["keyframeImageIds"] = ids
+                if not scene.get("firstFrameImageId"):
+                    scene["keyframeStatus"] = "candidates" if ids else "none"
+            scene["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
+    def clear_frame_candidates(
+        self,
+        episode_id: str,
+        scene_id: str,
+        role: str = "first",
+        lock_only: bool = False,
+    ) -> dict[str, Any]:
+        """清空一类候选（lock_only=True 时只解锁、保留候选）。"""
+        role = "last" if str(role or "").strip().lower() == "last" else "first"
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (item for item in (episode.get("scenes") or []) if str(item.get("id")) == str(scene_id)),
+                None,
+            )
+            if not scene:
+                raise KeyError("分镜不存在")
+            if lock_only:
+                self._unlock_frame(scene, role)
+            else:
+                key = self._frame_candidate_key(role)
+                scene[key] = []
+                self._unlock_frame(scene, role)
+                if role == "last":
+                    scene["lastFrameImageIds"] = []
+                    scene["lastFrameStatus"] = "none"
+                else:
+                    scene["keyframeImageIds"] = []
+                    scene["keyframeStatus"] = "none"
+            scene["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
 
     def reorder_keyframes(self, episode_id: str, scene_id: str, keyframe_ids: list[str]) -> dict[str, Any]:
         with self.lock:
@@ -2925,6 +5104,10 @@ class EpisodeService:
         self._ensure_asset_ids(data)
         current_style = _episode_style_key(data)
         data["currentStyleKey"] = current_style
+        # 首尾帧分类：UI 靠它决定「尾帧能不能用首帧派生 / 要不要警告」
+        for scene in data.get("scenes") or []:
+            if isinstance(scene, dict):
+                scene["frameMode"] = self._frame_mode(scene)
         for member in data.get("cast", []):
             image_id = member.get("referenceImageId")
             image = self.library.images.get(image_id) if image_id else None
@@ -2976,9 +5159,38 @@ class EpisodeService:
         for location in data.get("locations", []):
             if not isinstance(location, dict):
                 continue
-            image_id = str(location.get("imageId") or "")
-            image = self.library.images.get(image_id) if image_id else None
+            candidates = [
+                str(value)
+                for value in (location.get("imageIds") or [])
+                if str(value).strip()
+            ]
+            image_id = str(location.get("imageId") or "").strip()
+            if image_id and image_id not in candidates:
+                candidates.append(image_id)
+            if not candidates:
+                asset = None
+                if location.get("assetId"):
+                    asset = self.asset_service.get(str(location.get("assetId") or ""))
+                if not asset:
+                    asset = self._scene_asset_for_location(
+                        str(data.get("id") or ""), str(location.get("name") or "")
+                    )
+                if asset:
+                    if not location.get("assetId"):
+                        location["assetId"] = str(asset.get("id") or "")
+                    candidates = [
+                        str(value)
+                        for value in (asset.get("imageIds") or [])
+                        if str(value).strip()
+                    ]
+            image = None
+            for candidate in reversed(candidates):
+                image = self.library.images.get(candidate)
+                if image:
+                    image_id = candidate
+                    break
             if image:
+                location["imageId"] = image_id
                 location["imageUrl"] = f"/media/images/{quote(image.file)}"
                 location["thumbUrl"] = f"/media/thumbs/{quote(image.thumb)}"
         if data.get("finalVideoFile"):
@@ -3001,6 +5213,9 @@ class EpisodeService:
                 {
                     "id": raw.get("id"),
                     "title": raw.get("title"),
+                    "novelTitle": str(raw.get("novelTitle") or ""),
+                    "projectNo": int(raw.get("projectNo") or 0),
+                    "variant": str(raw.get("variant") or ""),
                     "status": raw.get("status", "draft"),
                     "summary": raw.get("summary", ""),
                     "targetSeconds": raw.get("targetSeconds"),
@@ -3055,6 +5270,7 @@ class EpisodeService:
         *,
         title: str,
         chapter: str,
+        novel_title: str = "",
         target_seconds: int = 120,
         duration: int = 5,
         ratio: str = "16:9",
@@ -3077,6 +5293,7 @@ class EpisodeService:
             if len(chapters) > 1 or not str(chapter or "").strip():
                 chapter = joined
         chapter = str(chapter or "").strip()
+        novel_title = re.sub(r"\s+", " ", str(novel_title or "")).strip()[:80]
         if len(chapter) < 80:
             raise ValueError("章节正文太短，至少需要 80 个字符")
         if len(chapter) > 30000:
@@ -3123,8 +5340,10 @@ class EpisodeService:
         instruction = (
             f"标题：{str(title or '').strip() or '未命名章节'}\n"
             f"目标成片总时长约 {target_seconds} 秒；单镜头基准 {duration} 秒；画幅 {ratio}。\n"
-            f"请按内容密度规划叙事节拍，不要固定节拍数量。节拍数量、每节拍 estimatedShots 与 targetDuration 由你根据本章事件密度决定；总时长尽量贴近目标但不硬凑。\n"
+            f"节拍预算：事件节拍约 {max(3, round(target_seconds / 12))} 个（±2）；纯环境/人物/道具/过场不单独成拍；所有节拍 targetDuration 之和接近 {target_seconds} 秒。\n"
+            "请按内容密度规划叙事节拍，不要固定节拍数量。节拍数量、每节拍 estimatedShots 与 targetDuration 由你根据本章事件密度决定；总时长尽量贴近目标但不硬凑。\n"
             f"统一视觉风格偏好：{style}\n"
+            "同时输出 worldCulture：从原文推断世界文化基线（叙述语言是中文不代表世界是中式；看音译名/政体/技术/组织/货币/建筑），字段见 schema。\n"
             + (
                 f"{tone_layer.season_block(tone_data)}\n"
                 if tone_data and not (isinstance(season_context, dict) and season_context.get("tone"))
@@ -3151,6 +5370,11 @@ class EpisodeService:
             temperature=0.3,
             max_tokens=int(settings.get("analyzeMaxTokens") or 32000),
         )
+        if not isinstance(raw.get("worldCulture"), dict) or not raw.get("worldCulture"):
+            try:
+                raw["worldCulture"] = world_culture_layer.detect(chapter, self.config)
+            except Exception:  # noqa: BLE001 - 识别失败不拖垮整章分析
+                LOGGER.warning("世界文化自动识别失败，本章不带文化锁", exc_info=True)
         result = self._normalize_analysis(
             raw,
             title=title,
@@ -3175,6 +5399,9 @@ class EpisodeService:
                     "created": now,
                     "updated": now,
                     "status": "plan",
+                    "novelTitle": novel_title,
+                    "projectNo": self._next_project_no(novel_title),
+                    "variant": "",
                     "chapterFile": f"chapters/{chapter_file.name}",
                     "audio": bool(generate_audio),
                     "adaptationNotes": notes,
@@ -3223,6 +5450,7 @@ class EpisodeService:
         result = self.analyze(
             title=new_title,
             chapter=chapter,
+            novel_title=str(old.get("novelTitle") or ""),
             target_seconds=int(old.get("targetSeconds") or settings.get("targetSeconds") or 120),
             duration=int(settings.get("duration") or 5),
             ratio=str(old.get("ratio") or settings.get("ratio") or "16:9"),
@@ -3240,6 +5468,9 @@ class EpisodeService:
             with self.lock:
                 episode = self._load(new_id)
                 episode["basedOn"] = episode_id
+                episode["variant"] = new_title.split(" · ")[-1][:40] if " · " in new_title else ""
+                if settings.get("directorStyle"):
+                    episode.setdefault("settings", {})["directorStyle"] = str(settings["directorStyle"])
                 if not str(episode.get("title") or "").endswith("· 重制"):
                     episode["title"] = new_title
                 self._save(episode)
@@ -3291,6 +5522,7 @@ class EpisodeService:
             self._save(source)
             created: list[dict[str, Any]] = []
             wanted_titles = titles if isinstance(titles, list) else []
+            base_project_no = self._next_project_no(str(source.get("novelTitle") or ""))
             for offset, (start, end) in enumerate(ranges):
                 wanted = str(wanted_titles[offset]).strip() if offset < len(wanted_titles) else ""
                 episode = self._slice_episode(
@@ -3302,6 +5534,9 @@ class EpisodeService:
                     series_title=series_title,
                     episode_no=next_no + offset,
                 )
+                episode["projectNo"] = base_project_no + offset
+                episode["updated"] = now_iso()
+                self._save(episode)
                 created.append(self._public(episode))
             return {
                 "seriesId": series_id,
@@ -3436,6 +5671,8 @@ class EpisodeService:
             "chapters": chapter_ranges,
             "summary": f"{source.get('title') or ''} B.{start}–B.{end}",
             "visualStyle": source.get("visualStyle") or "",
+            "novelTitle": str(source.get("novelTitle") or ""),
+            "variant": str(source.get("variant") or ""),
             "ratio": source.get("ratio") or settings.get("ratio") or "16:9",
             "targetSeconds": target_seconds,
             "cast": cast,
@@ -3560,6 +5797,8 @@ class EpisodeService:
                     ),
                     "personality": str(item.get("personality") or "").strip(),
                     "background": str(item.get("background") or "").strip(),
+                    "inference": str(item.get("inference") or "").strip()[:600],
+                    "inferred": bool(str(item.get("inference") or "").strip()),
                     "tags": split_list(item.get("tags")),
                     "evidence": _evidence(item.get("evidence"), len(sentences)),
                     "existingCharacterId": existing.id if existing else None,
@@ -3713,11 +5952,15 @@ class EpisodeService:
                         beat["sourceEstimated"] = True
                 warnings.append("句子数量少于节拍数量，部分节拍没有原文；可手动补充或重新规划。")
         planned_total = sum(int(beat.get("targetDuration") or duration) for beat in beats)
-        if abs(planned_total - target_seconds) > max(30, target_seconds * 0.45):
+        expected_beats = max(3, round(target_seconds / 12))
+        if len(beats) > expected_beats + 3:
             warnings.append(
-                f"节拍目标时长合计 {planned_total}s，与本章目标 {target_seconds}s 差距较大；"
-                "可在节拍卡上改“目标时长”，拆镜头时会按节拍预算归一镜头秒数。"
+                f"节拍数 {len(beats)} 超过事件预算约 {expected_beats} 个（目标 {target_seconds}s）："
+                "纯环境/人物外形/过场不应单独成拍；建议把建立镜头并入首拍，重新规划事件节拍。"
             )
+        planned_total, speech_total = plan_beat_durations(
+            beats, target_seconds, duration=duration, warnings=warnings
+        )
         locations = _normalize_locations(raw.get("locations"), len(sentences))
         props = _normalize_props(raw.get("props"), len(sentences))
         if isinstance(season_context, dict):
@@ -3756,6 +5999,7 @@ class EpisodeService:
                         }
                     )
                     known_props.add(name)
+        _recompute_location_reuse(locations, beats)
         return {
             "title": str(raw.get("episodeTitle") or title or "未命名漫剧").strip()[:60],
             "chapter": chapter,
@@ -3767,9 +6011,15 @@ class EpisodeService:
             "cast": cast,
             "locations": locations,
             "props": props,
+            "worldCulture": world_culture_layer.normalize(raw.get("worldCulture")),
             "beats": beats,
             "scenes": [],
             "warnings": warnings,
+            "speechPlan": {
+                "targetSeconds": target_seconds,
+                "spokenSeconds": speech_total,
+                "plannedSeconds": planned_total,
+            },
         }
 
     # ------------------------------------------------------------------
@@ -3904,7 +6154,12 @@ class EpisodeService:
                 0,
                 {
                     "function": "establishing",
-                    "content": "建立镜头：先交代这一场的时间、空间、地点和氛围，不完成主角动作；在场角色已经在画面里。",
+                    "content": (
+                        "开场镜头（不单独给环境一镜）：起幅航拍/大远景俯瞰这一场的时间、空间、"
+                        "人流与光，镜头俯冲或下降，让前景（布棚、木柱、蒸汽、屋檐、人流）扫过画面做擦镜，"
+                        "落幅到在场人物身上，并在落幅后带出这一拍的第一句台词。"
+                        "第一帧看不到主角，但整镜同时承担环境、转场、人物和信息。"
+                    ),
                     "actionKey": "establish_opening",
                     "duration": 5,
                     "shotSize": "全景",
@@ -3920,17 +6175,32 @@ class EpisodeService:
             purpose = "establishing"
         # The plan layer owns the seconds; the director only decides how to
         # split them.  Reconcile so a 10s beat cannot silently become 20s.
-        budget = int(beat.get("targetDuration") or 0) or sum(item["duration"] for item in coverage)
+        # 但台词是硬下限：30 个字的反驳按语速要 6.5 秒，不能压进 4 秒镜头。
+        budget, speech_need = effective_beat_budget(beat)
+        if not budget:
+            budget = sum(item["duration"] for item in coverage)
+        if speech_need and budget > int(beat.get("targetDuration") or 0):
+            beat["durationPlanned"] = int(beat.get("targetDuration") or 0)
+            beat["targetDuration"] = budget
+        beat["speechSeconds"] = speech_need
+        cap = shot_cap_for_budget(budget)
+        merged_count = max(0, len(coverage) - cap)
+        if merged_count:
+            coverage = merge_coverage_to_cap(coverage, cap)
         reconciled = reconcile_durations([item["duration"] for item in coverage], budget)
         for item, seconds in zip(coverage, reconciled):
             item["duration"] = seconds
         planned_seconds = sum(reconciled)
         beat["budgetDrift"] = planned_seconds - budget
         beat["budgetClamped"] = planned_seconds != budget
+        beat["coverageCap"] = cap
+        if merged_count:
+            beat["coverageMerged"] = merged_count
         return {
             "purpose": purpose,
             "durationBudget": budget,
             "plannedSeconds": planned_seconds,
+            "shotCap": cap,
             "audienceTakeaway": str(raw.get("audienceTakeaway") or "").strip()[:300],
             "visualThesis": str(raw.get("visualThesis") or "").strip()[:300],
             "subtext": str(raw.get("subtext") or "").strip()[:400],
@@ -3982,6 +6252,8 @@ class EpisodeService:
                     },
                 )
                 budget = int(beat.get("targetDuration") or 0) or sum(item.get("duration", 5) for item in coverage)
+                coverage = merge_coverage_to_cap(coverage, shot_cap_for_budget(budget))
+                director["coverage"] = coverage
                 reconciled = reconcile_durations([int(item.get("duration") or 5) for item in coverage], budget)
                 for item, seconds in zip(coverage, reconciled):
                     item["duration"] = seconds
@@ -4011,6 +6283,7 @@ class EpisodeService:
         if not rebuilt:
             return director
         budget = int(beat.get("targetDuration") or 0) or sum(item["duration"] for item in rebuilt)
+        rebuilt = merge_coverage_to_cap(rebuilt, shot_cap_for_budget(budget))
         reconciled = reconcile_durations([item["duration"] for item in rebuilt], budget)
         for item, seconds in zip(rebuilt, reconciled):
             item["duration"] = seconds
@@ -4162,11 +6435,171 @@ class EpisodeService:
             self._save(episode)
             return self._public(episode)
 
-    def direct_beat(self, episode_id: str, beat_index: int, force: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _beat_by_index(episode: dict[str, Any], beat_index: int) -> dict[str, Any] | None:
+        beats = episode.get("beats") if isinstance(episode.get("beats"), list) else []
+        return next((item for item in beats if int(item.get("index") or 0) == int(beat_index)), None)
+
+    def triage_narration(self, episode_id: str, beat_index: int, force: bool = False) -> dict[str, Any]:
+        """叙述分诊：把这一拍的原文句子分到 画面/台词/画面文字/旁白/可删 五个载体。
+
+        一次只处理一拍（输出小、稳定），结果落到 ``beat.narration``，给导演、
+        拆镜头和剧本化当硬约束用。模型调用同样放在锁外。
+        """
         with self.lock:
             episode = self._load(episode_id)
-            beats = episode.get("beats") if isinstance(episode.get("beats"), list) else []
-            beat = next((item for item in beats if int(item.get("index") or 0) == int(beat_index)), None)
+            beat = self._beat_by_index(episode, beat_index)
+            if not beat:
+                raise ValueError("节拍不存在")
+            if not force and isinstance(beat.get("narration"), dict) and beat["narration"].get("lines"):
+                return self._public(episode)
+            sentences = _beat_sentences(episode, beat)
+            if not sentences:
+                raise ValueError("这一拍没有可用的原文句子")
+            settings = self.config.load_settings()
+            client, text_model, provider = self._text_llm(settings)
+            brief = _beat_brief(beat)
+            cast_names = [
+                str(member.get("name") or "")
+                for member in episode.get("cast", [])
+                if isinstance(member, dict) and member.get("name")
+            ]
+            graphic_blocks, graphic_map = _graphic_candidates(sentences)
+            hint = _graphic_hint(graphic_blocks, sentences)
+            instruction = (
+                f"章节标题：{episode.get('title') or '未命名'}\n"
+                f"当前节拍：{json.dumps({key: brief[key] for key in ('title', 'summary', 'intent', 'setting')}, ensure_ascii=False)}\n"
+                f"在场角色（判断交给谁来说）：{json.dumps(cast_names, ensure_ascii=False)}\n"
+                + (hint + "\n" if hint else "")
+                + "这一拍的逐句原文（只能对下面这些 s 编号输出，不要改写句子）：\n"
+                + "\n".join(f"S{item['index']}: {item['text']}" for item in sentences)
+                + "\n\n只输出 JSON。"
+            )
+
+        raw = client.chat_json(
+            [
+                {"role": "system", "content": NARRATION_SYSTEM_PROMPT},
+                {"role": "user", "content": instruction},
+            ],
+            model=text_model,
+            temperature=0.2,
+            max_tokens=12000,
+        )
+
+        lines = _normalize_narration(raw, sentences)
+        if not lines:
+            raise ValueError("叙述分诊没有返回可用结果，请重试")
+        forced = _force_graphic(lines, graphic_map)
+        if forced:
+            LOGGER.info("叙述分诊：规则预判纠正 %d 句为 graphic", forced)
+
+        # 门禁一：每拍最多 1 句旁白。先带着提醒重跑一次，仍超标就降级成画面。
+        if sum(1 for item in lines if item["kind"] == "voiceover") > 1:
+            LOGGER.info("叙述分诊：这一拍给了多句旁白，自动重跑一次")
+            retry_instruction = instruction + (
+                "\n\n注意：上一版给本拍分了不止 1 句旁白。硬性要求：本拍 voiceover 最多 1 句，"
+                "其余句子请改判 visual / text / cut。"
+            )
+            try:
+                raw = client.chat_json(
+                    [
+                        {"role": "system", "content": NARRATION_SYSTEM_PROMPT},
+                        {"role": "user", "content": retry_instruction},
+                    ],
+                    model=text_model,
+                    temperature=0.2,
+                    max_tokens=12000,
+                )
+                retried = _normalize_narration(raw, sentences)
+                if retried:
+                    lines = retried
+            except Exception as exc:
+                LOGGER.warning("叙述分诊重跑失败，保留首版：%s", exc)
+        lines = _cap_voiceover(lines, 1)
+        _force_graphic(lines, graphic_map)
+
+        with self.lock:
+            episode = self._load(episode_id)
+            beat = self._beat_by_index(episode, beat_index)
+            if not beat:
+                raise ValueError("节拍不存在")
+            beat["narration"] = {
+                "updated": now_iso(),
+                "model": text_model,
+                "provider": provider,
+                "lines": lines,
+                "counts": _narration_counts(lines),
+                "graphicBlocks": [
+                    {
+                        "type": block["type"],
+                        "range": [
+                            sentences[block["start"]]["index"],
+                            sentences[block["end"]]["index"],
+                        ],
+                        "confidence": block["confidence"],
+                        "signals": block["signals"],
+                    }
+                    for block in graphic_blocks
+                ],
+            }
+            # 门禁二：全片旁白预算 ≈ 每 45 秒成片最多 1 句。
+            used = sum(
+                int(((item.get("narration") or {}).get("counts") or {}).get("voiceover") or 0)
+                for item in (episode.get("beats") or [])
+                if isinstance(item, dict)
+            )
+            budget = max(1, round(int(episode.get("targetSeconds") or 120) / 45))
+            episode["narrationBudget"] = {"budget": budget, "used": used}
+            if used > budget:
+                LOGGER.warning(
+                    "叙述分诊：全片旁白 %d 句，超过预算 %d 句（约每 45 秒 1 句）", used, budget
+                )
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
+    def _world_landmark_line(self, episode: dict[str, Any]) -> str:
+        """地标锁：协会塔/工业园等固定地标，防止场景图各画各的。"""
+        card = episode.get("worldCulture") if isinstance(episode.get("worldCulture"), dict) else {}
+        return world_culture_layer.landmark_lock_line(card)
+
+    def _world_culture_line(self, episode: dict[str, Any]) -> str:
+        """世界文化锁：场景/招牌提示词自动带上，不问作者。"""
+        card = episode.get("worldCulture") if isinstance(episode.get("worldCulture"), dict) else {}
+        return world_culture_layer.lock_line(card)
+
+    def _director_style(self, episode: dict[str, Any]) -> Any:
+        """这一集选中的导演风格（MD 库）；没选返回 None。"""
+        settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+        key = str(settings.get("directorStyle") or "").strip()
+        if not key:
+            return None
+        return director_style_layer.style_for(self.config, key)
+
+    def _director_plan_line(self, episode: dict[str, Any]) -> str:
+        """导演计划/拆镜头只拿「核心风格」一句，技术字段一律不进文本模型。"""
+        style = self._director_style(episode)
+        if not style:
+            return ""
+        core = style.core.strip()
+        if not core:
+            return ""
+        return f"导演风格：{core}"
+
+    def _director_image_block(self, episode: dict[str, Any]) -> str:
+        """关键帧：视觉 + 调色 + 镜头参考 + 英文后缀。"""
+        return director_style_layer.compose(self._director_style(episode), director_style_layer.STAGE_IMAGE)
+
+    def _director_video_block(self, episode: dict[str, Any]) -> str:
+        """视频：视觉 + 调色；机型/后缀已经在关键帧里，不重复。"""
+        return director_style_layer.compose(self._director_style(episode), director_style_layer.STAGE_VIDEO)
+
+    def direct_beat(self, episode_id: str, beat_index: int, force: bool = False) -> dict[str, Any]:
+        # 读盘、算 prompt 是毫秒级，放在锁内；模型调用要几十秒到几分钟，必须放锁外——
+        # 否则整个 EpisodeService 的锁被占住，页面上其它漫剧请求会一起排队（看起来就是假死）。
+        with self.lock:
+            episode = self._load(episode_id)
+            beat = self._beat_by_index(episode, beat_index)
             if not beat:
                 raise ValueError("节拍不存在")
             if not force and beat.get("director") and beat.get("status") in {"directed", "expanded"}:
@@ -4175,6 +6608,7 @@ class EpisodeService:
             client, text_model, provider = self._text_llm(settings)
             cast = [_cast_brief(member) for member in episode.get("cast", [])]
             context = self._beat_context(episode, beat_index)
+            is_first = bool(context["is_first"])
             brief = _beat_brief(beat)
             action_plan = action_plan_for_beat(beat)
             director_rules = format_rules(beat, limit=12)
@@ -4189,30 +6623,47 @@ class EpisodeService:
                 },
                 "next": context["following"].get("summary") if context["following"] else None,
             }
+            director_plan_line = self._director_plan_line(episode)
+            visual_line = (
+                f"{director_plan_line}\n"
+                if director_plan_line
+                else f"统一视觉：{_episode_visual(episode)}\n"
+            )
             instruction = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
-                f"目标成片：{episode.get('targetSeconds') or 120} 秒；统一视觉：{_episode_visual(episode)}\n"
+                f"目标成片：{episode.get('targetSeconds') or 120} 秒\n"
+                f"{visual_line}"
                 f"角色：{json.dumps(cast, ensure_ascii=False)}\n"
                 f"节拍上下文：{json.dumps(neighbors, ensure_ascii=False)}\n"
                 f"当前节拍：{json.dumps(brief, ensure_ascii=False)}\n"
+                f"{shot_budget_line(*_prompt_budget(beat))}\n"
                 f"已使用动作（拆镜头时绝不能重复）：{json.dumps(context['usedActions'], ensure_ascii=False)}\n"
                 f"{_season_prompt_block(episode.get('seasonContext'))}\n"
                 f"{_mode_instruction(beat)}\n"
+                f"{_narration_block(beat)}\n"
                 f"导演知识库（必须遵守）：\n{director_rules}\n"
                 f"{format_action_plan(action_plan)}\n\n"
                 "先判断这一节拍的叙事功能，再从 intent / summary / dialogue / setting 设计能表达意图的 coverage。"
                 "不要依赖原文，不要把 summary 逐句翻译成画面。只输出 JSON。"
             )
-            raw = client.chat_json(
-                [
-                    {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
-                    {"role": "user", "content": instruction},
-                ],
-                model=text_model,
-                temperature=0.25,
-                max_tokens=16000,
-            )
-            director = self._normalize_director(raw, beat, context["is_first"])
+
+        raw = client.chat_json(
+            [
+                {"role": "system", "content": DIRECTOR_SYSTEM_PROMPT},
+                {"role": "user", "content": instruction},
+            ],
+            model=text_model,
+            temperature=0.25,
+            max_tokens=16000,
+        )
+
+        # 模型跑完再进锁：重读一次磁盘，期间节拍可能被改过或被删掉。
+        with self.lock:
+            episode = self._load(episode_id)
+            beat = self._beat_by_index(episode, beat_index)
+            if not beat:
+                raise ValueError("节拍不存在")
+            director = self._normalize_director(raw, beat, is_first)
             if action_plan:
                 beat["actionPlan"] = action_plan
                 director["actionPattern"] = action_plan["id"]
@@ -4260,48 +6711,43 @@ class EpisodeService:
         corrected = raw.get("shots") if isinstance(raw.get("shots"), list) else []
         return corrected if corrected else shots
 
-    def breakdown_beat(self, episode_id: str, beat_index: int, force: bool = False) -> dict[str, Any]:
+    def _mark_beat_failed(self, episode_id: str, beat_index: int, message: str) -> None:
+        """把失败写回节拍；单独进锁，因为模型调用是在锁外跑的。"""
         with self.lock:
             episode = self._load(episode_id)
-            beats = episode.get("beats") if isinstance(episode.get("beats"), list) else []
-            beat = next((item for item in beats if int(item.get("index") or 0) == int(beat_index)), None)
+            beat = self._beat_by_index(episode, beat_index)
+            if not beat:
+                return
+            beat["status"] = "failed"
+            beat["error"] = str(message)[:600]
+            episode["updated"] = now_iso()
+            self._save(episode)
+
+    def breakdown_beat(self, episode_id: str, beat_index: int, force: bool = False) -> dict[str, Any]:
+        # 和 direct_beat 同一套：读盘、拼 prompt 在锁内（毫秒级），模型调用在锁外。
+        # 一次拆镜 30–40 秒，占着锁会让整页其它漫剧请求一起排队（看起来就是假死）。
+        with self.lock:
+            episode = self._load(episode_id)
+            beat = self._beat_by_index(episode, beat_index)
             if not beat:
                 raise ValueError("节拍不存在")
-            existing_ids = beat.get("sceneIds") if isinstance(beat.get("sceneIds"), list) else []
-            existing_scenes = [scene for scene in episode.get("scenes", []) if scene.get("id") in existing_ids]
+            existing_ids = [str(value) for value in (beat.get("sceneIds") or [])]
+            existing_scenes = [
+                scene for scene in (episode.get("scenes") or []) if str(scene.get("id")) in existing_ids
+            ]
             if existing_scenes and not force:
                 return self._public(episode)
-            insert_at = None
-            if force and existing_scenes:
-                original_scenes = episode.get("scenes", [])
-                insert_at = min(
-                    (position for position, scene in enumerate(original_scenes) if scene.get("id") in existing_ids),
-                    default=0,
-                )
-                takes = episode.get("takes", [])
-                for old_scene in existing_scenes:
-                    old_scene["trashed"] = True
-                    old_scene["primaryTakeId"] = None
-                    old_scene["videoFile"] = None
-                    old_scene["takeIds"] = []
-                    old_scene["status"] = "draft"
-                    for take in takes:
-                        if take.get("sceneId") == old_scene.get("id") and take.get("status") == "active":
-                            take["status"] = "trash"
-                            take["trashedFromSceneId"] = old_scene.get("id")
-                            take["trashedAt"] = now_iso()
-                            take["sceneId"] = None
-                beat["sceneIds"] = []
-                existing_ids = []
-                episode["finalVideoFile"] = None
-                episode["finalDuration"] = 0
-            if not beat.get("director"):
-                self.direct_beat(episode_id, beat_index)
-                episode = self._load(episode_id)
-                beats = episode.get("beats") if isinstance(episode.get("beats"), list) else []
-                beat = next((item for item in beats if int(item.get("index") or 0) == int(beat_index)), None)
-                if not beat:
-                    raise ValueError("节拍不存在")
+            needs_director = not beat.get("director")
+
+        if needs_director:
+            # 补导演计划；它自己会把锁放掉再调模型，所以不能在这个锁里调。
+            self.direct_beat(episode_id, beat_index)
+
+        with self.lock:
+            episode = self._load(episode_id)
+            beat = self._beat_by_index(episode, beat_index)
+            if not beat:
+                raise ValueError("节拍不存在")
             settings = self.config.load_settings()
             client, text_model, provider = self._text_llm(settings)
             cast = [_cast_brief(member) for member in episode.get("cast", [])]
@@ -4330,46 +6776,99 @@ class EpisodeService:
             tone_block = ""
             if not (isinstance(season_context, dict) and season_context.get("tone")):
                 tone_block = tone_layer.season_block(tone_layer.tone_for_episode(episode))
+            director_plan_line = self._director_plan_line(episode)
+            visual_line = (
+                f"{director_plan_line}\n"
+                if director_plan_line
+                else f"统一视觉风格：{_episode_visual(episode)}\n"
+            )
+            culture_line = world_culture_layer.lock_line(episode.get("worldCulture"))
+            if culture_line:
+                culture_line = (
+                    f"世界文化锁（画面内的招牌/报头/价牌/告示文字必须遵守）：{culture_line}\n"
+                    "readableText 只写拉丁字母、构造文字或图形符号；中文只能进字幕和台词，"
+                    "绝不要写成画面内文字。\n"
+                )
+            used_motifs = action_motifs(episode, exclude_beat=str(beat.get("id") or ""))
             instruction = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
-                f"统一视觉风格：{_episode_visual(episode)}\n"
+                f"{visual_line}"
+                f"{culture_line}"
                 f"已知角色（禁止换人、换核心外观）：{json.dumps(cast, ensure_ascii=False)}\n"
                 f"当前节拍（不含原文）：{json.dumps(brief, ensure_ascii=False)}\n"
                 f"场景一致性（所有镜头必须保持）：{brief['setting'] or '按节拍 summary 推导'}\n"
+                f"{shot_budget_line(*_prompt_budget(beat))}\n"
                 f"导演计划（必须遵守）：{json.dumps(beat.get('director') or {}, ensure_ascii=False)}\n"
                 f"前后节拍与上一镜：{json.dumps(neighbors, ensure_ascii=False)}\n"
                 f"已使用动作：{json.dumps(context['usedActions'], ensure_ascii=False)}\n"
+                f"已用过的手部母题（本镜不要再用，通用小动作全章最多一次）：{('、'.join(used_motifs) if used_motifs else '无')}\n"
                 f"{tone_block}\n"
                 f"{_season_prompt_block(episode.get('seasonContext'))}\n"
                 f"{_mode_instruction(beat)}\n"
+                f"{_narration_block(beat)}\n"
                 f"导演知识库（必须遵守）：\n{director_rules}\n"
                 f"{format_action_plan(action_plan)}\n\n"
                 "从 intent / summary / dialogue / setting 和导演 coverage 设计可见动作；"
                 "不要依赖原文，不要把 summary 逐句翻译成画面。按导演 coverage 的 function/actionKey 逐镜输出，只输出 JSON。"
             )
-            try:
-                raw = client.chat_json(
-                    [
-                        {"role": "system", "content": BREAKDOWN_SYSTEM_PROMPT},
-                        {"role": "user", "content": instruction},
-                    ],
-                    model=text_model,
-                    temperature=0.2,
-                    max_tokens=16000,
-                )
-            except Exception as exc:
-                beat["status"] = "failed"
-                beat["error"] = str(exc)[:600]
-                self._save(episode)
-                raise
+            used_actions = context["usedActions"]
+
+        try:
+            raw = client.chat_json(
+                [
+                    {"role": "system", "content": BREAKDOWN_SYSTEM_PROMPT},
+                    {"role": "user", "content": instruction},
+                ],
+                model=text_model,
+                temperature=0.2,
+                max_tokens=16000,
+            )
             shots = raw.get("shots") if isinstance(raw.get("shots"), list) else []
             if shots:
-                shots = self._critique_shots(client, text_model, episode, beat, shots, context["usedActions"])
-            if not shots:
-                beat["status"] = "failed"
-                beat["error"] = "文本模型没有返回可用镜头"
-                self._save(episode)
-                raise ValueError("文本模型没有返回可用镜头")
+                shots = self._critique_shots(client, text_model, episode, beat, shots, used_actions)
+        except Exception as exc:
+            self._mark_beat_failed(episode_id, beat_index, str(exc))
+            raise
+        if not shots:
+            self._mark_beat_failed(episode_id, beat_index, "文本模型没有返回可用镜头")
+            raise ValueError("文本模型没有返回可用镜头")
+
+        with self.lock:
+            episode = self._load(episode_id)
+            beat = self._beat_by_index(episode, beat_index)
+            if not beat:
+                raise ValueError("节拍不存在")
+            beats = episode.get("beats") if isinstance(episode.get("beats"), list) else []
+            insert_at = None
+            if force:
+                original_scenes = episode.get("scenes") if isinstance(episode.get("scenes"), list) else []
+                touched_ids = {str(value) for value in (beat.get("sceneIds") or [])}
+                touched = [scene for scene in original_scenes if str(scene.get("id")) in touched_ids]
+                if touched:
+                    insert_at = min(
+                        (
+                            position
+                            for position, scene in enumerate(original_scenes)
+                            if str(scene.get("id")) in touched_ids
+                        ),
+                        default=0,
+                    )
+                    takes = episode.get("takes", [])
+                    for old_scene in touched:
+                        old_scene["trashed"] = True
+                        old_scene["primaryTakeId"] = None
+                        old_scene["videoFile"] = None
+                        old_scene["takeIds"] = []
+                        old_scene["status"] = "draft"
+                        for take in takes:
+                            if take.get("sceneId") == old_scene.get("id") and take.get("status") == "active":
+                                take["status"] = "trash"
+                                take["trashedFromSceneId"] = old_scene.get("id")
+                                take["trashedAt"] = now_iso()
+                                take["sceneId"] = None
+                    beat["sceneIds"] = []
+                    episode["finalVideoFile"] = None
+                    episode["finalDuration"] = 0
             scenes = episode.get("scenes") if isinstance(episode.get("scenes"), list) else []
             used_ids = {str(scene.get("id")) for scene in scenes}
             next_number = 1
@@ -4382,6 +6881,7 @@ class EpisodeService:
             created_ids: list[str] = []
             created_seconds = 0
             created_at = now_iso()
+            uncast_lines: list[str] = []
             # Split the beat's time budget across its shots.  Without this the
             # shot designer treats every shot as an independent 5s request and a
             # 10s beat can come back as 20s (or a 15s beat as 5s).
@@ -4389,12 +6889,44 @@ class EpisodeService:
                 item for item in shots[:8]
                 if isinstance(item, dict) and str(item.get("prompt") or "").strip()
             ]
-            shot_budget = int(beat.get("targetDuration") or 0) or sum(
+            # 时长由台词决定：每镜下限 = 这一镜要说的台词按语速念完的时间，
+            # 加起来超出节拍预算就加长这一拍（不压语速、不改台词）。
+            budget_seconds, speech_total = effective_beat_budget(beat)
+            shot_budget = budget_seconds or sum(
                 _clamp_scene_duration(item.get("duration"), default=5) for item in usable_shots
             )
-            shot_durations = reconcile_durations(
-                [item.get("duration") for item in usable_shots], shot_budget
-            )
+            # 4 秒是单镜下限：模型多给的镜头会让这一拍凭 4×N 把预算撑长，
+            # 所以这里硬收口，并记一条 warning 说明砍了几个（不静默丢）。
+            shot_cap = shot_cap_for_budget(shot_budget) if shot_budget else len(usable_shots)
+            if len(usable_shots) > shot_cap:
+                _warn_once(
+                    episode,
+                    f"{beat.get('title') or beat.get('id')}：拆镜给了",
+                    f"{beat.get('title') or beat.get('id')}：拆镜给了 {len(usable_shots)} 镜，"
+                    f"{shot_budget} 秒最多 {shot_cap} 镜，已截断多余的镜头",
+                )
+                usable_shots = usable_shots[:shot_cap]
+            shot_durations, allocated_seconds = allocate_shot_durations(usable_shots, shot_budget)
+            planned_target = int(beat.get("targetDuration") or 0)
+            if allocated_seconds != planned_target:
+                beat["durationPlanned"] = planned_target
+                beat["targetDuration"] = allocated_seconds
+                beat["speechSeconds"] = speech_total or round(
+                    sum(speech_layer.shot_seconds(item) for item in usable_shots), 2
+                )
+                beat["durationSource"] = (
+                    "speech"
+                    if speech_total and allocated_seconds > planned_target
+                    else "minimum"
+                )
+                if speech_total and allocated_seconds > planned_target:
+                    _warn_once(
+                        episode,
+                        f"{beat.get('title') or beat.get('id')}：台词按语速要",
+                        f"{beat.get('title') or beat.get('id')}：台词按语速要 {beat['speechSeconds']}s，"
+                        f"原预算 {planned_target}s 装不下，这一拍已加到 {allocated_seconds}s"
+                        "（要压回原时长只能删/砍台词，程序不会替你把台词念快）。",
+                    )
             for item, seconds in zip(usable_shots, shot_durations):
                 item["duration"] = seconds
             for item in usable_shots:
@@ -4405,6 +6937,7 @@ class EpisodeService:
                 if not characters:
                     characters = [name for name in fallback_cast if name in known_names]
                 shot_duration = _clamp_scene_duration(item.get("duration"), default=5)
+                timing_info = timing_layer.shot_floor(item)
                 dialogue: list[dict[str, str]] = []
                 for line_item in item.get("dialogue") or []:
                     if not isinstance(line_item, dict):
@@ -4424,6 +6957,18 @@ class EpisodeService:
                         episode.get("cast"), speaker, beat_start, beat_end
                     )
                     if not resolved_speaker:
+                        # 不在 cast 里的说话人（围观者、画外人声、群像）不能静默丢掉：
+                        # 台词丢了观众就听不到这一拍的信息。留成画外音，字幕照出，
+                        # 不进 characters（不给它生成定妆图）。
+                        uncast_lines.append(f"{speaker}：{line_text[:40]}")
+                        dialogue.append(
+                            {
+                                "speaker": speaker[:20],
+                                "line": line_text[:220],
+                                "delivery": str(line_item.get("delivery") or "").strip()[:80],
+                                "uncast": True,
+                            }
+                        )
                         continue
                     speaker = resolved_speaker[0]
                     dialogue.append(
@@ -4482,6 +7027,10 @@ class EpisodeService:
                     "camera": str(item.get("camera") or "").strip()[:200],
                     "action": str(item.get("action") or "").strip()[:400],
                     "duration": shot_duration,
+                    # 这一镜为什么是这么多秒：台词/运镜/动作/特写各占多少
+                    "timing": timing_info,
+                    "durationReason": timing_layer.describe(timing_info),
+                    "needsLastFrame": bool(timing_info.get("needsLastFrame")),
                     "selected": True,
                     "status": "draft",
                     "providerTaskId": None,
@@ -4502,6 +7051,54 @@ class EpisodeService:
                 beat["actualSeconds"] = created_seconds
                 beat["budgetDrift"] = created_seconds - shot_budget
                 beat["budgetClamped"] = created_seconds != shot_budget
+                if uncast_lines:
+                    beat["uncastLines"] = uncast_lines[:8]
+                    _warn_once(
+                        episode,
+                        f"{beat.get('title') or beat.get('id')}：说话人不在 cast 里",
+                        f"{beat.get('title') or beat.get('id')}：{len(uncast_lines)} 句说话人不在 cast 里"
+                        "（群像/画外）。台词照念、字幕照出，但不生成定妆图；"
+                        "要给他们定妆就先把群像登记成 cast——" + " / ".join(uncast_lines[:3]),
+                    )
+                # 台词落镜检查：节拍里的每一句都必须出现在某个镜头里，丢了要报出来。
+                spoken = [
+                    (str(line.get("speaker") or ""), str(line.get("line") or ""))
+                    for line in (beat.get("dialogue") or [])
+                    if isinstance(line, dict) and str(line.get("speaker") or "").strip()
+                ]
+                landed = [line for scene in scenes if str(scene.get("beatId")) == str(beat.get("id"))
+                          for line in (scene.get("dialogue") or [])]
+                missing = [
+                    f"{speaker}：{line[:30]}"
+                    for speaker, line in spoken
+                    if not any(line and (line in str(item.get("line") or "")
+                                         or str(item.get("line") or "") in line)
+                               for item in landed)
+                ]
+                motif_counts = {}
+                for scene in scenes:
+                    if str(scene.get("beatId")) != str(beat.get("id")):
+                        continue
+                    body = " ".join(str(scene.get(key) or "") for key in ("action", "performance"))
+                    for motif in ACTION_MOTIFS:
+                        if motif in body:
+                            motif_counts[motif] = motif_counts.get(motif, 0) + 1
+                repeated = [name for name, count in motif_counts.items() if count >= 2]
+                if repeated:
+                    _warn_once(
+                        episode,
+                        f"{beat.get('title') or beat.get('id')}：动作母题重复",
+                        f"{beat.get('title') or beat.get('id')}：这一拍里「{'、'.join(repeated)}」用了不止一次，"
+                        "同一种小动作全章最多一次；把多余的那次改成这一场特有的动作，或者让人物不动。",
+                    )
+                if missing:
+                    beat["missingLines"] = missing[:8]
+                    _warn_once(
+                        episode,
+                        f"{beat.get('title') or beat.get('id')}：有 {len(missing)} 句台词没落进",
+                        f"{beat.get('title') or beat.get('id')}：有 {len(missing)} 句台词没落进任何镜头："
+                        + " / ".join(missing[:3]),
+                    )
             if not created_ids:
                 beat["status"] = "failed"
                 beat["error"] = "镜头缺少可用的视觉提示词"
@@ -4545,13 +7142,45 @@ class EpisodeService:
                 episode["status"] = "storyboard"
             else:
                 episode["status"] = "plan"
+            # 成片实际时长（按语速定出来的镜头时长之和），和 targetSeconds 分开记：
+            # 「按台词算出来要多久」和「原本想做多长」是两件事。
+            episode["measuredSeconds"] = sum(
+                int(scene.get("duration") or 0)
+                for scene in scenes
+                if isinstance(scene, dict) and not scene.get("trashed")
+            )
+            episode["measuredSpeechSeconds"] = round(
+                sum(float(item.get("speechSeconds") or 0) for item in beats), 2
+            )
+            target_seconds = int(episode.get("targetSeconds") or 0)
+            if target_seconds and episode["measuredSeconds"] > target_seconds * 1.05:
+                _warn_once(
+                    episode,
+                    f"按语速成片 {episode['measuredSeconds']}s",
+                    f"按语速，这 {len(beats)} 拍成片 {episode['measuredSeconds']}s，超过目标 "
+                    f"{target_seconds}s（台词本身 {episode['measuredSpeechSeconds']}s）。"
+                    "程序不会为了凑目标把台词念快：要缩短只能删/合并台词，或减少事件节拍。",
+                )
             episode["breakdownProvider"] = provider
             episode["breakdownModel"] = text_model
             episode["updated"] = now_iso()
             self._auto_link_cast(episode)
             self._normalize_scene_cast(episode)
             self._save(episode)
-            return self._public(episode)
+            new_scene_ids = list(created_ids)
+            has_dialogue = any(
+                (scene.get("dialogue") or [])
+                for scene in scenes
+                if str(scene.get("id")) in set(created_ids)
+            )
+        # 锁外：让文本模型给新镜头的台词断句配速（一次小调用；失败不影响拆镜）
+        if self._auto_pacing_enabled() and has_dialogue:
+            try:
+                self.plan_line_pacing(episode_id, new_scene_ids)
+            except Exception as exc:
+                LOGGER.warning("分句配速失败（保留整句倍率）：%s", exc)
+        with self.lock:
+            return self._public(self._load(episode_id))
 
     # ------------------------------------------------------------------
     # 1b. screenplay / visual prompt pass
@@ -4655,7 +7284,32 @@ class EpisodeService:
             self._save(episode)
             return {"episode": self._public(episode), "audit": audit}
 
+    @staticmethod
+    def _scriptify_batches(
+        episode: dict[str, Any], scenes: list[dict[str, Any]]
+    ) -> list[list[dict[str, Any]]]:
+        """按所属节拍把镜头分批：一批就是一个节拍的那 2–3 个镜头。
+
+        一次把整集三十多个镜头塞进一次调用，输出长、解析脆、失败全丢；
+        按拍拆开后单批输出小得多，坏一批只重跑那一批。
+        """
+        order = {
+            str(beat.get("id")): position
+            for position, beat in enumerate(episode.get("beats") or [])
+            if isinstance(beat, dict)
+        }
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for scene in scenes:
+            buckets.setdefault(str(scene.get("beatId") or ""), []).append(scene)
+        keys = sorted(buckets, key=lambda key: (order.get(key, len(order)), key))
+        return [buckets[key] for key in keys]
+
     def scriptify(self, episode_id: str, scene_ids: list[str] | None = None) -> dict[str, Any]:
+        """剧本化：按节拍分批调用，一批只喂该拍的那几个镜头。
+
+        每批写完立刻落盘：中途某批失败不会丢掉前面已经生成好的场次，
+        再点一次只会重算这些场次（幂等覆盖）。
+        """
         with self.lock:
             episode = self._load(episode_id)
             selected = set(scene_ids or [])
@@ -4673,71 +7327,159 @@ class EpisodeService:
                 for beat in (episode.get("beats") or [])
                 if isinstance(beat, dict)
             }
-            scene_payload = []
-            for scene in scenes:
-                beat = beats_by_id.get(str(scene.get("beatId") or "")) or {}
-                brief = _beat_brief(beat) if beat else {}
-                scene_payload.append(
-                    {
-                        "id": scene.get("id"),
-                        "title": scene.get("title"),
-                        "characters": scene.get("characters", []),
-                        "dialogue": scene.get("dialogue") or [],
-                        "duration": scene.get("duration", 5),
-                        "currentPrompt": scene.get("videoPrompt") or scene.get("prompt") or "",
-                        "existingScript": scene.get("script") or "",
-                        "beatSummary": brief.get("summary") or "",
-                        "beatIntent": brief.get("intent") or "",
-                        "beatDialogue": brief.get("dialogue") or [],
-                        "setting": brief.get("setting") or "",
-                    }
-                )
-            instruction = (
+            batches = self._scriptify_batches(episode, scenes)
+            header = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
                 f"统一视觉风格：{_episode_visual(episode)}\n"
                 f"角色核心（禁止换人/换核心外观）：{json.dumps(cast, ensure_ascii=False)}\n"
-                f"分镜（含所属节拍的 summary / intent / dialogue / setting，不含原文）：{json.dumps(scene_payload, ensure_ascii=False, indent=2)}\n\n"
-                "请按 SCENE ID 逐场输出剧本和 videoPrompt。"
-                "videoPrompt 要表达节拍 intent，不要把 summary 逐句翻译成画面；台词只能来自输入 dialogue。只输出 JSON。"
             )
-            raw = client.chat_json(
-                [
-                    {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-                    {"role": "user", "content": instruction},
-                ],
-                model=text_model,
-                temperature=0.35,
-                max_tokens=16000,
+
+        updated_total = 0
+        failures: list[str] = []
+        previous_scene: dict[str, Any] | None = None
+        for position, batch in enumerate(batches, start=1):
+            beat = beats_by_id.get(str(batch[0].get("beatId") or "")) or {}
+            brief = _beat_brief(beat) if beat else {}
+            scene_payload = [
+                {
+                    "id": scene.get("id"),
+                    "title": scene.get("title"),
+                    "characters": scene.get("characters", []),
+                    "dialogue": scene.get("dialogue") or [],
+                    "duration": scene.get("duration", 5),
+                    "currentPrompt": scene.get("videoPrompt") or scene.get("prompt") or "",
+                    "existingScript": scene.get("script") or "",
+                    "beatSummary": brief.get("summary") or "",
+                    "beatIntent": brief.get("intent") or "",
+                    "beatDialogue": brief.get("dialogue") or [],
+                    "setting": brief.get("setting") or "",
+                }
+                for scene in batch
+            ]
+            narration_block = _narration_block(beat)
+            instruction = (
+                header
+                + f"本批是第 {position}/{len(batches)} 批，只包含节拍「{beat.get('title') or '未标注'}」"
+                f"的 {len(batch)} 个镜头。\n"
+                + "上一镜（只用来延续空间、服装和光线，不是本批内容）："
+                + (json.dumps(previous_scene, ensure_ascii=False) if previous_scene else "无")
+                + "\n"
+                + f"分镜（含所属节拍的 summary / intent / dialogue / setting，不含原文）：{json.dumps(scene_payload, ensure_ascii=False, indent=2)}\n\n"
+                + (f"{narration_block}\n" if narration_block else "")
+                + "只输出本批这几个 SCENE ID 的结果，按 SCENE ID 逐场输出剧本和 videoPrompt。"
+                "videoPrompt 要表达节拍 intent，不要把 summary 逐句翻译成画面；台词只能来自输入 dialogue。只输出 JSON。\n"
+                "叙述规则（硬约束）：\n"
+                "1. 剧本里不许出现【旁白】/画外音/OS 段落；没有输入台词就只写【动作】【表演】【镜头】。\n"
+                "2. 画面内文字（招牌/报纸/告示/票根）每场最多 1 条、每条 ≤12 字，写进【镜头】或【动作】，不要写成台词。\n"
+                "3. 不要用「气氛紧张」「内心复杂」这类评价代替可见动作；心理活动一律转成停顿、呼吸、手部动作、眼神。\n"
+                "4. 拍不出来的背景信息，宁可留到下一镜用画面交代，也不要写进旁白。\n"
+                "5. 只有「叙述分诊」里点名允许的旁白，才能写进场次的 narration 字段（≤40 字）；没有分诊就不要给 narration。\n"
+                "6. narration 是后期配音/字幕，不是画面：不要把它写进 videoPrompt 或【镜头】。"
             )
+            try:
+                raw = client.chat_json(
+                    [
+                        {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+                        {"role": "user", "content": instruction},
+                    ],
+                    model=text_model,
+                    temperature=0.35,
+                    max_tokens=16000,
+                )
+            except Exception as exc:  # 单批失败不拖垮整集
+                failures.append(f"B{position:02d}「{beat.get('title') or '未标注'}」{str(exc)[:160]}")
+                LOGGER.warning("剧本化第 %d/%d 批失败：%s", position, len(batches), exc)
+                continue
             items = raw.get("scenes") if isinstance(raw.get("scenes"), list) else []
-            by_id = {scene.get("id"): scene for scene in scenes}
-            updated = 0
-            now = now_iso()
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                scene = by_id.get(str(item.get("id") or ""))
-                if not scene:
-                    continue
-                script = str(item.get("script") or "").strip()
-                video_prompt = str(item.get("videoPrompt") or "").strip()
-                if not script or not video_prompt:
-                    continue
-                if not scene.get("sourcePrompt"):
-                    scene["sourcePrompt"] = scene.get("prompt") or ""
-                scene["script"] = script[:6000]
-                scene["videoPrompt"] = video_prompt[:2000]
-                scene["performance"] = str(item.get("performance") or scene.get("performance") or "").strip()[:600]
-                scene["subtext"] = str(item.get("subtext") or scene.get("subtext") or "").strip()[:400]
-                scene["scriptProvider"] = provider
-                scene["scriptModel"] = text_model
-                scene["scriptUpdated"] = now
-                updated += 1
-            if not updated:
-                raise ValueError("文本模型没有返回可用的剧本与视频提示词，请重试")
-            episode["scriptifiedAt"] = now
-            self._save(episode)
-            return self._public(episode)
+            with self.lock:
+                episode = self._load(episode_id)
+                by_id = {
+                    str(scene.get("id")): scene
+                    for scene in episode.get("scenes", [])
+                    if isinstance(scene, dict)
+                }
+                now = now_iso()
+                updated = 0
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    scene = by_id.get(str(item.get("id") or ""))
+                    if not scene:
+                        continue
+                    script = str(item.get("script") or "").strip()
+                    video_prompt = str(item.get("videoPrompt") or "").strip()
+                    if not script or not video_prompt:
+                        continue
+                    if not scene.get("sourcePrompt"):
+                        scene["sourcePrompt"] = scene.get("prompt") or ""
+                    scene["script"] = script[:6000]
+                    scene["videoPrompt"] = video_prompt[:2000]
+                    scene["performance"] = str(item.get("performance") or scene.get("performance") or "").strip()[:600]
+                    scene["subtext"] = str(item.get("subtext") or scene.get("subtext") or "").strip()[:400]
+                    narration_text = str(item.get("narration") or "").strip()[:80]
+                    if narration_text:
+                        scene["narration"] = narration_text
+                    else:
+                        scene.pop("narration", None)
+                    scene["scriptProvider"] = provider
+                    scene["scriptModel"] = text_model
+                    scene["scriptUpdated"] = now
+                    updated += 1
+                if updated:
+                    episode["scriptifiedAt"] = now
+                    self._save(episode)
+                    updated_total += updated
+                tail = by_id.get(str(batch[-1].get("id"))) or batch[-1]
+                previous_scene = {
+                    "title": tail.get("title"),
+                    "videoPrompt": str(tail.get("videoPrompt") or tail.get("prompt") or "")[:300],
+                }
+
+        if not updated_total:
+            detail = failures[0] if failures else "文本模型没有返回可用的剧本与视频提示词"
+            raise ValueError(f"{detail}，请重试")
+        if failures:
+            LOGGER.warning(
+                "剧本化完成 %d 场，但 %d 批失败：%s",
+                updated_total,
+                len(failures),
+                "；".join(failures)[:600],
+            )
+        with self.lock:
+            episode = self._load(episode_id)
+            public = self._public(episode)
+        report = self._scriptify_report(public, [str(scene.get("id") or "") for scene in scenes])
+        if report["narrationHits"]:
+            LOGGER.warning(
+                "剧本化产出里仍有 %d 处旁白段，建议改成画面或画面文字", report["narrationHits"]
+            )
+        public["scriptifyReport"] = report
+        return public
+
+    @staticmethod
+    def _scriptify_report(episode: dict[str, Any], wanted: list[str]) -> dict[str, Any]:
+        """剧本化的体检数字：多少场没台词、有没有旁白段落。给前端提示和日志用。"""
+        wanted_ids = {str(item) for item in wanted if item}
+        scenes = [
+            scene
+            for scene in (episode.get("scenes") or [])
+            if isinstance(scene, dict) and (not wanted_ids or str(scene.get("id")) in wanted_ids)
+        ]
+        scripted = [scene for scene in scenes if str(scene.get("script") or "").strip()]
+        no_dialogue = [scene for scene in scripted if not (scene.get("dialogue") or [])]
+        narration_lines = [scene for scene in scripted if str(scene.get("narration") or "").strip()]
+        narration_hits = sum(
+            len(re.findall(r"【\s*(?:旁白|画外音|OS)\s*】", str(scene.get("script") or ""), flags=re.IGNORECASE))
+            for scene in scripted
+        )
+        return {
+            "total": len(scenes),
+            "scripted": len(scripted),
+            "noDialogue": len(no_dialogue),
+            "noDialogueRatio": round(len(no_dialogue) / len(scripted), 3) if scripted else 0,
+            "narrationHits": narration_hits,
+            "narrationLines": len(narration_lines),
+        }
 
     # ------------------------------------------------------------------
     # 2. cast preparation
@@ -4822,6 +7564,100 @@ class EpisodeService:
             self._save(episode)
             return self._public(episode)
 
+    def set_cast_reference(self, episode_id: str, index: int, image_id: str) -> dict[str, Any]:
+        """把项目里某一档的参考图直接换成指定影像（点图即换，不重新生成）。"""
+        with self.lock:
+            episode = self._load(episode_id)
+            cast = episode.get("cast") if isinstance(episode.get("cast"), list) else []
+            if index < 0 or index >= len(cast):
+                raise ValueError("人物索引不存在")
+            member = cast[index]
+            image = self.library.get_image(str(image_id or "").strip())
+            if not image:
+                raise ValueError("影像不存在")
+            if image.source == "placeholder":
+                raise ValueError("占位图不能当参考图")
+            if not (self.config.images_dir / image.file).exists():
+                raise ValueError("影像文件缺失")
+            member["referenceImageId"] = image.id
+            member["referenceThumbUrl"] = f"/media/thumbs/{quote(image.thumb)}"
+            member["referenceImageUrl"] = f"/media/images/{quote(image.file)}"
+            if image.style_key:
+                member["styleKey"] = normalize_style_key(image.style_key)
+            member["styleStale"] = False
+            member["status"] = "ready"
+            member["error"] = ""
+            # 这张图本来就属于这张卡：顺手把卡片封面也换过去，两边保持一致。
+            card_id = str(member.get("characterId") or "")
+            if card_id:
+                card = self.library.get_character(card_id)
+                if card and image.id in (card.image_ids or []):
+                    image_ids = [image.id] + [item for item in card.image_ids if item != image.id]
+                    try:
+                        self.library.update_character(
+                            card_id, {"imageIds": image_ids, "baseImageId": image.id}
+                        )
+                    except Exception:  # noqa: BLE001 - 同步卡片失败不影响项目绑定
+                        LOGGER.warning("同步人物卡封面失败：%s", card_id)
+            for scene in episode.get("scenes", []) or []:
+                for ref in scene.get("castRefs", []) or []:
+                    if isinstance(ref, dict) and ref.get("name") == member.get("name"):
+                        ref["lookId"] = image.id
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
+    def relink_cast_character(self, episode_id: str, index: int, character_id: str) -> dict[str, Any]:
+        """把某档换成另一张人物卡：脸、身份码、参考图一起换，角色名保留。"""
+        with self.lock:
+            episode = self._load(episode_id)
+            cast = episode.get("cast") if isinstance(episode.get("cast"), list) else []
+            if index < 0 or index >= len(cast):
+                raise ValueError("人物索引不存在")
+            member = cast[index]
+            character = self.library.get_character(str(character_id or "").strip())
+            if not character:
+                raise ValueError("人物卡不存在")
+            style_key = _episode_style_key(episode)
+            reference = self._reference_image(character, style_key)
+            member["characterId"] = character.id
+            member["existingCharacterId"] = character.id
+            member["identityCode"] = character.identity_code
+            member["face"] = character.face
+            member["hair"] = character.hair
+            member["body"] = character.body
+            member["outfit"] = character.outfit
+            member["outfitTop"] = character.outfit_top
+            member["outfitBottom"] = character.outfit_bottom
+            member["socks"] = character.socks
+            member["shoes"] = character.shoes
+            member["accessories"] = character.accessories
+            member["appearance"] = character.appearance
+            member["styleKey"] = style_key
+            if reference:
+                image = self.library.get_image(reference[0])
+                member["referenceImageId"] = reference[0]
+                member["referenceThumbUrl"] = reference[1]
+                if image:
+                    member["referenceImageUrl"] = f"/media/images/{quote(image.file)}"
+                member["status"] = "ready"
+                member["styleStale"] = False
+            else:
+                member["referenceImageId"] = ""
+                member["referenceThumbUrl"] = ""
+                member["referenceImageUrl"] = ""
+                member["status"] = "draft"
+            member["error"] = ""
+            for scene in episode.get("scenes", []) or []:
+                for ref in scene.get("castRefs", []) or []:
+                    if isinstance(ref, dict) and ref.get("name") == member.get("name"):
+                        ref["characterId"] = character.id
+                        ref["assetId"] = member.get("assetId") or ref.get("assetId", "")
+                        ref["lookId"] = member.get("referenceImageId") or ref.get("lookId", "")
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
     def remove_cast_member(self, episode_id: str, index: int) -> dict[str, Any]:
         with self.lock:
             episode = self._load(episode_id)
@@ -4878,6 +7714,8 @@ class EpisodeService:
                 if form_label and f"形态:{form_label}" not in card_tags:
                     card_tags.append(f"形态:{form_label}")
                 card_notes = "由漫剧流水线从章节中提取"
+                if str(member.get("inference") or "").strip():
+                    card_notes += f"｜推定依据：{str(member.get('inference'))[:200]}"
                 if form_label:
                     card_notes += f"｜形态：{form_label}" + (f"（本名：{form_of}）" if form_of else "")
                 character_data = self.library.create_character(
@@ -4951,7 +7789,87 @@ class EpisodeService:
                 if old_style and old_style != style_key:
                     self.library.tag_character_untagged_images(character.id, old_style)
                 identity_refs = [reference[0]] if reference else []
+                seed_id = ""
+                if not identity_refs:
+                    # 新建卡、原文又没写长相：先找一张同年龄带同性别的现有立绘当种子，
+                    # 用「图 + 提示词」生成，比纯文字猜脸稳定得多。
+                    # 同集其它角色的脸必须排除，否则报童会长成面包贩。
+                    banned: set[str] = {str(item) for item in (character.image_ids or []) if item}
+                    other_characters = {
+                        str(item.get("characterId"))
+                        for item in cast
+                        if item.get("characterId")
+                        and str(item.get("characterId")) != str(character.id)
+                    }
+                    for item in cast:
+                        if str(item.get("characterId") or "") == str(character.id):
+                            continue
+                        for key in ("referenceImageId", "referenceSeedId"):
+                            if item.get(key):
+                                banned.add(str(item[key]))
+                        for image_id in item.get("referenceImageIds") or []:
+                            if image_id:
+                                banned.add(str(image_id))
+                    for image in (self.library.images or {}).values():
+                        meta = getattr(image, "provider_meta", {}) or {}
+                        owner = str(meta.get("characterId") or "")
+                        if owner and owner == str(character.id):
+                            banned.add(image.id)  # 自己的旧图（含被换掉的那张）不当种子
+                        elif owner in other_characters:
+                            banned.add(image.id)
+                    seed_id = self._seed_reference_image(
+                        character, style_key, exclude_image_ids=banned
+                    )
+                    if seed_id:
+                        identity_refs = [seed_id]
+                        member["referenceSeedId"] = seed_id
+                gallery_path = None
+                if not identity_refs:
+                    # 大素材库兜底：按年龄带/性别挑一张三视图/立绘当参考图，
+                    # 先「借脸」再换装，比凭空生成稳定。
+                    hint = " ".join(
+                        part
+                        for part in (
+                            character.one_liner,
+                            character.face,
+                            character.hair,
+                            character.body,
+                            character.outfit,
+                        )
+                        if part
+                    )
+                    scope = " ".join([character.name] + list(character.people or []) + [hint])
+                    picks = self.gallery.search(
+                        hint,
+                        band=age_band_of(scope),
+                        gender=gender_of(scope),
+                        limit=5,
+                    )
+                    library_hint = ""
+                    for picked in picks:
+                        candidate = self.gallery.materialize(picked)
+                        if candidate:
+                            gallery_path = candidate
+                            member["galleryReferenceId"] = picked.get("id")
+                            break
+                    if not gallery_path and picks:
+                        # 只有文字素材（提示词包）时：把抽出来的外形当参考写进提示词。
+                        best = picks[0].get("look") or {}
+                        parts = [
+                            str(best.get(key) or "").strip()
+                            for key in ("face", "hair", "body", "outfitTop", "accessories")
+                        ]
+                        library_hint = "；".join(part for part in parts if part)[:300]
+                        if library_hint:
+                            member["galleryPromptId"] = picks[0].get("id")
                 prompt = self._character_image_prompt(character, style_key)
+                if seed_id or gallery_path:
+                    prompt += (
+                        "参考图只取五官与脸型作为身份锚点；发型、服装、年龄感和背景按本卡片重画，"
+                        "不要照搬参考图的造型。"
+                    )
+                elif library_hint:
+                    prompt += f"外形参考（素材库同人群性格）：{library_hint}。"
                 settings = self.config.load_settings()
                 result = ImageGenerationService(self.library, self.config).generate(
                     prompt=prompt,
@@ -4961,6 +7879,7 @@ class EpisodeService:
                     watermark=False,
                     character_id=character.id,
                     reference_image_ids=identity_refs,
+                    reference_image_paths=[gallery_path] if gallery_path else None,
                     title_suffix=f"{preset['label']}定妆",
                     extra_tags=[f"画风:{preset['label']}", "定妆"],
                     style_key=style_key,
@@ -4969,6 +7888,27 @@ class EpisodeService:
                 if not images:
                     raise ValueError("角色参考图生成失败")
                 image = images[-1]
+                try:
+                    saved = self.library.get_image(str(image.get("id") or ""))
+                    if saved:
+                        self.gallery.add_generated(
+                            path=self.config.images_dir / saved.file,
+                            look={
+                                "face": character.face,
+                                "hair": character.hair,
+                                "body": character.body,
+                                "outfitTop": character.outfit_top,
+                                "outfitBottom": character.outfit_bottom,
+                                "socks": character.socks,
+                                "shoes": character.shoes,
+                                "accessories": character.accessories,
+                            },
+                            character_id=character.id,
+                            character_name=character.name,
+                            style_key=style_key,
+                        )
+                except Exception:  # noqa: BLE001 - 入库失败不该拖垮定妆
+                    LOGGER.warning("新定妆入素材库失败，跳过：%s", image.get("id"))
                 self.costs.record(
                     "image",
                     provider="ark",
@@ -5052,13 +7992,10 @@ class EpisodeService:
             )
         if any(word in text for word in ("变身后", "女体", "萝莉", "少女形态", "女装")):
             return "性别按卡片：女性形态。女性面部与身体结构，不要男性化。"
-        male_words = ("男主", "男性", "男生", "少年", "哥哥", "弟弟", "父亲", "爸爸", "老爷", "少爷")
-        female_words = ("女主", "女性", "女生", "少女", "姐姐", "妹妹", "母亲", "妈妈", "小姐", "夫人")
-        has_male = any(word in text for word in male_words)
-        has_female = any(word in text for word in female_words)
-        if has_male and not has_female:
+        gender = gender_of(text)
+        if gender == "male":
             return "性别按卡片：男性。男性面部骨骼、肩颈与身体结构；不要女性化、不要胸部、不要女性妆容。"
-        if has_female and not has_male:
+        if gender == "female":
             return "性别按卡片：女性。女性面部与身体结构，不要男性化。"
         return ""
 
@@ -5089,17 +8026,18 @@ class EpisodeService:
                 age = 0
         if not age:
             age = self._chinese_age(text)
+        band = age_band_of(text)
         if "萝莉" in text or "幼女" in text:
             return "年龄与形态按卡片：少女/萝莉形态，保持少女比例，五官精致，不要成年化，也不要幼儿化或玩具化。"
-        if "老年" in text:
+        if band == "elder":
             return "年龄与体型按卡片：老年（60 岁以上），老年面部骨骼、皱纹、皮肤松弛、白发或银发；不要青年化或儿童化。"
-        if "中年" in text:
+        if band == "middle":
             return "年龄与体型按卡片：中年（35–50 岁），成熟面部骨骼与纹路；不要青年化或儿童化。"
-        if age >= 18 or any(word in text for word in ("成年", "青年", "大学生")):
+        if age >= 18 or band == "adult":
             return "年龄与体型按卡片：成年/青年，必须使用成年面部骨骼与身高比例；不要儿童脸、幼儿体型、娃娃脸、圆脸、短下巴、矮小或大眼萌娃。"
-        if any(word in text for word in ("儿童", "小孩", "幼童")):
+        if band == "child":
             return "年龄与体型按卡片：儿童，保持儿童比例，不要成年化。"
-        if age or any(word in text for word in ("少女", "少年", "高中生", "初中生")):
+        if age or band == "teen":
             return "年龄与体型按卡片：青少年，保持青少年比例，不要幼儿化，也不要成年化。"
         return ""
 
@@ -5116,8 +8054,19 @@ class EpisodeService:
             if part.strip()
         )
         style_character_text = str(preset.get("character") or "").strip()
+        # 小配角（报童/路人）常常只有「人群」没有外形描写；这时绝不能只发风格词，
+        # 否则模型会自由发挥（曾经把「男童报童」画成中年女性）。至少带上名字/人群/一句话。
+        identity_fallback = ""
+        if not look and not asset_text:
+            who = "、".join(
+                str(item).strip() for item in (character.people or []) if str(item).strip()
+            )
+            one_liner = str(character.one_liner or "").strip()
+            identity_fallback = f"角色：{character.name}" + (f"（{who}）" if who else "")
+            identity_fallback += (f"；{one_liner}" if one_liner else "") + "。"
         return "".join(
             part for part in (
+                identity_fallback,
                 f"{look}。" if look else "",
                 asset_text if asset_text and not (character.face or character.hair or character.body) else "",
                 self._age_guard(character),
@@ -5126,8 +8075,7 @@ class EpisodeService:
                 f"习惯偏好（保留这些细节）：{taste_hint}。" if taste_hint else "",
                 f"{style_suffix}。" if style_suffix else "",
                 PROPORTION_HALF,
-                "半身像，干净中性灰背景，柔和棚拍光，统一面部特征与发型，"
-                "无文字、无水印。",
+                CHARACTER_SHEET_TAIL,
                 f"反向约束（画面不要出现）：{negative}。" if negative else "",
             ) if part
         )
@@ -5182,7 +8130,7 @@ class EpisodeService:
                 parts.append(f"反向约束（画面不要出现）：{negative}。")
         if taste_hint:
             parts.append(f"习惯偏好（保留这些细节）：{taste_hint}。")
-        parts.append("只生成这一个角色；不要文字、水印、签名或多余人物。")
+        parts.append("只生成这一个角色；不要签名或多余人物。")
         return "".join(part for part in parts if part)
 
     # ------------------------------------------------------------------
@@ -5428,6 +8376,18 @@ class EpisodeService:
             return self.validate_scenes(self._load(episode_id), scene_ids)
 
     def generate_scenes(self, episode_id: str, scene_ids: list[str] | None = None, force: bool = False) -> dict[str, Any]:
+        """给分镜建 Seedance 任务。
+
+        建任务的 HTTP 调用要几秒到几十秒，**不能占着 self.lock**：占着的话，
+        「正在生成」时任何别的操作（改首尾帧、删锁定、切页）都要排队等到这一批
+        任务全部建完——实测要卡 30 秒。所以拆成三段：
+        锁内算每镜要发什么 → 锁外发请求 → 锁内落盘。
+        """
+        settings = self.config.load_settings()
+        client = ArkClient(self.config)
+        model = str(settings["video_model"])
+        jobs: list[dict[str, Any]] = []
+        prep_errors: list[str] = []
         with self.lock:
             episode = self._load(episode_id)
             report = self.validate_scenes(episode, scene_ids or None)
@@ -5441,18 +8401,12 @@ class EpisodeService:
             cast_by_name = {member["name"]: member for member in episode.get("cast", [])}
             selected = set(scene_ids or [])
             scenes = [scene for scene in episode.get("scenes", []) if not scene.get("trashed")]
-            settings = self.config.load_settings()
-            model = str(settings["video_model"])
-            client = ArkClient(self.config)
-            created_any = False
             for scene in scenes:
                 if selected and scene["id"] not in selected:
                     continue
                 if not scene.get("selected", True) and not selected:
                     continue
-                # Long-take chain segments are started sequentially through
-                # generate_chain so each next segment can use the previous
-                # clip's final frame as its first frame.
+                # 长镜头链由 generate_chain 顺序驱动（上一段末帧接下一段首帧）
                 if scene.get("chainId"):
                     continue
                 if scene.get("status") in {"queued", "running"}:
@@ -5460,92 +8414,167 @@ class EpisodeService:
                 if scene.get("status") == "succeeded" and not force:
                     continue
                 if force:
-                    # Keep the old file on disk until a new one replaces it,
-                    # but detach it from the storyboard so the new task is clear.
                     scene["videoFile"] = None
                     scene["providerTaskId"] = None
                     scene["providerChannel"] = None
                     scene["providerStatus"] = ""
                     scene["status"] = "draft"
-                references = []
-                bindings = []
-                for name in scene.get("characters", []):
-                    member = cast_by_name.get(name)
-                    if not member or not member.get("referenceImageId"):
-                        raise ValueError(f"角色「{name}」还没有准备参考图")
-                    for image_id in self._reference_ids_for_scene(scene, member):
-                        image = self.library.get_image(str(image_id))
-                        if not image:
-                            raise ValueError(f"角色「{name}」的参考图不存在")
-                        if len(references) >= 4:
-                            raise ValueError("单场分镜最多使用 4 个角色参考图")
-                        references.append(self.config.images_dir / image.file)
-                        bindings.append(f"图片{len(references)} 是角色「{name}」的参考组")
-                if not references:
-                    raise ValueError("分镜没有可用的角色参考图")
-                first_frame_path: Path | None = None
-                first_frame_id = str(scene.get("firstFrameImageId") or "")
-                if first_frame_id:
-                    first_image = self.library.get_image(first_frame_id)
-                    if not first_image:
-                        raise ValueError("首帧图不存在")
-                    first_frame_path = self.config.images_dir / first_image.file
-                last_frame_path: Path | None = None
-                last_frame_id = str(scene.get("lastFrameImageId") or "")
-                if last_frame_id:
-                    last_image = self.library.get_image(last_frame_id)
-                    if last_image:
-                        candidate = self.config.images_dir / last_image.file
-                        if candidate.exists():
-                            last_frame_path = candidate
-                if first_frame_path is not None:
-                    # Seedance 2.5 拒绝「首帧 + 参考图」混用：
-                    # first/last frame content cannot be mixed with reference media content。
-                    # 首帧本来就是用参考图生成的，身份与空间已经锁在图上，这里只发首帧。
-                    references = []
-                    bindings = ["首帧图已锁定人物、服装与空间；本镜不再追加角色参考图"]
-                prompt = self._scene_prompt(episode, scene, bindings)
                 try:
-                    provider = client.create_video_task(
-                        prompt,
-                        model=model,
-                        image_path=first_frame_path,
-                        last_frame_path=last_frame_path,
-                        reference_image_paths=references,
-                        duration=int(scene.get("duration") or settings["default_video_duration"]),
-                        resolution=str(episode.get("videoResolution") or settings.get("default_video_resolution") or "720p"),
-                        ratio=str(episode.get("ratio") or "16:9"),
-                        generate_audio=bool(episode.get("audio")),
+                    references: list[Path] = []
+                    bindings: list[str] = []
+                    for name in scene.get("characters", []):
+                        member = cast_by_name.get(name)
+                        if not member or not member.get("referenceImageId"):
+                            raise ValueError(f"角色「{name}」还没有准备参考图")
+                        for image_id in self._reference_ids_for_scene(scene, member):
+                            image = self.library.get_image(str(image_id))
+                            if not image:
+                                raise ValueError(f"角色「{name}」的参考图不存在")
+                            if len(references) >= 4:
+                                raise ValueError("单场分镜最多使用 4 个角色参考图")
+                            references.append(self.config.images_dir / image.file)
+                            bindings.append(f"图片{len(references)} 是角色「{name}」的参考组")
+                    if not references:
+                        raise ValueError("分镜没有可用的角色参考图")
+                    first_frame_path: Path | None = None
+                    first_frame_id = str(scene.get("firstFrameImageId") or "")
+                    if first_frame_id:
+                        first_image = self.library.get_image(first_frame_id)
+                        if not first_image:
+                            raise ValueError("首帧图不存在")
+                        first_frame_path = self.config.images_dir / first_image.file
+                    last_frame_path: Path | None = None
+                    last_frame_id = str(scene.get("lastFrameImageId") or "")
+                    if last_frame_id:
+                        last_image = self.library.get_image(last_frame_id)
+                        if last_image:
+                            candidate = self.config.images_dir / last_image.file
+                            if candidate.exists():
+                                last_frame_path = candidate
+                    if first_frame_path is not None:
+                        # Seedance 2.5 拒绝「首帧 + 参考图」混用：
+                        # first/last frame content cannot be mixed with reference media content。
+                        # 首帧本来就锁住了人物与空间，这里只发首帧。
+                        references = []
+                        bindings = ["首帧图已锁定人物、服装与空间；本镜不再追加角色参考图"]
+                    if last_frame_path is not None:
+                        # 跨景别的首尾帧一起送，模型要在中途同时缩放、换角度、重建细节，
+                        # 十有八九中途变形。这里只报警，不替作者改（有人确实能用好）。
+                        pass
+                    prompt = self._scene_prompt(episode, scene, bindings)
+                    jobs.append(
+                        {
+                            "sceneId": str(scene.get("id") or ""),
+                            "title": str(scene.get("title") or ""),
+                            "prompt": prompt,
+                            "image_path": first_frame_path,
+                            "last_frame_path": last_frame_path,
+                            "references": references,
+                            "duration": int(scene.get("duration") or settings["default_video_duration"]),
+                            "resolution": str(
+                                episode.get("videoResolution")
+                                or settings.get("default_video_resolution")
+                                or "720p"
+                            ),
+                            "ratio": str(episode.get("ratio") or "16:9"),
+                            "audio": bool(episode.get("audio")),
+                            "referenceImageIds": [
+                                member["referenceImageId"]
+                                for member in (
+                                    cast_by_name.get(name) for name in scene.get("characters", [])
+                                )
+                                if member
+                            ],
+                        }
                     )
-                except ProviderError as exc:
+                except Exception as exc:  # 参考图/首帧缺失等：整批失败，和以前一样报出来
+                    prep_errors.append(str(exc))
                     scene["status"] = "failed"
-                    scene["error"] = exc.message
+                    scene["error"] = str(exc)[:600]
+            if prep_errors:
+                self._save(episode)
+                raise ValueError("；".join(dict.fromkeys(prep_errors))[:600])
+
+        # ---- 锁外：逐个建任务（网络，慢）
+        started: list[dict[str, Any]] = []
+        for job in jobs:
+            record = dict(job)
+            try:
+                record["provider"] = client.create_video_task(
+                    job["prompt"],
+                    model=model,
+                    image_path=job["image_path"],
+                    last_frame_path=job["last_frame_path"],
+                    reference_image_paths=job["references"],
+                    duration=job["duration"],
+                    resolution=job["resolution"],
+                    ratio=job["ratio"],
+                    generate_audio=job["audio"],
+                )
+            except ProviderError as exc:
+                record["error"] = exc.message
+            except Exception as exc:  # 网络/参数错误：单镜失败，不拖累其它镜
+                record["error"] = str(exc)[:600]
+            started.append(record)
+
+        # ---- 锁内：落盘
+        with self.lock:
+            episode = self._load(episode_id)
+            by_id = {
+                str(scene.get("id")): scene for scene in (episode.get("scenes") or [])
+            }
+            created_any = False
+            for record in started:
+                scene = by_id.get(record["sceneId"])
+                if not scene:
                     continue
+                if record.get("error"):
+                    scene["status"] = "failed"
+                    scene["error"] = str(record["error"])[:600]
+                    continue
+                provider = record.get("provider") or {}
                 scene["status"] = "queued"
                 scene["providerTaskId"] = str(provider.get("id") or "")
                 scene["providerChannel"] = str(provider.get("_channel") or "ark")
                 scene["providerStatus"] = provider.get("status")
-                scene["promptSent"] = prompt
+                scene["promptSent"] = record["prompt"]
                 self.costs.record(
                     "video",
                     provider=str(provider.get("_channel") or "ark"),
                     model=model,
                     units=1,
                     episode_id=str(episode.get("id") or ""),
-                    scene_id=str(scene.get("id") or ""),
-                    label=str(scene.get("title") or ""),
+                    scene_id=str(record["sceneId"]),
+                    label=str(record.get("title") or ""),
                 )
-                scene["referenceImageIds"] = [member["referenceImageId"] for member in (
-                    cast_by_name.get(name) for name in scene.get("characters", [])
-                ) if member]
+                scene["referenceImageIds"] = record["referenceImageIds"]
                 scene["error"] = ""
                 scene["created"] = now_iso()
                 created_any = True
             if created_any:
-                # A new scene invalidates the previous cut; compose again after downloading.
+                # 新任务让上一版成片作废；下载完再合成
                 episode["finalVideoFile"] = None
                 episode["finalDuration"] = 0
-            if any(scene.get("status") in {"queued", "running"} for scene in scenes):
+            # 跨景别 + 首尾帧：只报警，不改用户的决定
+            for record in started:
+                if record.get("error"):
+                    continue
+                scene = by_id.get(record["sceneId"])
+                if not scene or not scene.get("lastFrameImageId"):
+                    continue
+                frame_mode = self._frame_mode(scene)
+                if frame_mode.get("mode") == "cross_scale":
+                    _warn_once(
+                        episode,
+                        f"{scene.get('id')}：跨景别首尾帧",
+                        f"{scene.get('id')}「{scene.get('title') or ''}」是跨景别运镜"
+                        f"（{scene.get('shotSize') or ''}），首尾帧一起送视频容易中途变形；"
+                        "建议只用首帧 + 运镜提示，或把这一镜拆成两段硬切。",
+                    )
+            if any(
+                scene.get("status") in {"queued", "running"}
+                for scene in (episode.get("scenes") or [])
+            ):
                 episode["status"] = "generating"
             self._save(episode)
             return self._public(episode)
@@ -5614,6 +8643,10 @@ class EpisodeService:
         body = str(scene.get("videoPrompt") or scene.get("prompt") or "").strip()
         if body:
             lines.append("本镜：" + _inline_offscreen(body, names))
+        # 道具必须写死外形：lean 模式以前完全不带道具卡，模型只看到"面包"两个字，
+        # 就按常识画成金黄法棍——中世纪黑面包在它的先验里不存在。
+        prop_locks, prop_banned = prop_lock_lines(episode, scene)
+        lines.extend(prop_locks)
         speech: list[str] = []
         for item in scene.get("dialogue") or []:
             if not isinstance(item, dict) or len(speech) >= 4:
@@ -5631,6 +8664,11 @@ class EpisodeService:
                 speech.append(f"{speaker}「{line_text}」{suffix}")
         if speech:
             lines.append("对白（只为口型和语气，画面上不出现文字）：" + "；".join(speech))
+            for item in scene.get("dialogue") or []:
+                note = speech_layer.segment_note(item) if isinstance(item, dict) else ""
+                if note:
+                    lines.append(note)
+                    break
         rules = []
         if scene.get("characters"):
             rules.append("人物第一帧就在画面里（剧本写明从画外进入的除外）")
@@ -5650,6 +8688,14 @@ class EpisodeService:
         style_line = style_scene_line(style_key)
         if style_line:
             lines.append(f"画风：{style_line[:110]}；不要字幕、水印、签名、UI 文字。")
+        director_video = self._director_video_block(episode)
+        if director_video:
+            lines.append(f"导演风格：{director_video[:110]}。")
+        world_line = self._world_culture_line(episode)
+        if world_line:
+            lines.append(world_line[:180])
+        if prop_banned:
+            lines.append("反向约束（画面不要出现）：" + "；".join(prop_banned) + "。")
         return "\n".join(line for line in lines if line.strip())
 
     def _lean_prompt(self) -> bool:
@@ -5676,9 +8722,9 @@ class EpisodeService:
         lines = [
             f"素材绑定：{binding_text}。参考图只用于保持每个角色各自的面部结构、五官比例、肤色、发型与发色、体型以及固定服装特征一致。",
         ]
-        style_suffix = self.style_bible.prompt_suffix()
+        style_suffix = self.style_bible.prompt_suffix(label="项目风格圣经")
         if style_suffix:
-            lines.append(f"项目风格圣经：{style_suffix}。所有镜头必须使用同一套色板、光线与材质。")
+            lines.append(f"{style_suffix}。所有镜头必须使用同一套色板、光线与材质。")
         style_negative = self.style_bible.negative_suffix()
         if style_negative:
             lines.append(f"项目反向补充（画面不要出现）：{style_negative}。")
@@ -5735,10 +8781,12 @@ class EpisodeService:
                 "本镜明确写了运镜时只允许该运镜，不得中途改变景别、人数或裁切位置。"
             )
         lines.extend([
-            "角色出入规则：除明确从门外/画面外进入的角色外，本镜需要的角色必须从第一帧起就可见，并处在能被抱起/被控制/被注视的合理位置；"
-            "不允许先出现空椅、空房间或空荡画面，再凭空生成角色；也不允许老师抱起空气。被抱起的角色在动作开始前必须已经出现在画面中，且全程连续存在。",
-            "空间布局锁定：门、桌、椅、窗、楼道和家具位置在本镜内固定；不要新增、移走或替换家具；空椅只能是被抱走角色原本坐的同一把椅子，角色被抱起后才空出来。",
-            "室内生活场景必须有生活痕迹：桌面上的报名表/笔/水杯、门边鞋架、椅背衣物、墙上的便签等；不要只放一把孤立空椅和空墙。",
+            # 这四条曾经写死了上一个项目的剧情（老师/报名表/被抱走/扛在肩上），
+            # 结果每一部剧的每一镜都在被「抱起空气」这种条款牵着走。只留通用规则。
+            "角色出入规则：除明确从门外/画面外进入的角色外，本镜需要的角色必须从第一帧起就可见，并处在彼此可交互、可被注视的合理位置；"
+            "不允许先出现空椅、空房间或空荡画面，再凭空生成角色；也不允许把角色直接画在画面中央当补丁。",
+            "空间布局锁定：门、桌、椅、窗、楼道和家具位置在本镜内固定；不要新增、移走或替换家具；空椅只能对应本镜角色原本坐的那把椅子，人离开后才空出来。",
+            "室内生活场景必须有生活痕迹：桌面上的文件与水杯、门边的鞋、椅背的衣物、墙上的便签等；不要只放一把孤立空椅和空墙。",
             "一镜一主动作：一个镜头只完成一个主动作；破门、抓人、扛人、冲出等多步骤动作必须拆成多个镜头或明确的连续动作链，不要在一个 5 秒镜头里硬塞。",
             "物理机位：机位必须有真实落脚点和可行运动路径；住宅/楼道/室内不要航拍、高位俯压、穿墙、穿门或隔墙看见室内。门外到门内要通过开门/门缝/人物进入或切镜完成；安静空镜优先固定机位、轻微手持或滑轨。",
         ])
@@ -5752,7 +8800,8 @@ class EpisodeService:
             desc = self.asset_service.describe_character(character.assets)
             if desc:
                 lines.append(f"角色资产（{name}）：{desc}")
-            look = look_text(character)
+            # 同上：锁的是「长什么样」，不是「往哪看 / 什么表情」。
+            look = strip_pose(look_text(character))
             if look:
                 lines.append(f"角色视觉锁定（{name}）：{look}。整镜不许换脸、换发型或改固定服装。")
             ability = gag_ability_line(str(name), character)
@@ -5822,6 +8871,8 @@ class EpisodeService:
             )
             if prop_bits:
                 lines.append(f"道具卡（{name}）：{prop_bits}。同一道具的外形和颜色不能漂移。")
+        prop_locks, prop_banned = prop_lock_lines(episode, scene)
+        lines.extend(prop_locks)
         if scene.get("sound"):
             lines.append(f"声音设计：{str(scene.get('sound'))[:240]}")
         if scene.get("transition"):
@@ -5837,7 +8888,7 @@ class EpisodeService:
                 + "。只允许这些文字出现在匾额/石碑/招牌上，保持清晰、静止；不要字幕、水印、签名、UI 文字或额外乱码。"
             )
         else:
-            lines.append("画面不要出现字幕、水印、签名、UI 文字或额外乱码；剧情内匾额可以留白。")
+            lines.append("画面不要出现字幕、UI 文字或额外乱码；剧情内匾额可以留白。")
         dialogue = scene.get("dialogue") if isinstance(scene.get("dialogue"), list) else []
         if dialogue:
             tone_dialogue = tone_layer.dialogue_clause(tone_data, scene) if tone_data else ""
@@ -5891,6 +8942,8 @@ class EpisodeService:
             seconds = int(scene.get("duration") or 5)
             lines.extend(gag_video_lines(scene, style_key, seconds=seconds, enabled=comedy))
         style_line = style_scene_line(style_key)
+        director_video = self._director_video_block(episode)
+        world_line = self._world_culture_line(episode)
         negative_line = str(resolve_style(style_key).get("negative") or "").strip()
         comedy_negative = gag_negative_extra(scene, style_key, enabled=comedy) if comedy else ""
         if comedy_negative:
@@ -5900,9 +8953,13 @@ class EpisodeService:
             negative_line = "；".join(part for part in (negative_line, tone_negative) if part)
         if style_line:
             lines.append(f"画风：{style_line}。")
+        if director_video:
+            lines.append(f"导演风格（只影响光影与色彩，不改变画风）：{director_video}")
+        if world_line:
+            lines.append(world_line)
         if negative_line:
             lines.append(f"反向约束（画面不要出现）：{negative_line}。")
-        lines.append("约束：每个角色全程身份一致，不换人、不改变发型和固定服装；不出现未绑定的额外人物；动作自然连贯；不要字幕、水印、签名或额外 UI 文字。")
+        lines.append("约束：每个角色全程身份一致，不换人、不改变发型和固定服装；不出现未绑定的额外人物；动作自然连贯。")
         return "\n".join(lines)
 
     def _start_scene_task(
@@ -6106,85 +9163,127 @@ class EpisodeService:
             return self._public(episode)
 
     def poll_scenes(self, episode_id: str) -> dict[str, Any]:
+        """查视频任务进度。
+
+        查询和下载都是网络调用，**必须在锁外跑**：以前整段都在锁里，
+        生成过程中每 2 秒一次的轮询会把锁占住，别的操作（改首尾帧、删锁定）
+        就得排队等一次轮询——这就是"点一下等 30 秒"的来源。
+        """
         with self.lock:
             episode = self._load(episode_id)
-            settings = self.config.load_settings()
-            client = ArkClient(self.config)
-            media_dir = self._media_dir(episode_id)
-            for scene in episode.get("scenes", []):
-                if scene.get("status") not in {"queued", "running"}:
-                    continue
-                provider_task_id = str(scene.get("providerTaskId") or "")
-                if not provider_task_id:
-                    scene["status"] = "failed"
-                    scene["error"] = "任务缺少上游编号"
-                    continue
-                try:
-                    payload = client.get_video_task(
-                        provider_task_id,
-                        channel=str(scene.get("providerChannel") or "ark"),
+            pending = [
+                {
+                    "id": str(scene.get("id") or ""),
+                    "task": str(scene.get("providerTaskId") or ""),
+                    "channel": str(scene.get("providerChannel") or "ark"),
+                }
+                for scene in (episode.get("scenes") or [])
+                if scene.get("status") in {"queued", "running"}
+            ]
+        if not pending:
+            with self.lock:
+                return self._public(self._load(episode_id))
+
+        settings = self.config.load_settings()
+        client = ArkClient(self.config)
+        results: list[dict[str, Any]] = []
+        for item in pending:
+            if not item["task"]:
+                results.append(
+                    {"id": item["id"], "status": "failed", "error": "任务缺少上游编号"}
+                )
+                continue
+            try:
+                payload = client.get_video_task(item["task"], channel=item["channel"])
+            except ProviderError as exc:
+                message = str(exc.message)
+                lower = message.casefold()
+                if "copyright" in lower or "版权" in message:
+                    message = (
+                        "Seedance 内容审核拦截：输出可能被认为与版权/可识别 IP 有关。"
+                        "请改写动作、镜头或特效，删除作品名、标志性台词和过度具体的设定后重试。"
+                        f" 原始信息：{message}"
                     )
-                except ProviderError as exc:
-                    # A failed HTTP query must not leave the scene "running"
-                    # forever.  Content/copyright rejection is terminal until
-                    # the prompt is changed and a new task is created.
-                    message = str(exc.message)
-                    lower = message.casefold()
-                    if "copyright" in lower or "版权" in message:
-                        message = (
-                            "Seedance 内容审核拦截：输出可能被认为与版权/可识别 IP 有关。"
-                            "请改写动作、镜头或特效，删除作品名、标志性台词和过度具体的设定后重试。"
-                            f" 原始信息：{message}"
-                        )
-                    scene["status"] = "failed"
-                    scene["providerStatus"] = "failed"
-                    scene["error"] = message
-                    continue
-                status = _normalize_status(payload)
-                scene["providerStatus"] = payload.get("status")
-                scene["status"] = status
-                if status == "succeeded":
-                    url = _extract_video_url(payload)
-                    if not url:
-                        scene["status"] = "failed"
-                        scene["error"] = "上游已完成，但没有返回视频地址"
-                        continue
+                results.append(
+                    {
+                        "id": item["id"],
+                        "status": "failed",
+                        "providerStatus": "failed",
+                        "error": message,
+                    }
+                )
+                continue
+            status = _normalize_status(payload)
+            record: dict[str, Any] = {
+                "id": item["id"],
+                "status": status,
+                "providerStatus": payload.get("status"),
+            }
+            if status == "succeeded":
+                url = _extract_video_url(payload)
+                if not url:
+                    record["status"] = "failed"
+                    record["error"] = "上游已完成，但没有返回视频地址"
+                else:
                     try:
-                        data = client.download_video(url)
-                        take_id = self._new_numeric_id(episode)
-                        filename = f"scene-{int(scene.get('index') or 0):02d}-{take_id}.mp4"
-                        (media_dir / filename).write_bytes(data)
-                        take = {
-                            "id": take_id,
-                            "file": filename,
-                            "sceneId": scene.get("id"),
-                            "status": "active",
-                            "created": now_iso(),
-                            "sourceTaskId": scene.get("providerTaskId"),
-                        }
-                        take_list = episode.setdefault("takes", [])
-                        take_list.append(take)
-                        scene.setdefault("takeIds", [])
-                        scene["takeIds"].append(str(take_id))
-                        scene["primaryTakeId"] = str(take_id)
-                        scene["videoFile"] = filename
-                        scene["error"] = ""
-                        if scene.get("chainId"):
-                            self._advance_chain(episode, scene, settings, client)
+                        record["data"] = client.download_video(url)
                     except Exception as exc:
-                        scene["status"] = "failed"
-                        scene["error"] = f"视频下载失败：{exc}"
+                        record["status"] = "failed"
+                        record["error"] = f"视频下载失败：{exc}"
+            elif status in {"failed", "expired"}:
+                error = payload.get("error")
+                if isinstance(error, dict):
+                    error = error.get("message") or error.get("code")
+                record["error"] = str(error or "视频生成失败")[:600]
+            results.append(record)
+
+        with self.lock:
+            episode = self._load(episode_id)
+            media_dir = self._media_dir(episode_id)
+            by_id = {
+                str(scene.get("id")): scene for scene in (episode.get("scenes") or [])
+            }
+            for record in results:
+                scene = by_id.get(record["id"])
+                if scene is None:
+                    continue
+                status = record["status"]
+                scene["providerStatus"] = record.get("providerStatus")
+                scene["status"] = status
+                if status == "succeeded" and record.get("data") is not None:
+                    take_id = self._new_numeric_id(episode)
+                    filename = f"scene-{int(scene.get('index') or 0):02d}-{take_id}.mp4"
+                    (media_dir / filename).write_bytes(record["data"])
+                    take = {
+                        "id": take_id,
+                        "file": filename,
+                        "sceneId": scene.get("id"),
+                        "status": "active",
+                        "created": now_iso(),
+                        "sourceTaskId": scene.get("providerTaskId"),
+                    }
+                    take_list = episode.setdefault("takes", [])
+                    take_list.append(take)
+                    scene.setdefault("takeIds", [])
+                    scene["takeIds"].append(str(take_id))
+                    scene["primaryTakeId"] = str(take_id)
+                    scene["videoFile"] = filename
+                    scene["error"] = ""
+                    if scene.get("chainId"):
+                        try:
+                            self._advance_chain(episode, scene, settings, client)
+                        except Exception as exc:  # 链式衔接失败不该打断这一场
+                            LOGGER.warning("长镜头衔接失败：%s", exc)
                 elif status in {"failed", "expired"}:
-                    error = payload.get("error")
-                    if isinstance(error, dict):
-                        error = error.get("message") or error.get("code")
-                    scene["error"] = str(error or "视频生成失败")[:600]
+                    scene["error"] = str(record.get("error") or "视频生成失败")[:600]
             scenes = episode.get("scenes", [])
             active = [scene for scene in scenes if scene.get("selected", True)]
             if active and all(scene.get("status") == "succeeded" for scene in active):
                 episode["status"] = "scenes_ready"
-            elif active and any(scene.get("status") == "failed" for scene in active) and not any(
-                scene.get("status") in {"queued", "running"} for scene in active
+            elif (
+                active
+                and any(scene.get("status") == "failed" for scene in active)
+                and not any(scene.get("status") in {"queued", "running"} for scene in active)
             ):
                 episode["status"] = "scene_error"
             self._save(episode)
@@ -6318,18 +9417,217 @@ class EpisodeService:
         engine: str = "",
         only_missing: bool = True,
     ) -> dict[str, Any]:
+        """Start the dubbing pass in the background and return its progress牌."""
         with self.lock:
+            job = self._voice_jobs.get(episode_id)
+            if job and job.get("status") == "running":
+                return dict(job)
             episode = self._load(episode_id)
-            if not isinstance(episode.get("voicePlan"), dict):
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            if not plan.get("lines"):
                 episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                self._save(episode)
+                plan = episode["voicePlan"]
+            total = len([line for line in plan.get("lines") or [] if isinstance(line, dict)])
+            job = {
+                "status": "running",
+                "done": 0,
+                "total": total,
+                "engine": engine or str((self.config.load_settings().get("voiceEngine") or "")),
+                "started": now_iso(),
+                "updated": now_iso(),
+                "error": "",
+            }
+            self._voice_jobs[episode_id] = job
+        threading.Thread(
+            target=self._voice_run,
+            args=(episode_id, engine, only_missing),
+            daemon=True,
+            name=f"voice-{episode_id}",
+        ).start()
+        return dict(job)
+
+    def _voice_run(self, episode_id: str, engine: str, only_missing: bool) -> None:
+        job = self._voice_jobs.setdefault(episode_id, {})
+        try:
+            episode = self._load(episode_id)
             selected = voice_layer.get_engine(self.config, engine) if engine else None
+
+            def progress(info: dict[str, Any]) -> None:
+                for key in ("done", "total"):
+                    if key in info:
+                        job[key] = info[key]
+                job["lineId"] = info.get("lineId") or ""
+                job["speaker"] = info.get("speaker") or ""
+                job["updated"] = now_iso()
+
             plan = voice_layer.synthesize_plan(
                 episode,
                 self.config,
                 engine=selected,
                 only_missing=only_missing,
+                progress=progress,
             )
-            episode["voicePlan"] = plan
+            with self.lock:
+                episode["voicePlan"] = plan
+                self._save(episode)
+            job["status"] = "done"
+            job["summary"] = voice_layer.plan_summary(episode)
+            job["warnings"] = list(episode.get("voiceTimingWarnings") or [])[:8]
+        except Exception as exc:  # noqa: BLE001 - surface it in the job, not as a crash
+            job["status"] = "failed"
+            job["error"] = str(exc)[:600]
+        finally:
+            job["finished"] = now_iso()
+            job["updated"] = now_iso()
+
+    def voice_status(self, episode_id: str) -> dict[str, Any]:
+        job = self._voice_jobs.get(episode_id) or {"status": "idle", "done": 0, "total": 0}
+        payload = dict(job)
+        episode = self._load(episode_id)
+        payload["plan"] = voice_layer.plan_summary(episode)
+        payload["qc"] = episode.get("voiceQc") or {}
+        payload["fit"] = {
+            key: (episode.get("voiceFit") or {}).get(key)
+            for key in ("overflow", "speedMax", "updated")
+        }
+        return payload
+
+    def separate_stems(
+        self,
+        episode_id: str,
+        *,
+        scene_ids: list[str] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Split each finished shot's audio into speaker / sfx / bgm stems.
+
+        The speaker stem is what makes ``tts_post_keep_bed`` possible: keep the
+        room, footsteps and score, replace only the dialogue.
+
+        Network calls run **outside** ``self.lock`` (每个镜头 30–60 秒), and stems
+        are stored vault-relative, so the ready check resolves them against the
+        vault root rather than the episode folder.
+        """
+        episode = self._load(episode_id)
+        media = self._media_dir(episode_id)
+        stems_dir = media / "stems"
+        work_dir = stems_dir / "_work"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        selected = set(scene_ids or [])
+        done = 0
+        skipped = 0
+        failed: list[str] = []
+        touched: dict[str, dict[str, Any]] = {}
+        for scene in episode.get("scenes") or []:
+            if not isinstance(scene, dict) or scene.get("trashed"):
+                continue
+            if selected and str(scene.get("id")) not in selected:
+                continue
+            clip_name = str(scene.get("videoFile") or "").strip()
+            if not clip_name:
+                continue
+            scene_id = str(scene.get("id") or "")
+            stems = scene.get("stems") if isinstance(scene.get("stems"), dict) else {}
+            ready = (
+                bool(stems.get("sfx"))
+                and bool(stems.get("bgm"))
+                and (self.config.vault_dir / str(stems["sfx"])).is_file()
+                and (self.config.vault_dir / str(stems["bgm"])).is_file()
+            )
+            if ready and not force:
+                skipped += 1
+                continue
+            clip = media / clip_name
+            if not clip.is_file():
+                failed.append(f"{scene_id}: 片段文件缺失")
+                continue
+            try:
+                source = extract_audio(clip, work_dir / f"{scene_id}.wav")
+                result = self.seed_audio.separate(source, stems_dir, prefix=f"{scene_id}_")
+            except Exception as exc:  # noqa: BLE001 - one shot must not kill the batch
+                failed.append(f"{scene_id}: {str(exc)[:160]}")
+                continue
+            stored: dict[str, Any] = {}
+            for kind, path in (result.get("stems") or {}).items():
+                try:
+                    stored[kind] = str(path.relative_to(self.config.vault_dir))
+                except ValueError:
+                    stored[kind] = str(path)
+            stored["updated"] = now_iso()
+            touched[scene_id] = stored
+            scene["stems"] = stored
+            self.costs.record(
+                "audio",
+                provider="seed-audio",
+                model="doubao-seed-audio-1-5-261128",
+                units=1,
+                episode_id=episode_id,
+                scene_id=scene_id,
+                label="分轨",
+            )
+            done += 1
+        if touched:
+            with self.lock:
+                current = self._load(episode_id)
+                for scene in current.get("scenes") or []:
+                    if isinstance(scene, dict) and str(scene.get("id")) in touched:
+                        scene["stems"] = touched[str(scene.get("id"))]
+                self._save(current)
+        with self.lock:
+            fresh = self._load(episode_id)
+        return {
+            "episode": self._public(fresh),
+            "separated": done,
+            "skipped": skipped,
+            "failed": failed[:12],
+        }
+
+    def voice_audio(self, episode_id: str, line_id: str) -> Path | None:
+        """The WAV a line currently uses (fitted copy first), for preview."""
+        episode = self._load(episode_id)
+        plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+        line = next(
+            (item for item in plan.get("lines") or [] if isinstance(item, dict) and str(item.get("id")) == line_id),
+            None,
+        )
+        if not line:
+            return None
+        path = voice_layer.line_wav(line, self.config)
+        if path is None:
+            return None
+        try:
+            path.resolve().relative_to(self.config.vault_dir.resolve())
+        except ValueError:
+            return None
+        return path
+
+    def voice_fit(self, episode_id: str) -> dict[str, Any]:
+        """Re-run the picture-fit pass (cheap: ffprobe + atempo only)."""
+        with self.lock:
+            episode = self._load(episode_id)
+            fit = voice_layer.fit_plan(episode, self.config)
+            warnings = voice_layer.apply_timing(episode, self.config)
+            report = voice_layer.qc(episode, self.config)
+            self._save(episode)
+            return {
+                "episode": self._public(episode),
+                "fit": fit,
+                "qc": report,
+                "warnings": warnings,
+            }
+
+    def voice_mode(self, episode_id: str, mode: str) -> dict[str, Any]:
+        """Choose what compose does with sound: keep the clip's audio or the TTS track."""
+        value = str(mode or "").strip().lower()
+        if value not in {"native", "tts_post", "tts_post_keep_bed"}:
+            raise ValueError("audioMode 只能是 native / tts_post / tts_post_keep_bed")
+        with self.lock:
+            episode = self._load(episode_id)
+            settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+            settings["audioMode"] = value
+            episode["settings"] = settings
             self._save(episode)
             return self._public(episode)
 
@@ -6350,6 +9648,186 @@ class EpisodeService:
         if not candidate.is_file():
             raise ValueError(f"BGM 文件不存在：{value}")
         return candidate
+
+    # 程序图层：默认摆位（相对画幅，分辨率无关）
+    _GRAPHIC_PLACEMENT = {
+        "panel": {"x": 0.012, "y": 0.120, "width": 0.62, "mode": "alpha"},
+        "notice": {"x": 0.040, "y": 0.150, "width": 0.34, "mode": "wall"},
+        "newspaper": {"x": 0.050, "y": 0.100, "width": 0.58, "mode": "alpha"},
+    }
+    _GRAPHIC_STYLE = {"panel": "cold_hud", "notice": "parchment", "newspaper": "letterpress"}
+
+    def _beat_for_scene(self, episode: dict[str, Any], scene: dict[str, Any]) -> dict[str, Any] | None:
+        scene_id = str(scene.get("id") or "")
+        if not scene_id:
+            return None
+        for beat in episode.get("beats") or []:
+            if not isinstance(beat, dict):
+                continue
+            if scene_id in [str(item) for item in (beat.get("sceneIds") or [])]:
+                return beat
+        return None
+
+    def list_graphic_blocks(self, episode_id: str, scene_id: str) -> dict[str, Any]:
+        """列出这一镜所属节拍里所有可程序制图的块，供界面上挑。
+
+        一拍里经常同时有「面板 + 通告 + 报纸」，不能默认只给第一块。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next((item for item in episode.get("scenes", []) if item.get("id") == scene_id), None)
+            if not scene:
+                raise ValueError("镜头不存在")
+            beat = self._beat_for_scene(episode, scene)
+            if not beat:
+                raise ValueError("这一镜没有归属节拍，找不到原文")
+            sentences = _beat_sentences(episode, beat)
+            if not sentences:
+                raise ValueError("这一拍没有可用的原文句子")
+            texts = [str(item.get("text") or "") for item in sentences]
+            blocks = graphic_layer.detect(texts)
+            current = scene.get("graphicLayer") if isinstance(scene.get("graphicLayer"), dict) else {}
+            return {
+                "sceneId": scene_id,
+                "beatIndex": beat.get("index"),
+                "current": current.get("blockIndex"),
+                "blocks": [
+                    {
+                        "index": index,
+                        "type": block["type"],
+                        "range": [sentences[block["start"]].get("index"), sentences[block["end"]].get("index")],
+                        "confidence": block.get("confidence"),
+                        "signals": block.get("signals") or [],
+                        "preview": self._graphic_preview(graphic_layer.build_graphic(block, texts)),
+                    }
+                    for index, block in enumerate(blocks)
+                ],
+            }
+
+    @staticmethod
+    def _graphic_preview(spec: dict[str, Any]) -> str:
+        kind = str(spec.get("kind") or "panel")
+        if kind == "panel":
+            title = str((spec.get("title") or ("", ""))[1] or "")
+            rows = len(spec.get("identity") or []) + len(spec.get("stats") or []) + (1 if spec.get("rank", ("",))[0] else 0)
+            return f"{title or '未命名'} · {rows} 组字段"
+        if kind == "notice":
+            body = str(spec.get("body") or "")
+            return f"{spec.get('headline') or '通告'}：{body[:46]}{'…' if len(body) > 46 else ''}"
+        heads = spec.get("headlines") or []
+        return f"{len(heads)} 条头条：{heads[0][:32] if heads else '（空）'}"
+
+    def attach_graphic_layer(
+        self,
+        episode_id: str,
+        scene_id: str,
+        *,
+        block_index: int | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        width: float | None = None,
+        mode: str | None = None,
+        from_seconds: float | None = None,
+        to_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """给这一镜挂一个程序绘制的图形层（面板/通告/报纸）。
+
+        只读原文、只调本地渲染，不产生生图费用。图层存进图片库，scene 上记的是
+        相对摆位，合成分辨率变了也不会跑位。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next((item for item in episode.get("scenes", []) if item.get("id") == scene_id), None)
+            if not scene:
+                raise ValueError("镜头不存在")
+            beat = self._beat_for_scene(episode, scene)
+            if not beat:
+                raise ValueError("这一镜没有归属节拍，找不到原文")
+            sentences = _beat_sentences(episode, beat)
+            if not sentences:
+                raise ValueError("这一拍没有可用的原文句子")
+            texts = [str(item.get("text") or "") for item in sentences]
+            blocks = graphic_layer.detect(texts)
+            if not blocks:
+                raise ValueError("这一拍的原文里没有可程序制图的内容（字段块/公文/头条）")
+
+            # 选块：显式指定优先；否则按镜头在节拍里的序位取
+            order = [str(item) for item in (beat.get("sceneIds") or [])]
+            position = order.index(scene_id) if scene_id in order else 0
+            if block_index is not None and 0 <= int(block_index) < len(blocks):
+                chosen = int(block_index)
+            else:
+                chosen = min(position, len(blocks) - 1)
+            block = blocks[chosen]
+            spec = graphic_layer.build_graphic(block, texts)
+            kind = str(spec.get("kind") or "panel")
+            renderer = graphic_layer.RENDERERS.get(kind, graphic_layer.render_panel)
+            image = renderer(spec, style_key=self._GRAPHIC_STYLE.get(kind, "cold_hud"))
+
+            buffer = BytesIO()
+            image.save(buffer, format="PNG")
+            asset = self.library.add_image_bytes(
+                buffer.getvalue(),
+                title=f"图形层 · {kind} · {scene.get('title') or scene_id}",
+                source="generated",
+                model="darkroom.graphic",
+                categories={"用途": ["分镜图层"]},
+                tags=["graphic", kind, str(episode.get("id") or "")],
+                provider_meta={"kind": "graphic_layer", "graphicType": kind, "sceneId": scene_id},
+            )
+
+            defaults = dict(self._GRAPHIC_PLACEMENT.get(kind) or {"x": 0.02, "y": 0.12, "width": 0.5, "mode": "alpha"})
+            layer = {
+                "imageId": asset["id"],
+                "type": kind,
+                "blockIndex": chosen,
+                "range": [sentences[block["start"]].get("index"), sentences[block["end"]].get("index")],
+                "confidence": block.get("confidence"),
+                "x": float(defaults["x"] if x is None else x),
+                "y": float(defaults["y"] if y is None else y),
+                "width": float(defaults["width"] if width is None else width),
+                "mode": str(mode or defaults["mode"]),
+                "from": float(0.0 if from_seconds is None else from_seconds),
+                "to": None if to_seconds is None else float(to_seconds),
+                "fade": 0.2,
+                "created": now_iso(),
+            }
+            scene["graphicLayer"] = layer
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
+    def detach_graphic_layer(self, episode_id: str, scene_id: str) -> dict[str, Any]:
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next((item for item in episode.get("scenes", []) if item.get("id") == scene_id), None)
+            if not scene:
+                raise ValueError("镜头不存在")
+            scene.pop("graphicLayer", None)
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return self._public(episode)
+
+    def _overlay_graphic(self, scene: dict[str, Any], path: Path, media_dir: Path) -> Path:
+        """合成前把图形层叠进这一镜；任何一步失败都退回原片，不能让整集合不出来。"""
+        layer = scene.get("graphicLayer")
+        if not isinstance(layer, dict) or not layer.get("imageId"):
+            return path
+        image = self.library.get_image(str(layer["imageId"]))
+        if not image:
+            LOGGER.warning("图形层图片不存在，跳过：%s", layer.get("imageId"))
+            return path
+        layer_path = self.config.images_dir / image.file
+        if not layer_path.exists():
+            LOGGER.warning("图形层文件缺失，跳过：%s", layer_path.name)
+            return path
+        target = media_dir / f"graphic-{scene.get('id')}.mp4"
+        try:
+            composite_layer.overlay_layer_on_video(path, layer_path, layer, out_path=target)
+            return target
+        except Exception as exc:  # 叠层不该拖垮合成
+            LOGGER.warning("图形层叠加失败，用原片：%s", exc)
+            return path
 
     def compose(
         self,
@@ -6383,12 +9861,27 @@ class EpisodeService:
             settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
             audio_mode = str(settings.get("audioMode") or "native").strip().lower()
             voice_track_path = None
-            if audio_mode == "tts_post":
-                if only_ready:
-                    raise ValueError("tts_post 模式需要整集镜头与配音对齐，不能用「只合成已完成镜头」")
-                voice_track_path = voice_layer.build_episode_voice_track(episode, self.config)
+            sfx_bed_path = None
+            bgm_bed_path = None
+            try:
+                sfx_gain = max(-30.0, min(12.0, float(episode.get("sfxGainDb", 0))))
+            except (TypeError, ValueError):
+                sfx_gain = 0.0
+            if audio_mode in {"tts_post", "tts_post_keep_bed"}:
+                voice_track_path = voice_layer.build_episode_voice_track(episode, self.config, scenes=scenes)
                 if voice_track_path is None:
                     raise ValueError("tts_post 模式还没有可用的配音；先在「配音」里生成全部台词")
+            if audio_mode == "tts_post_keep_bed":
+                # 保留每一镜拆出来的环境声/音乐，只换对白。
+                sfx_bed_path = voice_layer.build_scene_bed(
+                    episode, self.config, scenes, kind="sfx", gain_db=sfx_gain
+                )
+                bgm_bed_path = voice_layer.build_scene_bed(
+                    episode, self.config, scenes, kind="bgm",
+                    gain_db=max(-40.0, min(0.0, float(episode.get("bedMusicGainDb", -10)))),
+                )
+                if not sfx_bed_path or not bgm_bed_path:
+                    raise ValueError("还有镜头没有分轨；先在配音面板里点「分轨」")
             ratio = str(episode.get("ratio") or "16:9")
             resolution = str(episode.get("videoResolution") or "720p").lower()
             if resolution == "1080p":
@@ -6410,6 +9903,8 @@ class EpisodeService:
                 path = media_dir / str(scene["videoFile"])
                 if not path.exists():
                     raise ValueError(f"分镜文件缺失：{path.name}")
+                # 程序图形层（面板/通告/报纸）：先烘进这一镜，再进总图
+                path = self._overlay_graphic(scene, path, media_dir)
                 has_audio, duration = self._probe_media(path)
                 if duration <= 0:
                     duration = float(scene.get("duration") or 5)
@@ -6426,7 +9921,15 @@ class EpisodeService:
             voice_index = len(scenes) if voice_track_path else -1
             if voice_track_path:
                 inputs.extend(["-i", str(voice_track_path)])
-            music_index = len(scenes) + (1 if voice_track_path else 0)
+            sfx_index = -1
+            bgm_bed_index = -1
+            if sfx_bed_path:
+                sfx_index = len(scenes) + (1 if voice_track_path else 0)
+                inputs.extend(["-i", str(sfx_bed_path)])
+            if bgm_bed_path:
+                bgm_bed_index = (sfx_index if sfx_index >= 0 else len(scenes)) + 1
+                inputs.extend(["-i", str(bgm_bed_path)])
+            music_index = len(scenes) + (1 if voice_track_path else 0) + (1 if sfx_bed_path else 0) + (1 if bgm_bed_path else 0)
             if music_path:
                 inputs.extend(["-stream_loop", "-1", "-i", str(music_path)])
             try:
@@ -6435,11 +9938,38 @@ class EpisodeService:
                 music_gain = -18.0
             music_gain = max(-40.0, min(0.0, music_gain))
             music_ducking = bool(episode.get("musicDucking", True))
-            if voice_track_path:
+            if voice_track_path and sfx_bed_path and bgm_bed_path:
                 concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
                 filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
                 filters.append(
-                    f"[{voice_index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[voice]"
+                    f"[{voice_index}:a]aresample=48000,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo[voice]"
+                )
+                filters.append(
+                    f"[{sfx_index}:a]aresample=48000,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo[sfx]"
+                )
+                filters.append(
+                    f"[{bgm_bed_index}:a]aresample=48000,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo[bgmbed]"
+                )
+                filters.append("[voice]asplit=2[voicea][voicesc]")
+                filters.append(
+                    "[bgmbed][voicesc]sidechaincompress=threshold=0.01:ratio=8:attack=20:release=500[bgmduck]"
+                )
+                filters.append(
+                    "[voicea][sfx][bgmduck]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[premix]"
+                )
+                filters.append(f"[premix]volume=1.2dB,{MIX_MASTER_CHAIN},aresample=48000[aout]")
+                map_args = ["-map", "[outv]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+            elif voice_track_path:
+                concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
+                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
+                # 对白轨已经在 voice.build_episode_voice_track 里做过「高通 + 压缩 + 限幅 +
+                # 静态响度归一」，这里只做格式对齐，避免二次动态处理吃掉 BGM ducking。
+                filters.append(
+                    f"[{voice_index}:a]aresample=48000,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo[voice]"
                 )
                 if music_path:
                     filters.append(
@@ -6450,18 +9980,20 @@ class EpisodeService:
                     if music_ducking:
                         filters.append("[voice]asplit=2[voicea][voicesc]")
                         filters.append(
-                            "[bgm][voicesc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=500[bgmduck]"
+                            "[bgm][voicesc]sidechaincompress=threshold=0.01:ratio=8:attack=20:release=500[bgmduck]"
                         )
                         filters.append(
-                            "[voicea][bgmduck]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                            "[voicea][bgmduck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[premix]"
                         )
                     else:
                         filters.append(
-                            "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                            "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[premix]"
                         )
-                    map_args = ["-map", "[outv]", "-map", "[finala]", "-c:a", "aac", "-b:a", "192k"]
+                    filters.append(f"[premix]{MIX_MASTER_CHAIN},aresample=48000[aout]")
+                    map_args = ["-map", "[outv]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
                 else:
-                    map_args = ["-map", "[outv]", "-map", "[voice]", "-c:a", "aac", "-b:a", "192k"]
+                    filters.append(f"[voice]{MIX_MASTER_CHAIN},aresample=48000[aout]")
+                    map_args = ["-map", "[outv]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
             elif any_audio:
                 for index, (_, has_audio, duration) in enumerate(probe):
                     if has_audio:
@@ -6486,14 +10018,14 @@ class EpisodeService:
                     if music_ducking:
                         filters.append("[outa]asplit=2[voice][sc]")
                         filters.append(
-                            "[bgm][sc]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=500[bgmduck]"
+                            "[bgm][sc]sidechaincompress=threshold=0.01:ratio=8:attack=20:release=500[bgmduck]"
                         )
                         filters.append(
                             "[voice][bgmduck]amix=inputs=2:duration=first:dropout_transition=0[finala]"
                         )
                     else:
                         filters.append(
-                            "[outa][bgm]amix=inputs=2:duration=first:dropout_transition=0[finala]"
+                            "[outa][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[finala]"
                         )
                     map_args = ["-map", "[outv]", "-map", "[finala]", "-c:a", "aac", "-b:a", "192k"]
                 else:
@@ -6547,7 +10079,7 @@ class EpisodeService:
             if result.returncode != 0 or not temp.exists():
                 raise ValueError(f"ffmpeg 合成失败：{clip_text(result.stderr or '未知错误', 500)}")
             want_subtitles = bool(episode.get("subtitles", True)) if subtitles is None else bool(subtitles)
-            subtitle_text = build_subtitles(episode, scenes) if want_subtitles else ""
+            subtitle_text = build_subtitles(episode, scenes, self.config) if want_subtitles else ""
             episode["subtitles"] = want_subtitles
             episode["subtitleError"] = ""
             subtitled = False
@@ -6629,6 +10161,17 @@ class EpisodeService:
             episode = self._load(episode_id)
             if "title" in data:
                 episode["title"] = str(data["title"] or episode.get("title") or "未命名").strip()[:80]
+            if "novelTitle" in data:
+                episode["novelTitle"] = re.sub(
+                    r"\s+", " ", str(data.get("novelTitle") or "")
+                ).strip()[:80]
+            if "variant" in data:
+                episode["variant"] = str(data.get("variant") or "").strip()[:40]
+            if "projectNo" in data:
+                try:
+                    episode["projectNo"] = max(0, int(data.get("projectNo") or 0))
+                except (TypeError, ValueError):
+                    pass
             if "style" in data:
                 episode["visualStyle"] = str(data.get("style") or "").strip()[:240]
             if "styleKey" in data:
@@ -6637,6 +10180,12 @@ class EpisodeService:
                 settings["styleKey"] = key
                 episode["settings"] = settings
                 episode["visualStyle"] = style_visual(key)
+            if "directorStyle" in data:
+                raw_key = str(data.get("directorStyle") or "").strip()
+                style = director_style_layer.style_for(self.config, raw_key) if raw_key else None
+                settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+                settings["directorStyle"] = style.key if style else ""
+                episode["settings"] = settings
             if "gagEnabled" in data or "gag" in data or "comedy" in data:
                 value = data.get("gagEnabled", data.get("gag", data.get("comedy")))
                 settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}

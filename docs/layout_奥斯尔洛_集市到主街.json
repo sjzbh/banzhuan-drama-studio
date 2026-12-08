@@ -1,0 +1,148 @@
+{
+  "world": "奥斯尔洛",
+  "version": 1,
+  "canvas": [
+    2400,
+    1500
+  ],
+  "north": "up",
+  "axis": "market_south_to_association_north",
+  "sun": {
+    "azimuth": "西南",
+    "elevation_deg": 55,
+    "shadow": "东北",
+    "note": "原文未写方位，设计值"
+  },
+  "locations": [
+    {
+      "id": "SCN-0001",
+      "name": "奥斯尔洛集市街",
+      "kind": "market",
+      "rect": [
+        1040,
+        1000,
+        280,
+        320
+      ],
+      "camera": "CAM-A"
+    },
+    {
+      "id": "SCN-0002",
+      "name": "奥斯尔洛主街",
+      "kind": "street",
+      "rect": [
+        1040,
+        420,
+        280,
+        580
+      ],
+      "camera": "CAM-B"
+    }
+  ],
+  "landmarks": [
+    {
+      "id": "LM-ASSOC",
+      "name": "魔女协会塔",
+      "kind": "tower",
+      "pos": [
+        1180,
+        310
+      ],
+      "note": "原文只说道路尽头；塔形为设计假设"
+    },
+    {
+      "id": "LM-INDUSTRY",
+      "name": "工业园区",
+      "kind": "industrial",
+      "rect": [
+        250,
+        300,
+        390,
+        480
+      ],
+      "note": "原文只写北部；此处为北部偏西"
+    },
+    {
+      "id": "LM-BREAD",
+      "name": "面包摊",
+      "kind": "stall",
+      "pos": [
+        1083,
+        1153
+      ]
+    },
+    {
+      "id": "LM-NEWS",
+      "name": "报童",
+      "kind": "newsboy",
+      "pos": [
+        1285,
+        951
+      ],
+      "note": "流动叫卖，非固定报摊"
+    },
+    {
+      "id": "LM-WALKER",
+      "name": "魔导步行机通道",
+      "kind": "lane",
+      "rect": [
+        1270,
+        440,
+        24,
+        540
+      ]
+    }
+  ],
+  "cameras": [
+    {
+      "id": "CAM-A",
+      "pos": [
+        1180,
+        1300
+      ],
+      "look": [
+        1180,
+        900
+      ],
+      "fov_deg": 55,
+      "shot": "集市→主街"
+    },
+    {
+      "id": "CAM-B",
+      "pos": [
+        1180,
+        820
+      ],
+      "look": [
+        1180,
+        380
+      ],
+      "fov_deg": 45,
+      "shot": "主街→协会"
+    }
+  ],
+  "locks": {
+    "time": "正午",
+    "light": "西南高角度硬光，阴影向东北",
+    "palette": [
+      "#f2e2c4",
+      "#c9a66b",
+      "#8a5a3b",
+      "#5b4636",
+      "#c8a04b"
+    ],
+    "architecture": "魔导工业：木石结构 + 黄铜/铸铁细节；协会塔为石塔 + 铜环",
+    "forbidden": [
+      "赛博霓虹",
+      "玻璃幕墙",
+      "未来都市",
+      "换建筑风格"
+    ],
+    "assumptions": [
+      "协会塔形（铜环塔）为设计假设",
+      "太阳西南 55° 为设计值，原文只写烈日",
+      "木石+黄铜的建筑细节为设计延伸",
+      "报童为流动叫卖，不设固定报摊"
+    ]
+  }
+}

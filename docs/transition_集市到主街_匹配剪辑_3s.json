@@ -1,0 +1,12 @@
+{
+  "out": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_匹配剪辑_3s.mp4",
+  "preview": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_匹配剪辑_3s_预览.png",
+  "duration": 3.0,
+  "fps": 30,
+  "size": [
+    1920,
+    1080
+  ],
+  "mode": "match_cut + 2D walker/dust overlay",
+  "note": "两镜各约 1.5s，塔位对切；无大幅平移，无透视变形；人群为 2D 剪影。"
+}

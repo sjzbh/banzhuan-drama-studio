@@ -36,23 +36,26 @@ from .pipeline import EpisodeService
 from .shorts import KINDS, RATIOS, ShortVideoService
 from .publish import BilibiliPublisher, DouyinPublisher
 from .assets import AssetService
+from .packs import PackService
 from .looks import face_hair_body_text, look_text
 from .wardrobe import design_look, scene_catalog
 from .registry import Registry
 from .season import SeasonService
 from . import tone as tone_layer
 from . import voice as voice_layer
+from . import director_styles as director_style_layer
 from .styles import (
     DEFAULT_STYLE_KEY,
     PROPORTION_FULL,
-    PROPORTION_HALF,
     img2img_style_options,
+    load_user_styles,
     normalize_style_key,
     resolve_style,
     strip_composition,
     strip_style_words,
     style_options,
     style_revision,
+    style_visual_line,
     style_words_in,
 )
 from .providers import ImageGenerationService, ProviderError, VideoTaskService
@@ -119,6 +122,8 @@ API_INDEX = {
         "GET  /api/episodes/{id}/assets",
         "GET  /api/episodes/{id}/keyframes",
         "POST /api/episodes/{id}/keyframes/generate",
+        "POST /api/episodes/{id}/scenes/{sceneId}/frame-candidates/clear",
+        "DELETE /api/episodes/{id}/scenes/{sceneId}/frame-candidates/{role}/{imageId}",
         "POST /api/episodes/{id}/scenes/{sceneId}/keyframe",
         "GET  /api/episodes/{id}/quality",
         "POST /api/episodes/{id}/quality",
@@ -128,6 +133,8 @@ API_INDEX = {
         "GET  /api/onboarding",
         "POST /api/onboarding",
         "GET  /api/director-kb",
+        "GET  /api/gallery/stats",
+        "GET  /api/gallery/search?q=&band=&gender=&people=&limit=",
         "GET  /api/episodes/{id}/beats/{index}/action-plan",
         "GET  /api/narrative-kb",
         "POST /api/episodes/{id}/narrative-plan",
@@ -147,9 +154,12 @@ API_INDEX = {
         "POST /api/episodes/{id}/takes/{take}/primary",
         "POST /api/episodes/{id}/takes/{take}/trash",
         "POST /api/episodes/{id}/takes/{take}/restore",
+        "POST /api/episodes/{id}/beats/{index}/triage",
         "POST /api/episodes/{id}/beats/{index}/direct",
         "POST /api/episodes/{id}/beats/{index}/breakdown",
         "POST /api/episodes/{id}/cast/{index}/prepare",
+        "POST /api/episodes/{id}/cast/{index}/reference",
+        "POST /api/episodes/{id}/cast/{index}/character",
         "POST /api/episodes/{id}/scriptify",
         "POST /api/episodes/{id}/scenes/generate",
         "POST /api/episodes/{id}/scenes/poll",
@@ -199,8 +209,13 @@ API_INDEX = {
         "GET  /api/registry/assets",
         "GET  /api/registry/assets/{id}",
         "POST /api/registry/import",
+        "GET  /api/packs",
+        "GET  /api/packs/{id}",
+        "GET  /api/packs/{id}/items?group=&cat=&q=&offset=&limit=",
+        "GET  /media/pack/{id}/full|thumb|prompt/{key}",
         "GET  /api/registry/export",
         "GET  /api/style-bible",
+        "GET  /api/director-styles",
         "PUT  /api/style-bible",
         "POST /api/style-bible/upload-lut",
         "GET  /api/images?q=&f=画风:漫画风&hasVideo=1",
@@ -224,6 +239,11 @@ class AppContext:
     def __init__(self, config, library: Library) -> None:
         self.config = config
         self.library = library
+        # 素材包导入的画风预设：启动时登记一次，失败也不影响内置预设。
+        try:
+            load_user_styles(config)
+        except Exception:  # noqa: BLE001
+            pass
         self.profile = ProfileService(config)
         self.onboarding = OnboardingService(config)
         self.search = SearchService(library)
@@ -244,6 +264,7 @@ class AppContext:
         )
         self.narrative = NarrativeService(config, self.episodes)
         self.assets = AssetService(config)
+        self.packs = PackService(config)
         self.registry = Registry(config)
         self.quality = QualityGateService(
             config, library, self.episodes, self.registry, self.style_bible
@@ -255,6 +276,7 @@ class AppContext:
         self.seasons = SeasonService(config, library, self.episodes)
 
     def bootstrap(self) -> dict[str, Any]:
+        director_library = director_style_layer.library_for(self.config)
         return {
             "app": {
                 "name": APP_NAME,
@@ -265,6 +287,8 @@ class AppContext:
             "taxonomy": self.library.taxonomy_with_usage(),
             "settings": self.config.public_settings(),
             "styles": style_options(),
+            "directorStyles": director_library.options(),
+            "directorStyleErrors": director_library.errors,
             "tones": tone_layer.options(),
             "voiceEngines": voice_layer.available_engines(self.config),
             "assets": self.assets.summary(),
@@ -489,6 +513,9 @@ class DarkroomHandler(BaseHTTPRequestHandler):
     def _serve_media(self, path: str) -> None:
         prefix = "/media/"
         relative = path[len(prefix) :]
+        if relative.startswith("pack/"):
+            self._serve_pack_media(relative[len("pack/") :])
+            return
         parts = relative.split("/", 1)
         if len(parts) != 2 or not parts[0] or not parts[1]:
             self._serve_404()
@@ -503,6 +530,43 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._send_video(target)
         else:
             self._send_file(target, content_type=mime)
+
+    def _serve_pack_media(self, relative: str) -> None:
+        """Serve one entry out of a compressed character pack.
+
+        The bytes are read by offset from the zip — nothing is unpacked to
+        disk, so a 2.4 GB collection still answers a single image instantly.
+        """
+        parts = relative.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            self._serve_404()
+            return
+        pack_id, name = parts
+        found = self.app.packs.blob(pack_id, name)
+        if not found:
+            self._serve_404()
+            return
+        data, mime = found
+        etag = '"%x-%x"' % (binascii.crc32(data) & 0xFFFFFFFF, len(data))
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("ETag", etag)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def _serve_shorts_media(self, path: str) -> None:
         prefix = "/shorts-media/"
@@ -1300,6 +1364,24 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._read_json()
             self._json(self.app.onboarding.complete())
             return
+        if route == ["gallery", "stats"] and method == "GET":
+            self._json(self.app.episodes.gallery.stats())
+            return
+        if route == ["gallery", "search"] and method == "GET":
+            gallery = self.app.episodes.gallery
+            try:
+                limit = max(1, min(50, int(self._query(query, "limit") or 12)))
+            except ValueError:
+                limit = 12
+            hits = gallery.search(
+                self._query(query, "q"),
+                band=self._query(query, "band"),
+                gender=self._query(query, "gender"),
+                people=self._query(query, "people"),
+                limit=limit,
+            )
+            self._json({"items": hits, "stats": gallery.stats()})
+            return
         if route == ["director-kb"] and method == "GET":
             mode = self._query(query, "mode")
             q = self._query(query, "q")
@@ -1362,10 +1444,20 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                             "index": scene.get("index"),
                             "keyframes": scene.get("keyframes") or [],
                             "keyframeCandidates": scene.get("keyframeCandidates") or [],
+                            "lastFrameCandidates": scene.get("lastFrameCandidates") or [],
                             "keyframeImageId": scene.get("keyframeImageId") or "",
                             "firstFrameImageId": scene.get("firstFrameImageId") or "",
                             "lastFrameImageId": scene.get("lastFrameImageId") or "",
+                            "keyframePrompt": scene.get("keyframePrompt") or "",
+                            "lastFramePrompt": scene.get("lastFramePrompt") or "",
+                            "needsLastFrame": bool(scene.get("needsLastFrame")),
+                            "frameMode": self.app.episodes._frame_mode(scene),
+                            "firstFrameSource": scene.get("firstFrameSource") or "",
+                            "firstFrameKind": scene.get("firstFrameKind") or "",
+                            "firstFrameFromSceneId": scene.get("firstFrameFromSceneId") or "",
+                            "chainFromExitState": scene.get("chainFromExitState") or "",
                             "keyframeStatus": scene.get("keyframeStatus") or "none",
+                            "lastFrameStatus": scene.get("lastFrameStatus") or "none",
                         }
                         for scene in (episode.get("scenes") or [])
                         if isinstance(scene, dict) and not scene.get("trashed")
@@ -1382,6 +1474,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 count=int(data.get("count") or 4),
                 size=str(data.get("size") or ""),
                 model=str(data.get("model") or ""),
+                role=str(data.get("role") or "first"),
+                use_prev_last=parse_bool(data.get("usePrevLast")),
             )
             self._json(result, status=201)
             return
@@ -1400,6 +1494,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     model=str(data.get("model") or ""),
                     size=str(data.get("size") or ""),
                     style_key=str(data.get("styleKey") or ""),
+                    force=bool(data.get("force", True)),
                 ),
                 status=201,
             )
@@ -1437,6 +1532,62 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     rendered["episode"] = episode
                 result = rendered
             self._json(result, status=201)
+            return
+        if (
+            len(route) == 5
+            and route[0] == "episodes"
+            and route[2] == "scenes"
+            and route[4] == "frame-consistency"
+            and method == "GET"
+        ):
+            # 首尾帧一致性：本地像素比较，不花钱
+            self._json(self.app.episodes.frame_consistency(route[1], route[3]))
+            return
+        if (
+            len(route) == 6
+            and route[0] == "episodes"
+            and route[2] == "scenes"
+            and route[4] == "frame-candidates"
+            and route[5] == "clear"
+            and method == "POST"
+        ):
+            data = self._read_json()
+            self._json(
+                {
+                    "episode": self.app.episodes.clear_frame_candidates(
+                        route[1],
+                        route[3],
+                        str(data.get("role") or "first"),
+                        lock_only=parse_bool(data.get("lockOnly")),
+                    )
+                }
+            )
+            return
+        if (
+            len(route) == 7
+            and route[0] == "episodes"
+            and route[2] == "scenes"
+            and route[4] == "frame-candidates"
+            and method == "DELETE"
+        ):
+            self._json(
+                {
+                    "episode": self.app.episodes.delete_frame_candidate(
+                        route[1], route[3], route[6], route[5]
+                    )
+                }
+            )
+            return
+        if (
+            len(route) == 6
+            and route[0] == "episodes"
+            and route[2] == "scenes"
+            and route[4] == "first-frame"
+            and route[5] == "from-prev-last"
+            and method == "POST"
+        ):
+            # 长镜头首尾相连：直接把上一镜的尾帧接成这一镜的首帧（不花出图钱）
+            self._json({"episode": self.app.episodes.link_prev_last_frame(route[1], route[3])})
             return
         if (
             len(route) == 5
@@ -1528,6 +1679,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             episode = self.app.episodes.analyze(
                 title=str(data.get("title") or ""),
                 chapter=str(data.get("chapter") or ""),
+                novel_title=str(data.get("novelTitle") or ""),
                 target_seconds=int(
                     data.get("targetSeconds")
                     or (int(data.get("sceneCount") or 0) * 5 if data.get("sceneCount") else 0)
@@ -1579,14 +1731,20 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     self._json({"episode": self.app.episodes.voice_plan(episode_id)}, status=201)
                     return
                 if route[3] == "synthesize":
+                    job = self.app.episodes.voice_synthesize(
+                        episode_id,
+                        engine=str(data.get("engine") or ""),
+                        only_missing=parse_bool(data.get("onlyMissing", True)),
+                    )
+                    self._json({"job": job}, status=202)
+                    return
+                if route[3] == "fit":
+                    self._json(self.app.episodes.voice_fit(episode_id), status=201)
+                    return
+                if route[3] == "mode":
                     self._json(
-                        {
-                            "episode": self.app.episodes.voice_synthesize(
-                                episode_id,
-                                engine=str(data.get("engine") or ""),
-                                only_missing=parse_bool(data.get("onlyMissing", True)),
-                            )
-                        }
+                        {"episode": self.app.episodes.voice_mode(episode_id, str(data.get("mode") or ""))},
+                        status=201,
                     )
                     return
                 if route[3] == "performance":
@@ -1600,6 +1758,29 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                         status=201,
                     )
                     return
+            if len(route) == 3 and route[2] == "stems" and method == "POST":
+                data = self._read_json()
+                scene_ids = data.get("sceneIds") if isinstance(data.get("sceneIds"), list) else None
+                self._json(
+                    self.app.episodes.separate_stems(
+                        episode_id,
+                        scene_ids=scene_ids,
+                        force=parse_bool(data.get("force", False)),
+                    ),
+                    status=201,
+                )
+                return
+            if len(route) == 4 and route[2] == "voice" and method == "GET" and route[3] == "status":
+                self._json(self.app.episodes.voice_status(episode_id))
+                return
+            if len(route) == 4 and route[2] == "voice" and method == "GET" and route[3] == "audio":
+                line_id = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("line") or [""])[0]
+                target = self.app.episodes.voice_audio(episode_id, str(line_id))
+                if not target:
+                    self._serve_404()
+                    return
+                self._send_file(target, content_type="audio/wav")
+                return
             if len(route) == 2:
                 if method == "GET":
                     self._json({"episode": self.app.episodes.get(episode_id)})
@@ -1664,6 +1845,21 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 self._read_json()
                 self._json({"episode": self.app.episodes.generate_chain(episode_id, route[3])})
                 return
+            if len(route) == 5 and route[2] == "beats" and route[4] == "triage" and method == "POST":
+                try:
+                    index = int(route[3])
+                except ValueError:
+                    self._json({"error": "节拍序号无效"}, status=400)
+                    return
+                data = self._read_json()
+                self._json({
+                    "episode": self.app.episodes.triage_narration(
+                        episode_id,
+                        index,
+                        force=parse_bool(data.get("force")),
+                    )
+                })
+                return
             if len(route) == 5 and route[2] == "beats" and route[4] == "direct" and method == "POST":
                 try:
                     index = int(route[3])
@@ -1715,6 +1911,29 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     )
                 })
                 return
+            if len(route) == 5 and route[2] == "scenes" and route[4] == "graphic" and method == "GET":
+                self._json(self.app.episodes.list_graphic_blocks(episode_id, route[3]))
+                return
+            if len(route) == 5 and route[2] == "scenes" and route[4] == "graphic" and method == "POST":
+                data = self._read_json() or {}
+                block_index = data.get("blockIndex")
+                self._json({
+                    "episode": self.app.episodes.attach_graphic_layer(
+                        episode_id,
+                        route[3],
+                        block_index=int(block_index) if block_index is not None else None,
+                        x=data.get("x"),
+                        y=data.get("y"),
+                        width=data.get("width"),
+                        mode=data.get("mode") or None,
+                        from_seconds=data.get("from"),
+                        to_seconds=data.get("to"),
+                    )
+                })
+                return
+            if len(route) == 5 and route[2] == "scenes" and route[4] == "graphic" and method == "DELETE":
+                self._json({"episode": self.app.episodes.detach_graphic_layer(episode_id, route[3])})
+                return
             if len(route) == 4 and route[2] == "scenes" and route[3] == "validate" and method == "POST":
                 data = self._read_json()
                 scene_ids = data.get("sceneIds")
@@ -1753,6 +1972,30 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     raise ValueError("人物索引无效") from exc
                 self._json({"episode": self.app.episodes.remove_cast_member(episode_id, index)})
+                return
+            if len(route) == 5 and route[2] == "cast" and route[4] == "reference" and method == "POST":
+                try:
+                    index = int(route[3])
+                except ValueError as exc:
+                    raise ValueError("人物索引无效") from exc
+                data = self._read_json()
+                self._json({
+                    "episode": self.app.episodes.set_cast_reference(
+                        episode_id, index, str(data.get("imageId") or "")
+                    )
+                })
+                return
+            if len(route) == 5 and route[2] == "cast" and route[4] == "character" and method == "POST":
+                try:
+                    index = int(route[3])
+                except ValueError as exc:
+                    raise ValueError("人物索引无效") from exc
+                data = self._read_json()
+                self._json({
+                    "episode": self.app.episodes.relink_cast_character(
+                        episode_id, index, str(data.get("characterId") or "")
+                    )
+                })
                 return
             if len(route) == 5 and route[2] == "cast" and route[4] == "prepare" and method == "POST":
                 try:
@@ -2186,6 +2429,10 @@ class DarkroomHandler(BaseHTTPRequestHandler):
 
             self._json({"calibration": calibration_fit(self.app.config)})
             return
+        if route == ["director-styles"] and method == "GET":
+            library = director_style_layer.library_for(self.app.config)
+            self._json({"styles": library.options(), "errors": library.errors})
+            return
         if route == ["style-bible"] and method == "GET":
             self._json({"bible": self._style_bible_summary(self._query(query, "projectId"))})
             return
@@ -2207,6 +2454,29 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             )
             result["bible"] = self._style_bible_summary(project_id)
             self._json(result, status=201)
+            return
+
+        if route == ["packs"] and method == "GET":
+            self._json(self.app.packs.summary())
+            return
+        if len(route) == 2 and route[0] == "packs" and method == "GET":
+            detail = self.app.packs.detail(route[1])
+            if not detail:
+                raise KeyError("人物素材包不存在")
+            self._json({"pack": detail})
+            return
+        if len(route) == 3 and route[0] == "packs" and route[2] == "items" and method == "GET":
+            data = self.app.packs.items(
+                route[1],
+                group=self._query(query, "group"),
+                cat=self._query(query, "cat"),
+                q=self._query(query, "q"),
+                offset=int(self._query(query, "offset") or 0),
+                limit=int(self._query(query, "limit") or 60),
+            )
+            if data is None:
+                raise KeyError("人物素材包不存在")
+            self._json(data)
             return
 
         if route == ["registry", "stats"] and method == "GET":
@@ -2814,46 +3084,25 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 raise KeyError("提示词不存在")
             prompt_text = prompt.prompt
         if not prompt_text and character and preset is not None:
-            if reference_mode:
+            # 这里以前自己拼了一套（look + 守卫 + 画风 + 尾句 + 负向），
+            # 和流水线那份各写各的，尾句与负向来源都不一样。
+            # 现在只有一个 owner：EpisodeService._character_image_prompt /
+            # _character_reference_prompt。改画风尾句时不用再想「还有没有第二处」。
+            if reference_mode or references:
                 prompt_text = self.app.episodes._character_reference_prompt(
                     character,
                     style_key,
-                    reference_count=len(references),
-                )
-            elif references:
-                prompt_text = self.app.episodes._character_reference_prompt(
-                    character,
-                    style_key,
-                    reference_count=len(references),
+                    reference_count=max(1, len(references)),
                 )
             else:
-                look = look_text(character)
-                asset_text = self.app.assets.describe_character(character.assets)
-                style_suffix = self.app.style_bible.prompt_suffix()
-                style_negative = self.app.style_bible.negative_suffix()
-                negative = self._full_body_negative(preset)
-                if style_negative:
-                    negative = "；".join(part for part in (negative, style_negative) if part)
-                style_character = str(preset.get("character") or "").strip()
-                prompt_text = "".join(
-                    part for part in (
-                        f"{look}。" if look else "",
-                        asset_text if not look and asset_text else "",
-                        self.app.episodes._age_guard(character),
-                        self.app.episodes._gender_guard(character),
-                        f"{style_character}。" if style_character else "",
-                        f"{style_suffix}。" if style_suffix else "",
-                        PROPORTION_HALF,
-                        "半身像，三分之四侧身，干净的中性灰背景，柔和棚拍光，"
-                        "统一的面部特征与发型，角色参考图，无文字、无水印。",
-                        f"反向约束（画面不要出现）：{negative}。" if negative else "",
-                    ) if part
-                )
+                prompt_text = self.app.episodes._character_image_prompt(character, style_key)
         if not prompt_text:
             raise ValueError("提示词不能为空")
-        if reference_mode and character:
-            # A hand-edited img2img prompt may have dropped the age/gender
-            # guards; keep them without rebuilding the user's wording.
+        if character:
+            # 年龄/性别守卫只有一个 owner，就是这里：前端预览、手改过的提示词、
+            # 图生图都可能缺这两句（人物卡面板拼的提示词以前就没有），
+            # 缺哪句补哪句；已经有的不重复加。这是「男卡出女脸」「成年卡出娃娃」
+            # 最后一道闸，不能只在某一条路径上生效。
             guards = "".join(
                 part
                 for part in (
@@ -2863,13 +3112,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 if part
             )
             if guards and guards not in prompt_text:
-                marker = "只生成这一个角色"
-                index = prompt_text.rfind(marker)
-                prompt_text = (
-                    prompt_text[:index] + guards + prompt_text[index:]
-                    if index >= 0
-                    else prompt_text + guards
-                )
+                prompt_text = self._insert_before_negative(prompt_text, guards)
         if (
             character
             and preset is not None
@@ -2879,9 +3122,12 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             # A hand-edited prompt must not silently escape the project's
             # style.  Re-append the lock and the negative words if the user
             # removed them（画风提示词被清空的预设不补，避免"画风锁定：。"）。
+            # 锁用 style_visual_line（锚点+媒材），与关键帧同一串：画风段现在不再
+            # 自带「不是实拍」，媒材锚点必须一起补回去，否则只剩材质词。
+            lock_style = style_visual_line(style_key or character.style_key or "")
             lock_parts = []
-            if str(preset.get("visual") or "").strip():
-                lock_parts.append(f"\n画风锁定：{preset['visual']}。")
+            if lock_style:
+                lock_parts.append(f"\n画风锁定：{lock_style}。")
             if str(preset.get("negative") or "").strip():
                 lock_parts.append(f"\n反向约束（画面不要出现）：{preset['negative']}。")
             prompt_text += "".join(lock_parts)
@@ -3300,9 +3546,9 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     extra,
                     PROPORTION_FULL,
                     f"{style_suffix}。" if style_suffix else "",
-                    f"{preset['visual']}。",
+                    f"{style_visual_line(style_key)}。",
                     f"反向约束（画面不要出现）：{full_body_negative}。",
-                    "不要字幕、水印、签名、UI 文字或多余人物。",
+                    "不要字幕、UI 文字或多余人物。",
                 ) if part
             )
             default_size = "1728x2304"
@@ -3330,9 +3576,9 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     extra,
                     PROPORTION_FULL,
                     f"{style_suffix}。" if style_suffix else "",
-                    f"{preset['visual']}。",
+                    f"{style_visual_line(style_key)}。",
                     f"反向约束（画面不要出现）：{full_body_negative}。",
-                    "不要字幕、水印、签名、UI 文字或多余人物。",
+                    "不要字幕、UI 文字或多余人物。",
                 ) if part
             )
             default_size = "1728x2304"

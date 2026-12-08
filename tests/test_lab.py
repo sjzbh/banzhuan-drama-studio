@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from darkroom.lab import PRESETS, compose_fields, default_name, normalize_params  # noqa: E402
+from darkroom.lab import PRESETS, compose_fields, default_name, normalize_params, prompt_suffix  # noqa: E402
 from darkroom.store import Character  # noqa: E402
 
 
@@ -105,6 +105,21 @@ class LabParameterTests(unittest.TestCase):
         self.assertNotIn("漂亮清冷", fields["face"])
         self.assertIn("身高178", fields["body"])
         self.assertIn("胸有D罩杯", fields["body"])
+
+    def test_default_render_params_stay_out_of_the_prompt(self):
+        """默认档 = 跟随画风：背景/光/皮肤/眼神光不再各写一句，跟尾句抢同一格。"""
+        fields = compose_fields(self.base, normalize_params({}), "默认档")
+        self.assertEqual(fields["render"], "")
+        self.assertEqual(prompt_suffix(fields), "")
+        # 「圆脸」已写在年龄护栏里，「长睫毛」是部位词：都不再重复写
+        male = compose_fields(self.base, normalize_params({"gender": 1}), "男性档")
+        self.assertNotIn("长睫毛", male["negative"])
+        self.assertNotIn("圆脸", male["negative"])
+        self.assertIn("女性化", male["negative"])
+
+        chosen = compose_fields(self.base, normalize_params({"background": 3}), "浅米底")
+        self.assertIn("浅米色无缝背景", chosen["render"])
+        self.assertIn("渲染参数：", prompt_suffix(chosen))
 
     def test_normalize_params_ignores_unknown_and_out_of_range(self):
         values = normalize_params({"browThickness": 9, "unknown": 1, "hairColor": "3"})

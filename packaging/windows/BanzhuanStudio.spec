@@ -20,6 +20,9 @@ PKG_ROOT = SPEC_DIR.parent               # packaging
 ROOT = PKG_ROOT.parent                   # 仓库根
 
 datas = [(str(ROOT / "web"), "web")]
+director_dir = ROOT / "提示词包" / "导演风格库"
+if director_dir.is_dir():
+    datas.append((str(director_dir), "提示词包/导演风格库"))
 bin_dir = SPEC_DIR / "bin"
 if bin_dir.is_dir():
     datas.append((str(bin_dir), "bin"))

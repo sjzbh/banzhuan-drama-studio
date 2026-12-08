@@ -202,16 +202,66 @@ class BudgetAndSplitTest(unittest.TestCase):
         self.assertFalse(result["beats"][0]["budgetClamped"])
 
     def test_breakdown_reports_infeasible_budget(self):
+        # 3 秒预算低于单镜 4 秒下限：只能给 1 镜，仍会漂 1 秒，必须报出来。
         episode = self.save_episode(
-            make_episode([make_beat(1, 1, 4, targetDuration=5, estimatedShots=2)])
+            make_episode([make_beat(1, 1, 4, targetDuration=3, estimatedShots=2)])
         )
         self.service.direct_beat("ep0001", 1)
         result = self.service.breakdown_beat("ep0001", 1)
         beat = result["beats"][0]
-        # 2 shots cannot fit into 5s (4s floor), so the drift is reported.
-        self.assertEqual(beat["actualSeconds"], 8)
-        self.assertEqual(beat["budgetDrift"], 3)
+        self.assertEqual(len(result["scenes"]), 1)
+        self.assertEqual(beat["actualSeconds"], 4)
+        self.assertEqual(beat["budgetDrift"], 1)
         self.assertTrue(beat["budgetClamped"])
+
+    def test_breakdown_caps_shots_to_budget(self):
+        # 20 秒的节拍最多 5 镜（4 秒下限）：7 个 coverage 必须并成 5 个，
+        # 而不是把这一拍悄悄撑成 28 秒。
+        client = FakeChatClient()
+        client.director_payload = {
+            "purpose": "action",
+            "audienceTakeaway": "站位清楚",
+            "revealOrder": ["空间", "动作"],
+            "focusObject": "灯牌",
+            "coverage": [
+                {
+                    "function": "establishing" if index == 1 else "action",
+                    "content": f"第 {index} 个连续动作，机位沿站台横移，雨光扫过灯牌。",
+                    "actionKey": f"step_{index}",
+                    "duration": 4,
+                    "sound": "雨声",
+                    "transition": "动作接",
+                }
+                for index in range(1, 8)
+            ],
+        }
+        client.breakdown_payload = {
+            "shots": [
+                {
+                    "title": f"第 {index} 镜",
+                    "function": "establishing" if index == 1 else "action",
+                    "actionKey": f"step_{index}",
+                    "characters": ["顾青"],
+                    "duration": 4,
+                    "prompt": "雨夜站台，顾青沿站台走向灯牌，中景，镜头横移跟随，冷蓝雨光，写实电影感，雨水在灯罩边缘积成水线往下滴。",
+                    "dialogue": [],
+                }
+                for index in range(1, 8)
+            ]
+        }
+        self.service._text_llm = lambda settings: (client, "test-text", "deepseek")
+        episode = self.save_episode(
+            make_episode([make_beat(1, 1, 4, targetDuration=20, estimatedShots=7)])
+        )
+        directed = self.service.direct_beat("ep0001", 1)["beats"][0]
+        self.assertEqual(len(directed["director"]["coverage"]), 5)
+        self.assertEqual(directed["director"]["plannedSeconds"], 20)
+        self.assertEqual(directed["director"]["shotCap"], 5)
+        result = self.service.breakdown_beat("ep0001", 1)
+        self.assertEqual(len(result["scenes"]), 5)
+        self.assertEqual(sum(scene["duration"] for scene in result["scenes"]), 20)
+        self.assertEqual(result["beats"][0]["actualSeconds"], 20)
+        self.assertEqual(result["beats"][0]["budgetDrift"], 0)
 
     # -------------------------------------------------------------- chapters
     def test_multi_chapter_sentences_keep_boundaries(self):

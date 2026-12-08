@@ -146,7 +146,11 @@ class GagPipelineTest(unittest.TestCase):
     def test_style_preset_is_registered(self):
         self.assertIn("gag3d", STYLE_PRESETS)
         self.assertIn("喜剧", STYLE_PRESETS["gag3d"]["label"])
-        self.assertIn("2D", style_visual("gag3d"))
+        self.assertIn("三渲二", style_visual("gag3d"))
+        # 2026-12-03（rev 8）：画风段不再自带「允许叠 2D 卡通符号」。
+        # 那层符号是 gag 能力的分内事——关着梗的剧不该被要求画方块头。
+        self.assertNotIn("2D", style_visual("gag3d"))
+        self.assertIn("2D", gag.performance_clause())
         self.assertEqual(normalize_style_key("3D 国漫喜剧"), "gag3d")
         self.assertEqual(infer_style_key("沙雕 3D 国漫喜剧，方块头"), "gag3d")
         # 喜剧档不能把「Q 版」写进负向，否则笑点被自己的反向词掐死

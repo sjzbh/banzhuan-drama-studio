@@ -165,6 +165,7 @@ const state = {
   libraryTab: "desk",
   taxonomy: [],
   styles: [],
+  directorStyles: [],
   tones: [],
   wardrobe: null,
   settings: null,
@@ -238,6 +239,8 @@ const state = {
     chapters: [],
     chapterText: "",
     busyLabel: "",
+    busyKey: "",
+    busySince: 0,
     polling: false,
     pollTimer: null,
     dirty: false,
@@ -479,6 +482,7 @@ async function refreshBootstrap() {
   const data = await api("/api/bootstrap");
   state.taxonomy = data.taxonomy?.dimensions || [];
   state.styles = data.styles || [];
+  state.directorStyles = data.directorStyles || [];
   state.tones = data.tones || [];
   state.settings = data.settings || {};
   const profileBadge = $("#profile-badge");
@@ -489,6 +493,7 @@ async function refreshBootstrap() {
   }
   state.stats = data.stats || {};
   fillStyleSelects();
+  fillDirectorSelects();
   fillToneSelects();
   renderGlobalStats();
   applySettingsToUI();
@@ -714,6 +719,22 @@ function fillStyleSelects() {
   }
 }
 
+function fillDirectorSelects() {
+  const select = $("#film-director-key");
+  if (!select) return;
+  const styles = state.directorStyles || [];
+  const current = select.value || state.film.episode?.settings?.directorStyle || "";
+  select.innerHTML = `<option value="">不指定（沿用画风预设）</option>` + styles.map((item) => (
+    `<option value="${escapeAttr(item.key)}" title="${escapeAttr(item.core || "")}">${escapeHtml(item.label)}${item.english ? ` · ${escapeHtml(item.english)}` : ""}</option>`
+  )).join("");
+  select.value = current && styles.some((item) => item.key === current) ? current : "";
+}
+
+function directorStyleLabel(key) {
+  const found = (state.directorStyles || []).find((item) => item.key === key);
+  return found?.label || key || "";
+}
+
 function fillToneSelects() {
   const select = $("#film-tone-key");
   if (!select) return;
@@ -874,7 +895,7 @@ function renderLibraryResults(data) {
   </div>`).join("");
 }
 
-const LIBRARY_VIEWS = new Set(["desk", "archive", "videos", "cast", "assets", "source", "taxonomy", "poses"]);
+const LIBRARY_VIEWS = new Set(["desk", "archive", "videos", "cast", "packs", "assets", "source", "taxonomy", "poses"]);
 
 function isLibraryView(view) {
   return LIBRARY_VIEWS.has(view);
@@ -961,6 +982,9 @@ async function setView(view, options = {}) {
   if (view === "cast") {
     if (!state.cast.loaded) await loadCharacters({ initial: true });
     else await loadCharacters({ silent: true });
+  }
+  if (view === "packs") {
+    await loadPacks();
   }
   if (view === "taxonomy") {
     await Promise.all([refreshTaxonomy(true), refreshStats()]);
@@ -2747,6 +2771,7 @@ function collectCharacterPayload() {
         .split("|").map((item) => item.trim()).filter(Boolean),
     },
     imageIds: card.imageIds || [],
+    baseImageId: card.baseImageId || "",
     promptIds: card.promptIds || [],
   };
 }
@@ -2779,6 +2804,7 @@ async function saveCurrentCharacter(silent = false) {
       updateCastSaveState("saved", `已保存 · ${formatClock()}`);
       syncCastItemFromDetail();
       refreshCastGridPreservingScroll();
+      await syncFilmCastReference(s.detail);
       if (!silent) toast("人物卡已保存。", "success");
       return true;
     } catch (error) {
@@ -2793,13 +2819,30 @@ async function saveCurrentCharacter(silent = false) {
   return s.savePromise;
 }
 
+/** 人物卡换了封面之后，已打开的漫剧项目要立刻跟上，否则项目里还挂着旧参考图。 */
+async function syncFilmCastReference(character) {
+  const episode = state.film.episode;
+  if (!episode || !character?.id) return;
+  const used = (episode.cast || []).some(
+    (member) => String(member.characterId || "") === String(character.id)
+  );
+  if (!used) return;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`);
+    state.film.episode = data.episode;
+    state.film.styleDirty = false;
+    renderFilm();
+  } catch (error) {
+    /* 同步失败不影响人物卡本身 */
+  }
+}
+
 async function createCharacter() {
   const s = state.cast;
   if (s.dirty) {
     const saved = await saveCurrentCharacter(false);
     if (!saved) return;
-  }
-  try {
+  }  try {
     const data = await api("/api/characters", {
       method: "POST",
       body: {
@@ -3076,12 +3119,15 @@ function characterSeedreamPrompt(card, styleKey = "") {
   const key = styleKey || card.styleKey || state.styles?.[0]?.key || "";
   const preset = stylePreset(key);
   const look = lookText(card);
+  // 尾句必须与 darkroom/styles.py 的 CHARACTER_SHEET_TAIL 一字不差：
+  // 以前这里是「三分之四侧身 + 电影级角色设定图」，服务端是「干净中性灰背景」，
+  // 同一条提示词就带了两个构图、两个背景。
   return [
     look ? `${look}。` : "",
     preset?.character ? `${preset.character}。` : "",
-    "半身像，三分之四侧身，干净的中性灰背景，柔和棚拍光，统一的面部特征与发型，电影级角色设定图。",
+    "半身像（腰部以上），不要全身和鞋子；干净中性灰背景，柔和棚拍光，统一面部特征与发型，无文字、无水印。",
     preset?.negative ? `反向约束（画面不要出现）：${preset.negative}。` : "",
-    "画面中不要出现文字、水印、签名、多余手指、面部畸变。",
+    "画面中不要出现多余手指、面部畸变。",
   ].filter(Boolean).join("");
 }
 
@@ -4586,28 +4632,56 @@ async function openCharacterImagePicker() {
   }
   const images = data.items || [];
   const selected = new Set(card.imageIds || []);
+  let coverId = card.baseImageId || (card.imageIds || [])[0] || "";
+  const paint = () => {
+    const grid = $("#cast-picker-grid");
+    if (!grid) return;
+    grid.innerHTML = images.length
+      ? images.map((image) => {
+          const isSelected = selected.has(image.id);
+          const isCover = isSelected && image.id === coverId;
+          return `<button type="button" class="cast-picker-card${isSelected ? " is-selected" : ""}${isCover ? " is-cover" : ""}" data-picker-image="${escapeAttr(image.id)}">
+            <img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title)}" loading="lazy">
+            <span>${escapeHtml(image.title)}</span>
+            ${isSelected ? `<em class="picker-cover-chip" data-picker-cover="${escapeAttr(image.id)}">${isCover ? "★ 封面" : "设为封面"}</em>` : ""}
+          </button>`;
+        }).join("")
+      : `<div class="char-links-empty" style="grid-column:1/-1">影像档案还是空的。先在出图台生成或上传一张。</div>`;
+  };
   const body = `
-    <div class="cast-picker-toolbar"><span class="cast-picker-hint">选择参考图。第一张会作为人物卡封面；生成视频时可单独挑选身份参考图，不会被强制当作首帧。</span><span class="cast-count"><b>${images.length}</b> 张可选</span></div>
-    <div class="cast-picker-grid" id="cast-picker-grid">
-      ${images.length ? images.map((image) => `<button type="button" class="cast-picker-card${selected.has(image.id) ? " is-selected" : ""}" data-picker-image="${escapeAttr(image.id)}"><img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title)}" loading="lazy"><span>${escapeHtml(image.title)}</span></button>`).join("") : `<div class="char-links-empty" style="grid-column:1/-1">影像档案还是空的。先在出图台生成或上传一张。</div>`}
-    </div>`;
+    <div class="cast-picker-toolbar"><span class="cast-picker-hint">点图选中/取消；选中后点「设为封面」，那张就会成为项目里这一档的参考图。</span><span class="cast-count"><b>${images.length}</b> 张可选</span></div>
+    <div class="cast-picker-grid" id="cast-picker-grid"></div>`;
   openModal({
     kicker: "CAST / REFERENCE IMAGES",
     title: "选择参考图",
     lede: "人物卡的本质是“可复用的视觉锚点”。",
     body,
-    footer: `<span class="foot-note">点击图片选中 / 取消 · 按选择顺序排列</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="cast-picker-confirm">保存关联</button></div>`,
+    footer: `<span class="foot-note">封面那张优先用于准备角色参考 / 生成关键帧</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="cast-picker-confirm">保存关联</button></div>`,
     onMount: (layer) => {
+      paint();
       $("#cast-picker-grid", layer)?.addEventListener("click", (event) => {
+        const cover = event.target.closest("[data-picker-cover]");
+        if (cover) {
+          event.stopPropagation();
+          coverId = cover.dataset.pickerCover;
+          paint();
+          return;
+        }
         const option = event.target.closest("[data-picker-image]");
         if (!option) return;
         const id = option.dataset.pickerImage;
-        if (selected.has(id)) selected.delete(id);
-        else selected.add(id);
-        option.classList.toggle("is-selected", selected.has(id));
+        if (selected.has(id)) {
+          selected.delete(id);
+          if (coverId === id) coverId = "";
+        } else {
+          selected.add(id);
+          if (!coverId) coverId = id;
+        }
+        paint();
       });
       $("#cast-picker-confirm", layer)?.addEventListener("click", async () => {
         card.imageIds = [...selected];
+        card.baseImageId = selected.has(coverId) ? coverId : ([...selected][0] || "");
         closeModal();
         markCastDirty();
         const saved = await saveCurrentCharacter(false);
@@ -5857,9 +5931,10 @@ function renderSource() {
       <div class="source-reader-head">
         <button type="button" class="text-link" data-source-episode-list="1">← 剧集原文</button>
         <b>${escapeHtml(episodeChapter.title || episodeChapter.id)}</b>
+        <button type="button" class="text-link" data-source-copy-text="episode-chapter">复制全文 ⧉</button>
         <span>${episodeChapter.chars.toLocaleString("zh-CN")} 字 · ${escapeHtml(episodeChapter.id)}</span>
       </div>
-      <pre class="source-reader-text">${escapeHtml(episodeChapter.text)}</pre>
+      <textarea class="source-reader-text" readonly spellcheck="false" wrap="soft">${escapeHtml(episodeChapter.text)}</textarea>
     </div>`;
     return;
   }
@@ -5919,9 +5994,10 @@ function renderSourceChapters(season) {
       <div class="source-reader-head">
         <button type="button" class="text-link" data-source-chapter-list="1">← 章节目录</button>
         <b>${escapeHtml(chapter.title || chapter.id)}</b>
+        <button type="button" class="text-link" data-source-copy-text="chapter">复制全文 ⧉</button>
         <span>${Number(chapter.chars || 0).toLocaleString("zh-CN")} 字 · ${escapeHtml(chapter.id || "")}</span>
       </div>
-      <pre class="source-reader-text">${escapeHtml(chapter.text)}</pre>
+      <textarea class="source-reader-text" readonly spellcheck="false" wrap="soft">${escapeHtml(chapter.text)}</textarea>
     </div>`;
   }
   if (!chapters.length) {
@@ -5946,6 +6022,22 @@ async function openSourceChapter(chapterId) {
     renderSource();
   } catch (error) {
     toast(error.message, "error", 5000);
+  }
+}
+
+/** 原文阅读器里的「复制全文」：整章原文，不是可见片段。 */
+async function copySourceText(kind) {
+  const holder = kind === "episode-chapter" ? state.source.episodeChapter : state.source.chapter;
+  const text = String(holder?.text || "");
+  if (!text) {
+    toast("这里没有可复制的原文。", "info", 4000);
+    return;
+  }
+  try {
+    await copyText(text);
+    toast(`已复制 ${text.length.toLocaleString("zh-CN")} 字。`, "success", 4000);
+  } catch {
+    toast("复制失败，请在正文里手动全选复制。", "error", 5000);
   }
 }
 
@@ -6304,9 +6396,13 @@ function renderFilmHistory() {
       ? ` · ${episode.seriesMaster ? "系列母版" : `第 ${Number(episode.episodeNo) || 0} 集`}`
       : "";
     const tone = episode.toneLabel ? ` · ${episode.toneLabel}` : "";
+    const novel = episode.novelTitle
+      ? `<span class="history-novel">《${escapeHtml(episode.novelTitle)}》${Number(episode.projectNo) ? ` · P${String(Number(episode.projectNo)).padStart(2, "0")}` : ""}${episode.variant ? ` · ${escapeHtml(episode.variant)}` : ""}</span>`
+      : "";
     return `<div class="film-history-item${active ? " is-active" : ""}" role="button" tabindex="0" data-film-episode="${escapeAttr(episode.id)}">
       <span class="history-seq">${escapeHtml(episode.id || "").toUpperCase()}</span>
       <span class="history-copy">
+        ${novel}
         <strong>${escapeHtml(episode.title || "未命名漫剧")}</strong>
         <small>${episode.sceneCount ?? episode.scenes?.length ?? 0} 镜 · ${episode.beatCount ?? episode.beats?.length ?? 0} 节拍 · ${status}${tone}${series} · ${relativeTime(episode.updated)}</small>
         <span class="history-actions">
@@ -6341,6 +6437,11 @@ function renderFilmPlan(episode) {
     if (directButton) {
       directButton.disabled = true;
       directButton.textContent = "生成导演计划";
+    }
+    const triageEmpty = $("#film-triage");
+    if (triageEmpty) {
+      triageEmpty.disabled = true;
+      triageEmpty.textContent = "叙述分诊";
     }
     button.disabled = true;
     button.textContent = "按导演计划拆镜头";
@@ -6383,6 +6484,14 @@ function renderFilmPlan(episode) {
     directButton.disabled = unavailable || directed === beats.length;
     directButton.textContent = directed === beats.length ? "导演计划已就绪" : `生成导演计划（${beats.length - directed}）↗`;
   }
+  const triageButton = $("#film-triage");
+  if (triageButton) {
+    const triaged = beats.filter((beat) => beat.narration && (beat.narration.lines || []).length).length;
+    triageButton.disabled = unavailable || triaged === beats.length;
+    triageButton.textContent = triaged === beats.length
+      ? "叙述分诊已就绪"
+      : `叙述分诊（${beats.length - triaged}）↗`;
+  }
   const missingDirectors = beats.filter((beat) => !beat.director).length;
   button.disabled = unavailable || expanded === beats.length || missingDirectors > 0;
   button.textContent = expanded === beats.length
@@ -6407,6 +6516,9 @@ function renderFilmPlan(episode) {
           : `<span class="film-beat-status">待导演</span>`;
     const director = beat.director;
     const actionPlan = beat.actionPlan;
+    const narration = beat.narration && (beat.narration.lines || []).length
+      ? `<div class="film-beat-narration"><b>叙述分诊</b>${narrationSummary(beat.narration.counts)}</div>`
+      : "";
     const actionPlanBlock = actionPlan ? `<details class="film-beat-action-plan"><summary>动作拆解模板 · ${escapeHtml(actionPlan.label || actionPlan.id || "")} · ${Number(actionPlan.minCoverage) || 0} 镜</summary><div><p>${escapeHtml(actionPlan.reason || "")}</p>${(actionPlan.coverage || []).map((item) => `<span><b>${escapeHtml(item.function || "")}</b>${escapeHtml(item.content || "")}</span>`).join("")}</div></details>` : "";
     const directorBlock = director ? `<details class="film-beat-director-details"><summary>导演计划 <span>${escapeHtml(director.purpose || "coverage")} · ${(director.coverage || []).length} 镜</span></summary><div class="film-beat-director">
       <div class="film-beat-director-head"><span>${escapeHtml(director.purpose || "coverage")}</span><em>${escapeHtml(director.audienceTakeaway || "")}</em></div>
@@ -6427,11 +6539,12 @@ function renderFilmPlan(episode) {
         <div class="film-beat-mode"><span class="mini-tag">${escapeHtml(beat.productionMode || "standard")}</span>${(beat.modeTags || []).map((tag) => `<span class="mini-tag">${escapeHtml(tag)}</span>`).join("")}${Number(beat.dialogueTurns) ? `<span class="mini-tag">${Number(beat.dialogueTurns)} 轮对白</span>` : ""}${actionPlan ? `<span class="mini-tag is-action-pattern">动作模板 ${escapeHtml(actionPlan.label || "")} · ${Number(actionPlan.minCoverage) || 0} 镜</span>` : ""}${driftTag}</div>
         <small>${(beat.characters || []).map((name) => `@${escapeHtml(name)}`).join(" ")} · 预计 ${Number(beat.estimatedShots) || 1} 镜 · ${Number(beat.targetDuration) || 5}s${beat.location ? ` · 场景 ${escapeHtml(beat.location)}` : ""}${(beat.props || []).length ? ` · 道具 ${beat.props.map((name) => escapeHtml(name)).join("、")}` : ""}${beat.setting ? ` · ${escapeHtml(beat.setting)}` : ""}</small>
         <button type="button" class="film-beat-edit" data-film-beat-edit="${beat.index}">展开原文 / 编辑节拍 ↗</button>
+        ${narration}
         ${directorBlock}
         ${actionPlanBlock}
         ${beat.error ? `<em>${escapeHtml(beat.error)}</em>` : ""}
       </div>
-      <div class="film-beat-side">${status}<button type="button" class="film-beat-jump" data-film-beat-jump="${beat.index}" title="跳到该节拍第一镜的镜头语言"${sceneCount ? "" : " disabled"}>镜头 →</button>${beat.chainId ? `<button type="button" class="film-beat-chain" data-film-chain="${escapeAttr(beat.chainId)}" title="逐段生成，上一段末帧作为下一段首帧">长镜头链 ↗</button>` : ""}${sceneCount ? `<button type="button" class="film-beat-rebreak" data-film-beat-rebreak="${beat.index}">重拆</button>` : ""}</div>
+      <div class="film-beat-side">${status}<button type="button" class="film-beat-triage" data-film-beat-triage="${beat.index}" title="只重做这一拍的叙述分诊">${beat.narration && (beat.narration.lines || []).length ? "重做分诊" : "分诊"}</button><button type="button" class="film-beat-jump" data-film-beat-jump="${beat.index}" title="跳到该节拍第一镜的镜头语言"${sceneCount ? "" : " disabled"}>镜头 →</button>${beat.chainId ? `<button type="button" class="film-beat-chain" data-film-chain="${escapeAttr(beat.chainId)}" title="逐段生成，上一段末帧作为下一段首帧">长镜头链 ↗</button>` : ""}${sceneCount ? `<button type="button" class="film-beat-rebreak" data-film-beat-rebreak="${beat.index}">重拆</button>` : ""}</div>
     </article>`;
   }).join("");
   const warning = (episode.warnings || []).join(" ");
@@ -6472,7 +6585,7 @@ function renderFilmCast(episode) {
       ? `<button type="button" class="film-cast-open" data-film-character="${escapeAttr(member.characterId)}">打开人物卡 ↗</button>`
       : "";
     return `<article class="film-cast-card${member.status === "ready" ? " is-ready" : ""}"${member.formOf ? ` data-form-of="${escapeAttr(member.formOf)}"` : ""}>
-      <div class="film-cast-portrait">${portrait}</div>
+      <button type="button" class="film-cast-portrait" data-film-cast-look="${index}" title="点开大图 / 换参考图">${portrait}<span class="film-cast-look-hint">换参考图</span></button>
       <div class="film-cast-copy">
         <strong>${escapeHtml(member.name || "未命名")}</strong>
         <p>${escapeHtml([(member.people || []).join(" · "), lookText(member) || "待补充外观"].filter(Boolean).join(" / "))}</p>
@@ -6558,13 +6671,19 @@ async function generateLocationScene(index) {
   try {
     const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/locations/${index}/scene-image`, {
       method: "POST",
-      body: {},
+      body: { force: true },
     });
     state.film.episode = data.episode;
     const saved = state.film.episode?.locations?.[index];
     if (saved) delete saved.imageError;
     await Promise.all([loadFilmEpisodes(), refreshStats()]);
-    toast(`「${name}」的场景图已生成，可在资产库按「场景卡」筛到。`, "success", 6000);
+    if (data.skipped && !(data.images || []).length) {
+      toast(`「${name}」没有生成场景图：${data.skipped}`, "info", 9000);
+    } else if (!(data.images || []).length) {
+      toast(`「${name}」没有返回图片；场景卡保持原样。`, "error", 9000);
+    } else {
+      toast(`「${name}」的场景图已生成，可在资产库按「场景卡」筛到。`, "success", 6000);
+    }
   } catch (error) {
     // 失败也要留痕：把原因写在场景卡上，按钮变「重试」，不要只闪一下 toast。
     const live = state.film.episode?.locations?.[index];
@@ -6789,6 +6908,10 @@ function renderFilmScenes(episode) {
     const stagingBadge = stagingIssues.length
       ? `<button type="button" class="film-scene-staging${stagingIssues.some((issue) => issue.level === "error") ? " is-error" : ""}" data-film-shot-inspect="${escapeAttr(scene.id)}" title="${escapeAttr(stagingIssues.map((issue) => issue.message).join("\n"))}">构图 ${stagingIssues.length}</button>`
       : "";
+    const graphicLayer = scene.graphicLayer && typeof scene.graphicLayer === "object" ? scene.graphicLayer : null;
+    const graphicBadge = graphicLayer
+      ? `<button type="button" class="film-scene-staging is-graphic" data-film-graphic-off="${escapeAttr(scene.id)}" title="${escapeAttr(`图形层 · ${graphicLayer.type || "layer"} · ${graphicLayer.imageId || ""} · 合成时自动叠加；点击摘下`)}">图形 ${escapeHtml(String(graphicLayer.type || "layer"))}</button>`
+      : "";
     const keyframe = `<button type="button" class="film-scene-inspect" data-film-keyframes="${escapeAttr(scene.id)}">关键帧 ${scene.keyframeImageIds?.length || 0} ↗</button>`;
     const sceneKeyframes = Array.isArray(scene.keyframes)
       ? scene.keyframes.slice().sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
@@ -6828,6 +6951,9 @@ function renderFilmScenes(episode) {
     const dialogueBlock = dialogue.length
       ? `<div class="film-scene-dialogue"><span class="film-scene-dialogue-label">DIALOGUE / 对白 <em>需开启声音</em></span>${dialogue.map((item) => `<p><b>${escapeHtml(item.speaker)}</b>${item.delivery ? `（${escapeHtml(item.delivery)}）` : ""}：${escapeHtml(item.line)}</p>`).join("")}</div>`
       : "";
+    const narrationBlock = scene.narration
+      ? `<div class="film-scene-narration"><span class="film-scene-narration-label">NARRATION / 旁白 <em>后期配音 · 已进字幕</em></span><p>${escapeHtml(scene.narration)}</p></div>`
+      : "";
     return `<article class="${classes}" data-film-scene-card="${escapeAttr(scene.id)}" data-film-scene-drop="${escapeAttr(scene.id)}">
       <div class="film-scene-head">
         <button type="button" class="film-scene-drag" draggable="true" data-film-scene-drag="${escapeAttr(scene.id)}" title="拖动镜头到下方回收站">⋮⋮</button>
@@ -6835,9 +6961,10 @@ function renderFilmScenes(episode) {
         <span class="film-scene-seq">S.${pad(scene.index, 2)}</span>
         <span class="film-scene-serial">${escapeHtml(String(scene.serial || "—"))}</span>
         <input class="film-scene-title" data-film-scene-title="${escapeAttr(scene.id)}" maxlength="40" value="${escapeAttr(scene.title || "")}"${locked ? " disabled" : ""} aria-label="分镜标题">
-        <span class="film-scene-time">${Number(scene.duration) || 5}s</span>
+        <span class="film-scene-time" title="${escapeAttr(scene.durationReason || "")}">${Number(scene.duration) || 5}s</span>
         ${filmStatusPill(status)}
         ${stagingBadge}
+        ${graphicBadge}
       </div>
       <div class="film-scene-characters">${(scene.characters || []).map((name) => `<span>@${escapeHtml(name)}</span>`).join("")}${hasScript ? `<span class="film-script-badge">SCRIPT</span>` : ""}</div>
       ${(() => {
@@ -6859,7 +6986,8 @@ function renderFilmScenes(episode) {
       <div class="film-scene-prompt-label">${hasScript || hasVideoPrompt ? "VIDEO PROMPT / 视频提示词" : "SCENE PROMPT / 分镜提示词"}</div>
       <textarea class="film-scene-prompt" data-film-scene-prompt="${escapeAttr(scene.id)}" rows="3"${locked ? " disabled" : ""} aria-label="${hasScript || hasVideoPrompt ? "视频提示词" : "分镜提示词"}">${escapeHtml(scene.videoPrompt || scene.prompt || "")}</textarea>
       ${scriptBlock}
-      <div class="film-scene-foot">${error}<div class="film-scene-foot-actions"><button type="button" class="film-scene-mini" data-film-scene-pose="${escapeAttr(scene.id)}">姿势</button>${inspect}${keyframe}${retry}</div></div>
+      ${narrationBlock}
+      <div class="film-scene-foot">${error}<div class="film-scene-foot-actions"><button type="button" class="film-scene-mini" data-film-scene-pose="${escapeAttr(scene.id)}">姿势</button><button type="button" class="film-scene-mini" data-film-scene-graphic="${escapeAttr(scene.id)}" title="按这一拍原文里的字段/公文/头条，画一块程序图层（不出生图费用）">${graphicLayer ? "重画图形" : "图形层"}</button>${inspect}${keyframe}${retry}</div></div>
       ${help}
       ${video}
     </article>`;
@@ -6894,6 +7022,95 @@ async function reloadFilmMutation(promise, message) {
   } catch (error) {
     toast(error.message, "error", 6000);
   }
+}
+
+/** 给这一镜挂程序图形层（面板/通告/报纸）：只走本地渲染，不产生生图费用。 */
+async function attachFilmGraphicLayer(sceneId) {
+  const episode = state.film.episode;
+  if (!episode || !sceneId) return;
+  let data;
+  try {
+    data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/graphic`);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+    return;
+  }
+  const blocks = data.blocks || [];
+  if (!blocks.length) {
+    toast("这一拍的原文里没有可程序制图的内容（字段块 / 公文 / 头条）。", "info", 6500);
+    return;
+  }
+  if (blocks.length === 1) return submitFilmGraphic(sceneId, 0);
+  return openFilmGraphicPicker(sceneId, blocks, data.current);
+}
+
+/** 真正提交：选中哪一块就画哪一块。 */
+function submitFilmGraphic(sceneId, blockIndex) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/graphic`, {
+      method: "POST",
+      body: { blockIndex },
+    }),
+    "图形层已挂上，合成这一集时会自动叠进画面。"
+  );
+}
+
+/** 一拍里有多块（面板 + 通告 + 报纸）时，让人挑一块。 */
+function openFilmGraphicPicker(sceneId, blocks, current) {
+  const initial = Number.isInteger(current) && current >= 0 && current < blocks.length ? current : 0;
+  const rows = blocks.map((block, index) => `
+    <label class="graphic-pick${index === initial ? " is-on" : ""}">
+      <input type="radio" name="graphic-block" value="${index}"${index === initial ? " checked" : ""}>
+      <span class="graphic-pick-type">${escapeHtml(String(block.type || ""))}</span>
+      <span class="graphic-pick-range">S${block.range?.[0] ?? "?"}–S${block.range?.[1] ?? "?"} · ${Math.round(Number(block.confidence || 0) * 100)}%</span>
+      <span class="graphic-pick-preview">${escapeHtml(String(block.preview || ""))}</span>
+    </label>`).join("");
+  openModal({
+    kicker: "GRAPHIC LAYER / 程序图层",
+    title: `选一块来画`,
+    lede: `这一拍的原文里有 ${blocks.length} 块可以程序制图的内容。选中的那一块会画成图层，挂到这一镜上；合成时自动叠加。`,
+    body: `<div class="graphic-pick-list">${rows}</div>`,
+    footer: `<span class="foot-note">本地渲染，不出生图费用；改数值重画即可</span>
+      <div class="modal-foot-actions">
+        <button type="button" class="button button-ghost" data-modal-close="1">取消</button>
+        <button type="button" class="button button-accent" id="graphic-pick-ok">画这一块</button>
+      </div>`,
+    onMount: (layer) => {
+      layer.querySelectorAll(".graphic-pick input").forEach((input) => {
+        input.addEventListener("change", () => {
+          layer.querySelectorAll(".graphic-pick").forEach((node) => node.classList.remove("is-on"));
+          input.closest(".graphic-pick")?.classList.add("is-on");
+        });
+      });
+      layer.querySelector("#graphic-pick-ok")?.addEventListener("click", async (event) => {
+        event.preventDefault();
+        const picked = layer.querySelector(".graphic-pick input:checked");
+        const blockIndex = picked ? Number(picked.value) : initial;
+        closeModal();
+        await submitFilmGraphic(sceneId, blockIndex);
+      });
+    },
+  });
+}
+
+async function detachFilmGraphicLayer(sceneId) {
+  const episode = state.film.episode;
+  if (!episode || !sceneId) return;
+  const confirmed = await confirmDialog({
+    kicker: "GRAPHIC LAYER",
+    title: "摘下这一镜的图形层",
+    message: "只移除镜头上的图层记录，图片还在库里。合成会回到原片。继续？",
+    confirmLabel: "摘下",
+  });
+  if (!confirmed) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/graphic`, {
+      method: "DELETE",
+    }),
+    "图形层已摘下。"
+  );
 }
 
 function mapTake(takeId, sceneId) {
@@ -7002,13 +7219,21 @@ function renderFilmStagebar(episode) {
   );
   const canCompose = selectedScenes.length > 0 && selectedScenes.every((scene) => scene.status === "succeeded");
   const busy = state.film.busy || state.film.polling;
-  const progress = state.film.busyLabel
-    ? state.film.busyLabel
+  const busyLabel = String(state.film.busyLabel || "");
+  markFilmBusy(busyLabel);
+  const progress = busyLabel
+    ? busyLabel
     : state.film.polling
       ? "正在查询分镜任务状态…"
       : `角色 ${ready}/${cast.length} 就绪${stale ? ` · ${stale} 个画风待重做` : ""} · 分镜 ${succeeded}/${selectedScenes.length} 已完成 · ${episode.finalVideoUrl ? "成片已合成" : "成片未合成"}`;
-  $("#film-progress").textContent = progress;
-  $("#film-progress").classList.toggle("is-active", Boolean(state.film.busy || state.film.polling || pending));
+  const progressEl = $("#film-progress");
+  if (busyLabel) {
+    // 计时交给 1s 的 interval 刷，别为了走秒重渲染整块
+    progressEl.innerHTML = `${escapeHtml(busyLabel)}<span class="film-busy-timer" id="film-busy-timer"></span>`;
+  } else {
+    progressEl.textContent = progress;
+  }
+  progressEl.classList.toggle("is-active", Boolean(state.film.busy || state.film.polling || pending));
   const prepare = $("#film-prepare");
   if (prepare) {
     prepare.textContent = notReady ? `准备/重做角色参考（${notReady}）` : "角色参考已就绪";
@@ -7661,12 +7886,63 @@ function renderFilmChapter(episode) {
   const clipped = text.length > 2600
     ? `${text.slice(0, 2600)}\n\n… 还有 ${(text.length - 2600).toLocaleString("zh-CN")} 字，点「查看全文」看完整章节。`
     : text;
-  reader.textContent = clipped || "还没有章节原文。";
+  // 轮询会反复调到这里。内容没变就别重写 DOM —— 重写会把用户正在选中的文字连同选区一起清掉，
+  // 于是「原文不能复制」看起来像样式问题，其实是每刷新一次就把选中打断一次。
+  const next = clipped || "还没有章节原文。";
+  if (reader.tagName === "TEXTAREA") {
+    if (reader.value !== next) reader.value = next;
+  } else if (reader.textContent !== next) {
+    reader.textContent = next;
+  }
+}
+
+/** 复制整章原文（不是被截断的预览）。fallback 走 copyText 的 textarea 方案。 */
+async function copyFilmChapter(episodeId) {
+  const targetId = typeof episodeId === "string" && episodeId ? episodeId : state.film.episode?.id;
+  let text = String(state.film.episode?.chapter || "");
+  if ((!text || targetId !== state.film.episode?.id) && targetId) {
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(targetId)}/chapter`);
+      text = String(data.chapter || "");
+    } catch (error) {
+      toast(error.message, "error", 5000);
+      return;
+    }
+  }
+  if (!text) {
+    toast("这个项目还没有保存章节原文。", "info", 4000);
+    return;
+  }
+  try {
+    await copyText(text);
+    toast(`已复制整章 ${text.length.toLocaleString("zh-CN")} 字。`, "success", 4000);
+  } catch {
+    // 剪贴板被拦时不要只留一句报错：直接打开全文并全选，用户按 Ctrl+C 就行。
+    toast("浏览器拦了剪贴板：已打开全文并全选，按 Ctrl+C 即可。", "info", 6000);
+    viewFilmChapter(targetId);
+  }
+}
+
+function renderDirectorStylePreview(episode) {
+  const box = $("#film-director-style-preview");
+  if (!box) return;
+  const key = episode?.settings?.directorStyle || "";
+  const item = (state.directorStyles || []).find((style) => style.key === key);
+  if (!item) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = `
+    <div><span>导演计划只注入 / PLAN ONLY</span><p>${escapeHtml(`导演风格：${item.stages?.director || item.core || ""}`)}</p></div>
+    <div><span>关键帧 / 视频才注入 / IMAGE STAGE</span><pre>${escapeHtml(item.stages?.image || "")}</pre></div>`;
 }
 
 function renderFilmDirector(episode) {
   const list = $("#film-directors");
   if (!list) return;
+  renderDirectorStylePreview(episode);
   const beats = episode.beats || [];
   if (!beats.length) {
     list.innerHTML = `<p class="flow-card-empty">还没有节拍。先在「01 拆节拍」卡里把原文拆成节拍，再来定每拍的导演计划。</p>`;
@@ -7749,7 +8025,7 @@ function renderFilmVideoBoard(episode) {
       <div class="flow-video-copy">
         <span class="flow-video-seq">S.${pad(scene.index, 2)}</span>
         <strong>${escapeHtml(scene.title || "未命名镜头")}</strong>
-        <small>${Number(scene.duration) || 5}s · ${escapeHtml(episode.ratio || "16:9")} · ${(scene.characters || []).map((name) => `@${escapeHtml(name)}`).join(" ") || "无人出镜"}${scene.selected ? "" : " · 未勾选"}</small>
+        <small title="${escapeAttr(scene.durationReason || "")}">${Number(scene.duration) || 5}s · ${escapeHtml(episode.ratio || "16:9")} · ${(scene.characters || []).map((name) => `@${escapeHtml(name)}`).join(" ") || "无人出镜"}${scene.selected ? "" : " · 未勾选"}</small>
         ${scene.error ? `<em class="flow-video-error">${escapeHtml(scene.error)}</em>` : ""}
         ${copyrightBlocked ? `<em class="flow-video-error">内容审核拦截：先改写这一场的动作与特效，再去重试。</em>` : ""}
         ${takeLine}
@@ -7777,6 +8053,40 @@ function renderFilmQuality(episode) {
   node.innerHTML = rows.map(([label, value, tone]) => `<span class="flow-quality-cell"${tone ? ` data-tone="${tone}"` : ""}><small>${escapeHtml(label)}</small><b>${escapeHtml(value)}</b></span>`).join("");
 }
 
+
+/** 叙述分诊的载体分布，例：画面 3 · 台词 2 · 图形层 1 · 画面文字 1 · 旁白 0 · 可删 4 */
+function narrationSummary(counts) {
+  const labels = { visual: "画面", dialogue: "台词", graphic: "图形层", text: "画面文字", voiceover: "旁白", cut: "可删" };
+  return Object.entries(labels)
+    .map(([kind, label]) => `${label} ${Number((counts || {})[kind]) || 0}`)
+    .join(" · ");
+}
+
+/** 忙碌计时：busyLabel 一换（换节拍、换步骤）就重新从 0:00 计。 */
+function markFilmBusy(label) {
+  if (!label) {
+    state.film.busyKey = "";
+    state.film.busySince = 0;
+    return;
+  }
+  if (state.film.busyKey !== label || !state.film.busySince) {
+    state.film.busyKey = label;
+    state.film.busySince = Date.now();
+  }
+}
+
+function filmElapsedLabel(since) {
+  const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+// 一条 interval 管所有长任务：只改计时那个 span，不触发整页重渲染。
+setInterval(() => {
+  const node = document.getElementById("film-busy-timer");
+  if (!node) return;
+  const since = Number(state.film.busySince) || 0;
+  node.textContent = since ? ` · 已等 ${filmElapsedLabel(since)}` : "";
+}, 1000);
 
 function renderFilm() {
   const episode = state.film.episode;
@@ -7809,7 +8119,10 @@ function renderFilm() {
   }
   document.querySelector(".film-board-scroll")?.classList.add("is-desktop");
   const status = FILM_EPISODE_LABELS[episode.status] || episode.status || "分镜草稿";
-  $("#film-board-title").textContent = episode.title || "未命名漫剧";
+  const projectTag = episode.novelTitle
+    ? `《${episode.novelTitle}》${Number(episode.projectNo) ? ` · P${String(Number(episode.projectNo)).padStart(2, "0")}` : ""}${episode.variant ? ` · ${episode.variant}` : ""} · `
+    : "";
+  $("#film-board-title").textContent = `${projectTag}${episode.title || "未命名漫剧"}`;
   const toneInfo = episode.toneSummary || episode.tone || null;
   const toneSuffix = toneInfo?.label ? ` · 基调 ${toneInfo.label}` : "";
   $("#film-board-summary").textContent = episode.summary
@@ -7846,6 +8159,13 @@ function renderFilm() {
   if (boardChapter) boardChapter.hidden = false;
   const subtitlesToggle = $("#film-subtitles-toggle");
   if (subtitlesToggle) subtitlesToggle.checked = episode.subtitles !== false;
+  const directorSelect = $("#film-director-key");
+  if (directorSelect) {
+    const directorKey = episode.settings?.directorStyle || "";
+    directorSelect.value = directorKey && (state.directorStyles || []).some((item) => item.key === directorKey)
+      ? directorKey
+      : "";
+  }
   renderFilmChapter(episode);
   renderFilmPlan(episode);
   renderFilmDirector(episode);
@@ -7889,6 +8209,8 @@ async function openFilmEpisode(episodeId) {
     const styleSelect = $("#film-style-key");
     const storedStyle = data.episode.settings?.styleKey;
     if (styleSelect && storedStyle) styleSelect.value = storedStyle;
+    const directorSelect = $("#film-director-key");
+    if (directorSelect) directorSelect.value = data.episode.settings?.directorStyle || "";
     const toneSelect = $("#film-tone-key");
     if (toneSelect) toneSelect.value = data.episode.settings?.toneKey || "";
     const gagToggle = $("#film-gag-option");
@@ -7896,6 +8218,8 @@ async function openFilmEpisode(episodeId) {
     state.film.stage = chooseFilmStage(data.episode);
     const notesInput = $("#film-notes");
     if (notesInput) notesInput.value = data.episode.adaptationNotes || "";
+    const novelInput = $("#film-novel");
+    if (novelInput && data.episode.novelTitle) novelInput.value = data.episode.novelTitle;
     closeAllFlowWindows();
     renderFilm();
     openFlowWindow(FLOW_CARD_BY_STAGE[state.film.stage] || "chapter");
@@ -7903,6 +8227,38 @@ async function openFilmEpisode(episodeId) {
     if (filmPendingScenes().length) scheduleFilmPoll(1200);
   } catch (error) {
     toast(error.message, "error", 5000);
+  }
+}
+
+function voiceQcBlock(episode) {
+  const qc = episode.voiceQc || {};
+  if (!qc.lines) return "";
+  const rows = [
+    `<p><b>质检</b> 就绪 ${qc.ready ?? 0}/${qc.lines} 句 · 总 ${Number(qc.seconds || 0).toFixed(1)}s · 错误 ${qc.errors ?? 0} · 警告 ${qc.warnings ?? 0}</p>`,
+  ];
+  for (const issue of (qc.issues || []).slice(0, 8)) {
+    rows.push(`<p>${issue.level === "error" ? "⛔" : "⚠"} ${escapeHtml(issue.message || issue.code || "")}</p>`);
+  }
+  for (const item of (episode.voiceTimingWarnings || []).slice(0, 4)) {
+    rows.push(`<p>⚠ ${escapeHtml(item)}</p>`);
+  }
+  return `<div class="voice-plan-box voice-qc">${rows.join("")}</div>`;
+}
+
+/** 配音是后台任务（CPU 上 ~半分钟一句），这里只负责把进度轮出来。 */
+async function waitVoiceJob(episodeId, onTick) {
+  const started = Date.now();
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    let status;
+    try {
+      status = await api(`/api/episodes/${encodeURIComponent(episodeId)}/voice/status`);
+    } catch (error) {
+      return { status: "failed", error: error.message };
+    }
+    onTick?.(status);
+    if (status.status !== "running") return status;
+    if (Date.now() - started > 45 * 60 * 1000) return { ...status, status: "timeout" };
   }
 }
 
@@ -7922,6 +8278,13 @@ async function openFilmVoice() {
   const body = `
     <div class="voice-editor">
       <p class="field-hint">每个角色一张声音卡：参考音频放在 vault 下，引擎按角色选。GPT-SoVITS 需要参考音频的转写；IndexTTS / CosyVoice 走零样本。</p>
+      <label class="voice-mode-toggle"><span>合成音频</span>
+        <select id="voice-tts-mode">
+          <option value="native"${(episode.settings?.audioMode || "native") === "native" ? " selected" : ""}>保留视频原声</option>
+          <option value="tts_post"${episode.settings?.audioMode === "tts_post" ? " selected" : ""}>整条替换为配音</option>
+          <option value="tts_post_keep_bed"${episode.settings?.audioMode === "tts_post_keep_bed" ? " selected" : ""}>保留环境声，只换对白</option>
+        </select>
+      </label>
       ${cast.length ? cast.map((member) => {
         const id = member.characterId || member.name;
         const card = cards[id] || {};
@@ -7941,13 +8304,19 @@ async function openFilmVoice() {
         ${(summary?.warnings || []).slice(0, 4).map((item) => `<p>⚠ ${escapeHtml(item)}</p>`).join("")}
       </div>
       ${(episode.voicePlan?.lines || []).length ? `<div class="voice-lines">
-        <div class="voice-lines-head">表演层 <span>气口 / 抢话 / 表演提示；保存后重新合成即可生效</span></div>
+        <div class="voice-lines-head">逐句配音 <span>状态 / 实测时长 · 试听 · 气口、抢话与表演提示</span></div>
         ${(episode.voicePlan.lines || []).map((line) => {
           const perf = line.performance || {};
           const takes = Array.isArray(line.takes) ? line.takes : [];
+          const seconds = Number(line.fitDuration || line.duration || 0);
+          const stateLabel = line.status === "ready"
+            ? `${seconds ? seconds.toFixed(1) : "?"}s${line.fitRate ? ` · ×${Number(line.fitRate).toFixed(2)}` : ""}`
+            : (line.status || "draft");
           return `<div class="voice-line" data-voice-line-id="${escapeAttr(line.id || "")}">
             <strong>${escapeHtml(line.speaker || "")}</strong>
             <span class="voice-line-text" title="${escapeAttr(line.text || "")}">${escapeHtml(line.text || "")}</span>
+            <span class="voice-line-state${line.status === "ready" ? " is-ready" : ""}" title="${escapeAttr(line.error || "")}">${escapeHtml(stateLabel)}</span>
+            ${line.status === "ready" ? `<button type="button" class="text-link" data-voice-play="${escapeAttr(line.id || "")}">试听</button>` : ""}
             <label>前停<input type="number" min="0" max="1.5" step="0.05" data-voice-pause-before value="${escapeAttr(line.pauseBefore ?? 0.15)}"></label>
             <label>后停<input type="number" min="0" max="1.5" step="0.05" data-voice-pause-after value="${escapeAttr(line.pauseAfter ?? 0.15)}"></label>
             <label>抢话<input type="number" min="0" max="1" step="0.05" data-voice-overlap value="${escapeAttr(line.overlap ?? 0)}"></label>
@@ -7959,7 +8328,8 @@ async function openFilmVoice() {
           </div>`;
         }).join("")}
       </div>` : ""}
-      <p class="field-hint">合成只影响声音；成片合成时选 <code>tts_post</code> 才会用这套配音替换视频原声。已生成的视频不需要重做，但口型需要后期对齐。</p>
+      ${voiceQcBlock(episode)}
+      <p class="field-hint">合成只影响声音；成片合成时选 <code>tts_post</code> 才会用这套配音替换视频原声。已生成的视频不需要重做：超长的句子会先按 ≤1.18× 变速塞进镜头，塞不进会标红并建议重生成这一镜。</p>
     </div>`;
   openModal({
     kicker: "VOICE / 配音",
@@ -7969,9 +8339,11 @@ async function openFilmVoice() {
     wide: true,
     footer: `<span class="foot-note">参考音频只读本地 vault 文件；不会上传到云端（除非引擎 worker 自己调用 API）</span><div class="modal-foot-actions">
       <button type="button" class="button button-ghost" data-modal-close="1">关闭</button>
+      <button type="button" class="button button-outline" id="voice-stems-btn" title="把每镜原声拆成人声/音效/音乐，保留环境声时用">分轨</button>
+      <button type="button" class="button button-outline" id="voice-fit-btn">时长适配</button>
       <button type="button" class="button button-outline" id="voice-performance-btn">保存表演</button>
       <button type="button" class="button button-outline" id="voice-plan-btn">生成计划</button>
-      <button type="button" class="button button-accent" id="voice-synth-btn">合成全部</button>
+      <button type="button" class="button button-accent" id="voice-synth-btn">开始配音</button>
     </div>`,
     onMount: (layer) => {
       const saveCards = async () => {
@@ -7989,6 +8361,50 @@ async function openFilmVoice() {
           });
         }
       };
+      $("#voice-tts-mode", layer)?.addEventListener("change", async (event) => {
+        const value = event.target.value;
+        try {
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/mode`, {
+            method: "POST",
+            body: { mode: value },
+          });
+          state.film.episode = data.episode;
+          const labels = {
+            native: "合成时保留视频原声。",
+            tts_post: "合成时用配音整条替换原声。",
+            tts_post_keep_bed: "合成时保留环境声与音乐，只替换对白。",
+          };
+          toast(labels[value] || "已更新。", "success", 4000);
+        } catch (error) {
+          toast(error.message, "error", 5000);
+        }
+      });
+      $("#voice-stems-btn", layer)?.addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        button.textContent = "分轨中…";
+        try {
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/stems`, {
+            method: "POST",
+            body: {},
+          });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          const failed = (data.failed || []).length;
+          toast(
+            failed
+              ? `分轨完成 ${data.separated} 镜，${failed} 镜失败（${String((data.failed || [])[0] || "").slice(0, 60)}）`
+              : `分轨完成：${data.separated} 镜，跳过 ${data.skipped} 镜。`,
+            failed ? "error" : "success",
+            7000,
+          );
+        } catch (error) {
+          button.disabled = false;
+          button.textContent = "分轨";
+          toast(error.message, "error", 8000);
+        }
+      });
       $("#voice-performance-btn", layer)?.addEventListener("click", async (event) => {
         const button = event.currentTarget;
         try {
@@ -8031,22 +8447,67 @@ async function openFilmVoice() {
         try {
           await saveCards();
           button.disabled = true;
-          button.textContent = "合成中…";
+          button.textContent = "准备中…";
           const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/synthesize`, {
             method: "POST",
             body: { onlyMissing: true },
           });
-          state.film.episode = data.episode;
+          const job = data.job || {};
+          button.textContent = `配音中 0/${job.total || "?"}`;
+          const status = await waitVoiceJob(episode.id, (tick) => {
+            button.textContent = `配音中 ${tick.done || 0}/${tick.total || job.total || "?"}`;
+          });
+          const refreshed = await api(`/api/episodes/${encodeURIComponent(episode.id)}`);
+          state.film.episode = refreshed.episode;
           closeModal();
           renderFilm();
-          const voice = data.episode.voiceSummary;
-          toast(voice ? `配音完成：${voice.ready}/${voice.count} 句。` : "配音任务已结束。", "success", 6000);
+          if (status.status === "done") {
+            const summary = status.plan || state.film.episode.voiceSummary;
+            toast(summary ? `配音完成：${summary.ready}/${summary.count} 句。` : "配音完成。", "success", 6000);
+          } else if (status.status === "timeout") {
+            toast("配音还在跑（超过 45 分钟没收到进度，可能在加载模型）；稍后打开配音面板看结果。", "info", 8000);
+          } else {
+            toast(`配音失败：${status.error || "未知原因"}`, "error", 8000);
+          }
         } catch (error) {
           button.disabled = false;
-          button.textContent = "合成全部";
+          button.textContent = "开始配音";
           toast(error.message, "error", 8000);
         }
       });
+      $("#voice-fit-btn", layer)?.addEventListener("click", async (event) => {
+        const button = event.currentTarget;
+        try {
+          button.disabled = true;
+          button.textContent = "适配中…";
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/fit`, {
+            method: "POST",
+            body: {},
+          });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          const overflow = (data.fit?.overflow || []).length;
+          toast(overflow ? `时长适配完成：${overflow} 个镜头仍放不下，需要拆句或重生成。` : "时长适配完成，全部对上了。", overflow ? "error" : "success", 7000);
+        } catch (error) {
+          button.disabled = false;
+          button.textContent = "时长适配";
+          toast(error.message, "error", 6000);
+        }
+      });
+      let player = null;
+      for (const play of $$("[data-voice-play]", layer)) {
+        play.addEventListener("click", () => {
+          const url = `/api/episodes/${encodeURIComponent(episode.id)}/voice/audio?line=${encodeURIComponent(play.dataset.voicePlay || "")}`;
+          try {
+            if (player) player.pause();
+            player = new Audio(url);
+            player.play().catch(() => toast("这一句还播不了（文件可能还没落盘）。", "error", 4000));
+          } catch {
+            toast("浏览器不支持音频播放。", "error", 4000);
+          }
+        });
+      }
       for (const button of $$("[data-voice-save]", layer)) {
         button.addEventListener("click", async () => {
           const row = button.closest("[data-voice-id]");
@@ -8341,6 +8802,31 @@ async function updateFilmStyle(styleKey) {
   }
 }
 
+async function updateFilmDirectorStyle(directorStyle) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+      method: "PUT",
+      body: { directorStyle: directorStyle || "" },
+    });
+    state.film.episode = data.episode;
+    renderFilm();
+    if (directorStyle) {
+      toast(
+        `导演风格已切换为「${directorStyleLabel(directorStyle)}」。导演计划/拆镜头只注入核心风格一句；机型、滤镜、调色和后缀只在关键帧/视频阶段拼接。已生成的导演计划仍是旧风格，点那一拍的「重做」后生效。`,
+        "info",
+        9000,
+      );
+    } else {
+      toast("已取消导演风格覆盖，导演计划回到画风预设的统一视觉。", "info", 6000);
+    }
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    renderFilm();
+  }
+}
+
 async function updateFilmGag(enabled) {
   const episode = state.film.episode;
   if (!episode) return;
@@ -8377,6 +8863,7 @@ async function analyzeFilmChapter() {
   }
   if (state.film.busy) return;
   const title = $("#film-title").value.trim();
+  const novelTitle = ($("#film-novel")?.value || "").trim();
   const chapter = $("#film-chapter").value.trim();
   const targetSeconds = Number($("#film-target").value);
   const duration = Number($("#film-duration").value);
@@ -8407,7 +8894,7 @@ async function analyzeFilmChapter() {
   status.textContent = "正在调用文本模型。它只生成分镜与人物，不会生成图片或视频。";
   status.classList.remove("is-error");
   try {
-    const body = { title, chapter, targetSeconds, duration, ratio, style, styleKey, toneKey, notes, generateAudio, gagEnabled };
+    const body = { title, novelTitle, chapter, targetSeconds, duration, ratio, style, styleKey, toneKey, notes, generateAudio, gagEnabled };
     if (state.film.chapters.length > 1 && state.film.chapterText === chapter) {
       // 多章导入：让服务端保留章界，规划节拍时不跨章合并。
       body.chapters = state.film.chapters;
@@ -8444,12 +8931,51 @@ async function viewFilmChapter(episodeId) {
   if (!targetId) return;
   try {
     const data = await api(`/api/episodes/${encodeURIComponent(targetId)}/chapter`);
+    const chapterText = String(data.chapter || "");
     openModal({
       kicker: "CHAPTER / SAVED SOURCE",
       title: `已保存章节 · ${targetId.toUpperCase()}`,
-      lede: "章节全文已写入 vault/chapters，后续重做节拍不需要再次拖入原文。",
-      body: `<pre class="chapter-preview">${escapeHtml(data.chapter || "这个项目还没有保存章节原文。")}</pre>`,
+      lede: "整章原文。这里是可编辑框：可以直接拖选、Ctrl+A 全选、Ctrl+C 复制，不受页面样式影响。",
+      // 用 readonly textarea 而不是 <pre>：textarea 的选中/复制是浏览器原生行为，
+      // 任何全局样式或事件都改不掉它，这是「像常见文本那样」唯一的稳妥做法。
+      body: `<textarea class="chapter-preview-text" id="modal-chapter-text" readonly spellcheck="false" wrap="soft">${escapeHtml(chapterText || "这个项目还没有保存章节原文。")}</textarea>`,
+      footer: `<span class="foot-note">${chapterText ? `${chapterText.length.toLocaleString("zh-CN")} 字 · 已全选，可直接 Ctrl+C` : "没有原文"}</span>
+        <div class="modal-foot-actions">
+          <button type="button" class="button button-ghost" data-modal-close="1">关闭</button>
+          <button type="button" class="button button-ghost" id="modal-open-plain"${chapterText ? "" : " disabled"}>纯文本页 ↗</button>
+          <button type="button" class="button button-accent" id="modal-copy-chapter"${chapterText ? "" : " disabled"}>全选并复制</button>
+        </div>`,
       wide: true,
+      onMount: (layer) => {
+        const area = layer.querySelector("#modal-chapter-text");
+        if (area) {
+          area.focus();
+          area.setSelectionRange(0, area.value.length);
+        }
+        // 最后一道保险：把正文塞进一个新标签页的纯文本文档里（浏览器原生文本页），
+        // 在那里 Ctrl+A / Ctrl+C / 右键复制一定是好的，跟本页的样式和脚本完全无关。
+        layer.querySelector("#modal-open-plain")?.addEventListener("click", (event) => {
+          event.preventDefault();
+          if (!chapterText) return;
+          const url = URL.createObjectURL(new Blob([chapterText], { type: "text/plain;charset=utf-8" }));
+          const opened = window.open(url, "_blank");
+          if (!opened) toast("浏览器拦了新标签页，请允许弹窗后重试。", "error", 5000);
+          window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        });
+        layer.querySelector("#modal-copy-chapter")?.addEventListener("click", async (event) => {
+          event.preventDefault();
+          if (area) {
+            area.focus();
+            area.setSelectionRange(0, area.value.length);
+          }
+          try {
+            await copyText(chapterText);
+            toast(`已复制整章 ${chapterText.length.toLocaleString("zh-CN")} 字。`, "success", 4000);
+          } catch {
+            toast("浏览器拦了剪贴板：正文已全选，按 Ctrl+C 即可。", "info", 6000);
+          }
+        });
+      },
     });
   } catch (error) {
     toast(error.message, "error", 5000);
@@ -9028,7 +9554,42 @@ function openKeyframeModal(sceneId) {
   const renderRoot = (layer) => {
     const root = $("#keyframe-root", layer);
     if (!root) return;
-    const candidates = scene.keyframeCandidates || [];
+    const firstCandidates = scene.keyframeCandidates || [];
+    const lastCandidates = scene.lastFrameCandidates || [];
+    const ordered = (episode.scenes || []).filter((item) => !item.trashed)
+      .slice().sort((a, b) => Number(a.index || 0) - Number(b.index || 0));
+    const position = ordered.findIndex((item) => item.id === scene.id);
+    const prevScene = position > 0 ? ordered[position - 1] : null;
+    const prevLastId = prevScene?.lastFrameImageId || "";
+    const imageUrlFor = (imageId) => {
+      if (!imageId) return "";
+      const pool = [].concat(
+        scene.keyframeCandidates || [],
+        scene.lastFrameCandidates || [],
+        (scene.keyframes || []).map((kf) => ({ imageId: kf.imageId, imageUrl: kf.imageUrl, thumbUrl: kf.thumbUrl })),
+        (state.images || []).map((img) => ({ imageId: img.id, imageUrl: img.imageUrl, thumbUrl: img.thumbUrl })),
+      );
+      const hit = pool.find((item) => item && String(item.imageId || item.id) === String(imageId));
+      return hit ? (hit.thumbUrl || hit.imageUrl || "") : "";
+    };
+    const lockedThumb = (imageId, label) => {
+      const url = imageUrlFor(imageId);
+      const caption = imageId ? `已锁定 ${escapeHtml(String(imageId))}` : `未锁定${label}`;
+      return `<span class="keyframe-locked">${url ? `<img src="${escapeAttr(url)}" alt="${escapeAttr(label)}已锁定">` : `<span class="kf-empty">无图</span>`}<small>${caption}</small></span>`;
+    };
+    const frameMode = scene.frameMode || null;
+    const frameModeHint = (() => {
+      if (!frameMode) return "";
+      if (frameMode.mode === "cross_scale") return `⚠ ${frameMode.label}：${frameMode.hint || "首尾帧一起送视频容易中途变形"}`;
+      if (!scene.firstFrameImageId) return `⚠ 还没有首帧：现在出尾帧会各自成图，视频中途会变形。先锁首帧，再回来出尾帧。`;
+      return `${frameMode.label}：尾帧会以首帧为底图派生（只改动作/位移），不会重新构图。`;
+    })();
+    const sourceLabel = (source) => source === "prev_last"
+      ? ` · 取自上一镜${scene.firstFrameFromSceneId ? `（${scene.firstFrameFromSceneId}）` : ""}尾帧`
+      : source === "generated_from_prev" ? " · 按上一镜续画" : "";
+    const grid = (list, role, selectedId) => list.length
+      ? `<div class="keyframe-grid">${list.map((candidate) => `<article class="keyframe-card${selectedId === candidate.imageId ? " is-selected" : ""}"><img src="${escapeAttr(candidate.thumbUrl || candidate.imageUrl || "")}" alt="${role === "last" ? "尾帧候选" : "首帧候选"}" loading="lazy"><div class="keyframe-meta"><span>SCORE ${Math.round(Number(candidate.score || 0) * 100)}%</span><small>${escapeHtml(candidate.scoreNote || "")}</small>${role === "last" && candidate.similarity != null ? `<small>与首帧 ${Math.round(Number(candidate.similarity) * 100)}%</small>` : ""}</div><div class="keyframe-actions"><button type="button" class="text-link" data-keyframe-set="${escapeAttr(candidate.imageId)}" data-keyframe-role="${role}">${role === "last" ? "设为尾帧" : "设为首帧"}</button><button type="button" class="text-link" data-frame-candidate-delete="${escapeAttr(candidate.imageId)}" data-frame-candidate-role="${role}">删除</button></div></article>`).join("")}</div>`
+      : `<div class="film-empty"><span class="empty-glyph">▣</span><h3>还没有${role === "last" ? "尾帧" : "首帧"}候选</h3><p>点上面的「生成${role === "last" ? "尾帧" : "首帧"}候选」；每张消耗一次 Seedream 额度。</p></div>`;
     const chain = (scene.keyframes || []).slice().sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
     const roleLabel = (role) => (role === "first" ? "首帧" : role === "last" ? "尾帧" : "事件");
     const chainBlock = `
@@ -9068,11 +9629,23 @@ function openKeyframeModal(sceneId) {
     root.innerHTML = `
       <div class="keyframe-toolbar">
         <div><span class="mini-label">SCENE ${escapeHtml(String(scene.id || ""))}</span><b>${escapeHtml(scene.title || "")}</b><small>首帧 ${escapeHtml(scene.firstFrameImageId || "未锁定")} · 尾帧 ${escapeHtml(scene.lastFrameImageId || "未锁定")}</small></div>
-        <div class="keyframe-actions"><label>候选数 <select id="keyframe-count"><option value="1">1</option><option value="2" selected>2</option><option value="4">4</option></select></label><button type="button" class="button button-accent" id="keyframe-generate">生成候选</button></div>
+        <div class="keyframe-actions"><label>候选数 <select id="keyframe-count"><option value="1">1</option><option value="2" selected>2</option><option value="4">4</option></select></label><button type="button" class="button" id="keyframe-generate-first">生成首帧候选</button><button type="button" class="button button-accent" id="keyframe-generate-last">生成尾帧候选</button></div>
       </div>
       ${chainBlock}
-      <p class="field-hint">每张候选都会进入图片库；评分只做色板接近度，不是人脸相似度。生成后点「设为首帧」，下一镜视频会从这张图开始；不锁姿势，动作按镜头描述推进。</p>
-      ${candidates.length ? `<div class="keyframe-grid">${candidates.map((candidate) => `<article class="keyframe-card${scene.keyframeImageId === candidate.imageId ? " is-selected" : ""}"><img src="${escapeAttr(candidate.thumbUrl || candidate.imageUrl || "")}" alt="关键帧候选" loading="lazy"><div class="keyframe-meta"><span>SCORE ${Math.round(Number(candidate.score || 0) * 100)}%</span><small>${escapeHtml(candidate.scoreNote || "")}</small></div><div class="keyframe-actions"><button type="button" class="text-link" data-keyframe-set="${escapeAttr(candidate.imageId)}" data-keyframe-role="first">设为首帧</button><button type="button" class="text-link" data-keyframe-set="${escapeAttr(candidate.imageId)}" data-keyframe-role="last">尾帧</button></div></article>`).join("")}</div>` : `<div class="film-empty"><span class="empty-glyph">▣</span><h3>还没有关键帧候选</h3><p>先点「生成候选」；每张消耗一次 Seedream 额度。</p></div>`}`;
+      <div class="keyframe-frame-block">
+        <div class="keyframe-toolbar"><div><span class="mini-label">FIRST FRAME / 首帧 · 起幅</span><small>画这一镜开始的一瞬（entryState）；大远景/航拍不把人物放大成特写</small></div>${lockedThumb(scene.firstFrameImageId, "首帧")}${escapeHtml(sourceLabel(scene.firstFrameSource || scene.firstFrameKind === "chain" ? (scene.firstFrameSource || "prev_last") : ""))}</small></div>
+        <div class="keyframe-actions"><button type="button" class="text-link" id="keyframe-clear-first">清空首帧候选</button><button type="button" class="text-link" id="keyframe-unlock-first">取消首帧锁定</button><button type="button" class="button button-ghost" id="keyframe-link-prev"${prevLastId ? "" : " disabled"} title="${escapeAttr(prevScene ? `上一镜 ${prevScene.id} 的尾帧` : "这是第一镜，前面没有上一镜")}">用上一镜尾帧作首帧${prevScene ? `（${prevScene.id}）` : ""}</button><button type="button" class="button button-ghost" id="keyframe-gen-first-prev"${prevLastId ? "" : " disabled"} title="把上一镜尾帧当参考图续画一张新的首帧（会消耗一次 Seedream 额度）">按上一镜续画首帧</button><small>${prevLastId ? "上一镜尾帧已就绪：直接沿用=0 成本、切点严丝合缝；续画=保留构图但重新出一张图" : "上一镜还没有尾帧，先去出尾帧"}</small></div>
+        ${grid(firstCandidates, "first", scene.keyframeImageId)}
+        <details><summary class="text-link">首帧提示词</summary><p class="field-hint">${escapeHtml(scene.keyframePrompt || "还没有生成过首帧提示词")}</p></details>
+      </div>
+      <div class="keyframe-frame-block">
+        <div class="keyframe-toolbar"><div><span class="mini-label">LAST FRAME / 尾帧 · 落幅</span><small>画这一镜结束的一瞬（exitState）：动作已经完成、人物停在落幅位置</small></div>${lockedThumb(scene.lastFrameImageId, "尾帧")}${scene.needsLastFrame ? `<span class="mini-tag">这一镜起落幅跨度大，建议出尾帧</span>` : ""}</div>
+        ${frameModeHint ? `<p class="field-hint">${escapeHtml(frameModeHint)}</p>` : ""}
+        ${grid(lastCandidates, "last", scene.lastFrameImageId)}
+        <div class="keyframe-actions"><button type="button" class="text-link" id="keyframe-check-consistency">检查首尾帧一致性</button><button type="button" class="text-link" id="keyframe-clear-last">清空尾帧候选</button><button type="button" class="text-link" id="keyframe-unlock-last">取消尾帧锁定</button></div>
+        <details><summary class="text-link">尾帧提示词</summary><p class="field-hint">${escapeHtml(scene.lastFramePrompt || "还没有生成过尾帧提示词")}</p></details>
+      </div>
+      <p class="field-hint">首帧和尾帧分开出图、分开提示词：首帧按起幅画空间与人物位置，尾帧按落幅画动作完成后的静止状态。视频生成时首帧+尾帧一起送进 Seedance，中间的运动交给模型。</p>`;
   };
   openModal({
     kicker: "KEYFRAMES / P4",
@@ -9172,21 +9745,105 @@ function openKeyframeModal(sceneId) {
           }
           return;
         }
-        if (event.target.closest("#keyframe-generate")) {
-          const count = Number($("#keyframe-count", layer)?.value || 2);
-          const button = $("#keyframe-generate", layer);
+        if (event.target.closest("#keyframe-link-prev")) {
+          try {
+            const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/first-frame/from-prev-last`, { method: "POST", body: {} });
+            state.film.episode = data.episode;
+            scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+            renderFilm();
+            renderRoot(layer);
+            toast("已沿用上一镜尾帧作首帧（没有出图费用）。", "success", 4500);
+          } catch (error) {
+            toast(error.message, "error", 6000);
+          }
+          return;
+        }
+        if (event.target.closest("#keyframe-gen-first-prev")) {
+          const button = event.target.closest("#keyframe-gen-first-prev");
+          const count = Number($("#keyframe-count", layer)?.value || 1);
           button.disabled = true;
           button.textContent = "生成中…";
           try {
             const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/keyframes/generate`, {
               method: "POST",
-              body: { sceneIds: [scene.id], count, size: episode.ratio === "9:16" ? "1152x2048" : "2048x1152" },
+              body: { sceneIds: [scene.id], count, role: "first", usePrevLast: true, size: episode.ratio === "9:16" ? "1152x2048" : "2048x1152" },
             });
             state.film.episode = data.episode;
             scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
             renderFilm();
             renderRoot(layer);
-            toast(`已生成 ${data.generated || 0} 张候选。`, "success", 5000);
+            toast(`已按上一镜续画 ${data.generated || 0} 张首帧候选。`, "success", 5000);
+          } catch (error) {
+            toast(error.message, "error", 7000);
+            button.disabled = false;
+          }
+          return;
+        }
+        const deleteCandidate = event.target.closest("[data-frame-candidate-delete]");
+        if (deleteCandidate) {
+          try {
+            const role = deleteCandidate.dataset.frameCandidateRole || "first";
+            const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/frame-candidates/${role}/${encodeURIComponent(deleteCandidate.dataset.frameCandidateDelete)}`, { method: "DELETE" });
+            state.film.episode = data.episode;
+            scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+            renderFilm();
+            renderRoot(layer);
+            toast("已删除这张候选。", "success", 3000);
+          } catch (error) {
+            toast(error.message, "error", 6000);
+          }
+          return;
+        }
+        if (event.target.closest("#keyframe-check-consistency")) {
+          try {
+            const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/frame-consistency`);
+            const percent = Math.round(Number(data.score || 0) * 100);
+            toast(`首尾帧 ${percent}%（${data.verdict || "?"}）：${data.note || ""}`, percent >= 82 ? "success" : "info", 9000);
+          } catch (error) {
+            toast(error.message, "error", 6000);
+          }
+          return;
+        }
+        const clearFirst = event.target.closest("#keyframe-clear-first");
+        const clearLast = event.target.closest("#keyframe-clear-last");
+        const unlockFirst = event.target.closest("#keyframe-unlock-first");
+        const unlockLast = event.target.closest("#keyframe-unlock-last");
+        if (clearFirst || clearLast || unlockFirst || unlockLast) {
+          const role = (clearLast || unlockLast) ? "last" : "first";
+          const lockOnly = Boolean(unlockFirst || unlockLast);
+          try {
+            const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/frame-candidates/clear`, {
+              method: "POST",
+              body: { role, lockOnly },
+            });
+            state.film.episode = data.episode;
+            scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+            renderFilm();
+            renderRoot(layer);
+            toast(lockOnly ? "已取消锁定（候选保留）。" : "候选已清空，可以重新生成。", "success", 3500);
+          } catch (error) {
+            toast(error.message, "error", 6000);
+          }
+          return;
+        }
+        const genFirst = event.target.closest("#keyframe-generate-first");
+        const genLast = event.target.closest("#keyframe-generate-last");
+        if (genFirst || genLast) {
+          const role = genLast ? "last" : "first";
+          const count = Number($("#keyframe-count", layer)?.value || 2);
+          const button = genFirst || genLast;
+          button.disabled = true;
+          button.textContent = "生成中…";
+          try {
+            const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/keyframes/generate`, {
+              method: "POST",
+              body: { sceneIds: [scene.id], count, role, size: episode.ratio === "9:16" ? "1152x2048" : "2048x1152" },
+            });
+            state.film.episode = data.episode;
+            scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+            renderFilm();
+            renderRoot(layer);
+            toast(`已生成 ${data.generated || 0} 张${role === "last" ? "尾帧" : "首帧"}候选。`, "success", 5000);
             const alerts = Array.isArray(data.alerts) ? data.alerts : [];
             if (alerts.length) {
               const alert = alerts[alerts.length - 1];
@@ -9238,7 +9895,7 @@ function openFilmShotInspector(sceneId) {
       <label><span>标题</span><input id="shot-edit-title" maxlength="40" value="${escapeAttr(scene.title || "")}"></label>
       <div class="shot-editor-grid">
         <label><span>FUNCTION / 功能</span><select id="shot-edit-function">${functionOptions}</select></label>
-        <label><span>DURATION / 时长</span><select id="shot-edit-duration"><option value="5"${Number(scene.duration) !== 10 ? " selected" : ""}>5 秒</option><option value="10"${Number(scene.duration) === 10 ? " selected" : ""}>10 秒</option></select></label>
+        <label><span>DURATION / 时长 <small>秒 · 4–15</small></span><input id="shot-edit-duration" type="number" min="4" max="15" step="1" value="${Number(scene.duration) || 5}"></label>
         <label><span>SHOT SIZE / 景别</span><input id="shot-edit-size" maxlength="40" value="${escapeAttr(scene.shotSize || "")}" placeholder="远景 / 中景 / 特写"></label>
         <label><span>ACTION KEY / 动作归属</span><input id="shot-edit-action-key" maxlength="60" value="${escapeAttr(scene.actionKey || "")}" placeholder="establish_sect_gate"></label>
       </div>
@@ -9257,6 +9914,7 @@ function openFilmShotInspector(sceneId) {
       <label><span>READABLE TEXT / 画面文字 <small>逗号分隔，最多 2 个</small></span><input id="shot-edit-readable" value="${escapeAttr((scene.readableText || []).join("，"))}" placeholder="逍遥"></label>
       <label><span>DIALOGUE / 对白 <small>每行：角色（语气）：台词</small></span><textarea id="shot-edit-dialogue" rows="4">${escapeHtml(dialogueText)}</textarea></label>
       <label><span>VIDEO PROMPT / 送进 Seedance 的提示词</span><textarea id="shot-edit-video-prompt" rows="7">${escapeHtml(scene.videoPrompt || scene.prompt || "")}</textarea></label>
+      ${scene.durationReason ? `<div class="shot-inspector-section"><span>TIMING / 时长依据</span><p>${escapeHtml(scene.durationReason)}</p>${scene.timing?.driver ? `<p>主导：${escapeHtml(scene.timing.driver === "speech" ? "台词语速" : scene.timing.driver === "move" ? "运镜跨度" : scene.timing.driver === "action" ? "动作段数" : "特写/读图")}</p>` : ""}${scene.needsLastFrame ? "<p>起幅落幅差得远：生成时要首帧（起幅）+ 尾帧（落幅）才稳。</p>" : ""}</div>` : ""}
       ${beat?.director ? `<div class="shot-inspector-section"><span>DIRECTOR COVERAGE / 导演计划</span><p>${escapeHtml(beat.director.purpose || "")} · ${escapeHtml(beat.director.audienceTakeaway || "")}</p><p>路径：${(beat.director.revealOrder || []).map((item) => escapeHtml(item)).join(" → ")}</p></div>` : ""}
     </div>`,
     wide: true,
@@ -9281,7 +9939,7 @@ function openFilmShotInspector(sceneId) {
             id: scene.id,
             title: $("#shot-edit-title", layer).value.trim(),
             function: $("#shot-edit-function", layer).value,
-            duration: Number($("#shot-edit-duration", layer).value) || 5,
+            duration: Math.min(15, Math.max(4, Number($("#shot-edit-duration", layer).value) || 5)),
             shotSize: $("#shot-edit-size", layer).value.trim(),
             actionKey: $("#shot-edit-action-key", layer).value.trim(),
             camera: $("#shot-edit-camera", layer).value.trim(),
@@ -9563,6 +10221,104 @@ async function directFilmBeats() {
     toast("导演计划完成。先检查第一镜和 mustNotDo，再按 coverage 拆镜头。", "success", 6000);
   } catch (error) {
     toast(error.message, "error", 7500);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+/** 叙述分诊：把每一拍的原文句子分到 画面 / 台词 / 画面文字 / 旁白 / 可删。 */
+async function triageFilmBeats() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  if (!filmTextReady()) {
+    const provider = state.settings?.textProvider === "ark" ? "火山方舟文本模型" : "DeepSeek API";
+    openSettings({ hint: `叙述分诊需要先配置 ${provider} 的 Key。` });
+    return;
+  }
+  const beats = (episode.beats || []).filter(
+    (beat) => !(beat.narration && (beat.narration.lines || []).length)
+  );
+  if (!beats.length) {
+    toast("所有节拍都做过叙述分诊。", "info");
+    return;
+  }
+  const confirmed = await confirmDialog({
+    kicker: "NARRATION / TRIAGE",
+    title: "先分诊，再决定谁来说、谁来拍",
+    message: `将逐拍判断 ${beats.length} 个节拍里的原文句子该用哪种载体：画面、角色台词、画面内文字、旁白（每拍最多一句）、还是直接删。结果会写进节拍，生成导演计划和拆镜头时自动当硬约束。只调用文本模型，不出图。继续？`,
+    confirmLabel: "开始分诊",
+  });
+  if (!confirmed) return;
+  state.film.busy = true;
+  state.film.busyLabel = "正在分诊原文句子…";
+  renderFilm();
+  try {
+    for (const beat of beats) {
+      state.film.busyLabel = `正在分诊 B.${pad(beat.index, 2)}「${beat.title || "节拍"}」…`;
+      renderFilm();
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/beats/${beat.index}/triage`, {
+        method: "POST",
+        body: {},
+      });
+      state.film.episode = data.episode;
+      renderFilm();
+    }
+    await loadFilmEpisodes();
+    renderFilm();
+    const voiceover = (state.film.episode?.beats || []).reduce(
+      (total, beat) => total + (Number(beat.narration?.counts?.voiceover) || 0),
+      0
+    );
+    toast(
+      voiceover
+        ? `叙述分诊完成：全片标记了 ${voiceover} 句旁白。建议压到每拍最多一句、20 字以内。`
+        : "叙述分诊完成：没有句子需要旁白，全部走画面/台词/画面文字。",
+      voiceover > 2 ? "error" : "success",
+      7000
+    );
+  } catch (error) {
+    toast(error.message, "error", 7500);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+/** 只重做一拍的叙述分诊。 */
+async function retriageFilmBeat(beatIndex) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  if (!filmTextReady()) {
+    const provider = state.settings?.textProvider === "ark" ? "火山方舟文本模型" : "DeepSeek API";
+    openSettings({ hint: `叙述分诊需要先配置 ${provider} 的 Key。` });
+    return;
+  }
+  const beat = (episode.beats || []).find((item) => Number(item.index) === Number(beatIndex));
+  if (!beat) return;
+  const confirmed = await confirmDialog({
+    kicker: "NARRATION / ONE BEAT",
+    title: `重做 B.${pad(beat.index, 2)} 的叙述分诊`,
+    message: "会用这一拍的原文重新判断每句话该用画面、角色台词、画面内文字、旁白还是删掉。已经拆出的镜头和导演计划不会变，但之后的生成会按新分诊走。继续？",
+    confirmLabel: "重做这一拍",
+  });
+  if (!confirmed) return;
+  state.film.busy = true;
+  state.film.busyLabel = `正在分诊 B.${pad(beat.index, 2)}「${beat.title || "节拍"}」…`;
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/beats/${beat.index}/triage`, {
+      method: "POST",
+      body: { force: true },
+    });
+    state.film.episode = data.episode;
+    await loadFilmEpisodes();
+    renderFilm();
+    toast(`B.${pad(beat.index, 2)} 的叙述分诊已重做。`, "success", 5000);
+  } catch (error) {
+    toast(error.message, "error", 7000);
   } finally {
     state.film.busy = false;
     state.film.busyLabel = "";
@@ -9896,7 +10652,7 @@ async function scriptifyFilmScenes() {
   const confirmed = await confirmDialog({
     kicker: "SCREENPLAY / LLM",
     title: "用语言模型做剧本化",
-    message: `将把 ${scenes.length} 场分镜改写成"剧本 + 视频提示词"两层：剧本含动作与台词，视频提示词只保留可见镜头。这一步只调用文本模型，不会生成或替换已有视频；原分镜提示词会保留。继续？`,
+    message: `将把 ${scenes.length} 场分镜改写成"剧本 + 视频提示词"两层，按节拍分批调用（几个镜头一批，通常十几秒一批，失败只影响那一批）。这一步只调用文本模型，不会生成或替换已有视频；原分镜提示词会保留。继续？`,
     confirmLabel: "开始剧本化",
   });
   if (!confirmed) return;
@@ -9914,7 +10670,20 @@ async function scriptifyFilmScenes() {
     state.film.dirty = false;
     await loadFilmEpisodes();
     renderFilm();
-    toast("剧本化完成：每场已生成剧本与视频提示词。", "success", 5500);
+    const wanted = new Set(scenes.map((scene) => scene.id));
+    const scripted = (data.episode.scenes || []).filter((scene) => wanted.has(scene.id) && scene.script).length;
+    const report = data.episode.scriptifyReport || null;
+    if (scripted < wanted.size) {
+      toast(`剧本化部分完成：${scripted}/${wanted.size} 场。按节拍分批调用，失败的那批再点一次就会补上。`, "error", 9000);
+    } else if (report && report.narrationHits) {
+      toast(`剧本化完成：${scripted} 场；检测到 ${report.narrationHits} 处旁白段，建议改成画面或画面文字。`, "error", 9000);
+    } else if (report && report.narrationLines) {
+      toast(`剧本化完成：${scripted} 场，其中 ${report.narrationLines} 场带旁白（会进字幕/后期配音），建议再压一压。`, "info", 8000);
+    } else if (report && report.noDialogue) {
+      toast(`剧本化完成：${scripted} 场，其中 ${report.noDialogue} 场没有台词（${Math.round((report.noDialogueRatio || 0) * 100)}%）；确认是靠画面讲故事再进下一步。`, "info", 8000);
+    } else {
+      toast(`剧本化完成：${scripted} 场都已生成剧本与视频提示词。`, "success", 5500);
+    }
   } catch (error) {
     toast(error.message, "error", 7500);
   } finally {
@@ -10027,6 +10796,163 @@ async function openFilmCharacter(characterId) {
   if (!characterId) return;
   await setView("cast");
   await selectCharacter(characterId);
+}
+
+/* --------------------------------------------------------------------------
+   14b. 漫剧流水线里直接换参考图（浮层，背景仍是流水线）
+   -------------------------------------------------------------------------- */
+
+let filmLookLayer = null;
+
+function closeFilmCastLook() {
+  if (filmLookLayer) {
+    filmLookLayer.remove();
+    filmLookLayer = null;
+  }
+}
+
+async function openFilmCastLook(index) {
+  const episode = state.film.episode;
+  const member = (episode?.cast || [])[index];
+  if (!episode || !member) return;
+  closeFilmCastLook();
+  await saveFilmStoryboard(true).catch(() => false);
+
+  let card = null;
+  if (member.characterId) {
+    try {
+      card = (await api(`/api/characters/${encodeURIComponent(member.characterId)}`)).character;
+    } catch (error) {
+      card = null;
+    }
+  }
+  let others = [];
+  try {
+    const data = await api("/api/characters?limit=80");
+    others = (data.items || []).filter((item) => String(item.id) !== String(member.characterId || ""));
+  } catch (error) {
+    others = [];
+  }
+
+  const images = (card?.images || []).slice();
+  const layer = document.createElement("div");
+  layer.className = "film-look-layer";
+  layer.innerHTML = `
+    <div class="film-look-panel" role="dialog" aria-label="换参考图">
+      <header class="film-look-head">
+        <div><span class="film-look-kicker">CAST / LOOK</span><h3>${escapeHtml(member.name || "未命名")}</h3></div>
+        <button type="button" class="film-look-close" data-film-look-close="1" aria-label="关闭">×</button>
+      </header>
+      <div class="film-look-body">
+        <figure class="film-look-main"><img id="film-look-big" alt=""><figcaption id="film-look-caption"></figcaption></figure>
+        <div class="film-look-side">
+          <section class="film-look-section">
+            <span class="mini-label">这张卡的其他图（点一下就用）</span>
+            <div class="film-look-strip" id="film-look-strip"></div>
+          </section>
+          <section class="film-look-section">
+            <span class="mini-label">换成别的人物卡（点一下即换）</span>
+            <div class="film-look-cards" id="film-look-cards"></div>
+          </section>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(layer);
+  filmLookLayer = layer;
+
+  const bigNode = layer.querySelector("#film-look-big");
+  const captionNode = layer.querySelector("#film-look-caption");
+  const stripNode = layer.querySelector("#film-look-strip");
+  const cardsNode = layer.querySelector("#film-look-cards");
+
+  const currentMember = () => (state.film.episode?.cast || [])[index] || member;
+
+  const paintBig = (image) => {
+    bigNode.src = image?.imageUrl || image?.thumbUrl || "";
+    bigNode.alt = image?.title || "";
+    captionNode.textContent = image
+      ? `${image.title || ""}${image.styleKey ? ` · 画风 ${styleLabel(image.styleKey) || image.styleKey}` : ""}`
+      : "这张卡还没有参考图";
+  };
+
+  const paintStrip = () => {
+    const activeId = currentMember().referenceImageId || "";
+    stripNode.innerHTML = images.length
+      ? images.map((image) => `
+          <button type="button" class="film-look-thumb${image.id === activeId ? " is-active" : ""}" data-look-image="${escapeAttr(image.id)}" title="${escapeAttr(image.title || "")}">
+            <img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title || "")}" loading="lazy">
+            ${image.id === activeId ? `<em>当前</em>` : ""}
+          </button>`).join("")
+      : `<p class="film-look-empty">这张卡还没有其他图。可以先在人物卡里生成，或下面换一张卡。</p>`;
+  };
+
+  const paintCards = () => {
+    cardsNode.innerHTML = others.length
+      ? others.map((item) => `
+          <button type="button" class="film-look-card" data-look-character="${escapeAttr(item.id)}" title="${escapeAttr(item.excerpt || "")}">
+            ${item.coverImage?.thumbUrl ? `<img src="${escapeAttr(item.coverImage.thumbUrl)}" alt="">` : `<span class="film-look-card-fallback">${escapeHtml(Array.from(item.name || "?").slice(0, 1).join(""))}</span>`}
+            <span>${escapeHtml(item.name || "未命名")}</span>
+            <em>${escapeHtml((item.people || []).join(" · ") || "无人群")}</em>
+          </button>`).join("")
+      : `<p class="film-look-empty">没有其他人物卡。</p>`;
+  };
+
+  const applyEpisode = (next) => {
+    state.film.episode = next;
+    renderFilm();
+    const fresh = currentMember();
+    const chosen = images.find((image) => image.id === fresh.referenceImageId) || null;
+    paintBig(chosen || { imageUrl: fresh.referenceImageUrl, thumbUrl: fresh.referenceThumbUrl, title: fresh.name });
+    paintStrip();
+    paintCards();
+  };
+
+  const pickImage = async (imageId) => {
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast/${index}/reference`, {
+        method: "POST",
+        body: { imageId },
+      });
+      applyEpisode(data.episode);
+      const image = images.find((item) => item.id === imageId);
+      paintBig(image || null);
+      toast(`已把 ${member.name || "这一档"} 的参考图换成 ${imageId}。`, "success", 4500);
+    } catch (error) {
+      toast(error.message, "error", 6000);
+    }
+  };
+
+  const pickCard = async (characterId) => {
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast/${index}/character`, {
+        method: "POST",
+        body: { characterId },
+      });
+      applyEpisode(data.episode);
+      toast(`已换成人物卡 ${characterId}。`, "success", 4500);
+    } catch (error) {
+      toast(error.message, "error", 6000);
+    }
+  };
+
+  layer.addEventListener("click", (event) => {
+    if (event.target === layer || event.target.closest("[data-film-look-close]")) {
+      closeFilmCastLook();
+      return;
+    }
+    const thumb = event.target.closest("[data-look-image]");
+    if (thumb) {
+      pickImage(thumb.dataset.lookImage);
+      return;
+    }
+    const cardNode = event.target.closest("[data-look-character]");
+    if (cardNode) pickCard(cardNode.dataset.lookCharacter);
+  });
+
+  const initial = images.find((image) => image.id === member.referenceImageId) || images[0] || null;
+  paintBig(initial || { imageUrl: member.referenceImageUrl, thumbUrl: member.referenceThumbUrl, title: member.name });
+  paintStrip();
+  paintCards();
 }
 
 /* --------------------------------------------------------------------------
@@ -10512,6 +11438,267 @@ async function rebuildIndex() {
 }
 
 /* --------------------------------------------------------------------------
+   16b. compressed character packs (人物素材)
+   -------------------------------------------------------------------------- */
+
+const packState = {
+  loaded: false,
+  list: [],
+  current: "",
+  items: [],
+  total: 0,
+  offset: 0,
+  q: "",
+  group: "",
+  loading: false,
+  seq: 0,
+  selectedId: "",
+  promptCache: new Map(),
+};
+
+function activePackMeta() {
+  return packState.list.find((pack) => pack.id === packState.current) || null;
+}
+
+function formatPackSize(bytes) {
+  if (!bytes) return "—";
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(0)} MB`;
+}
+
+function packEmptyMarkup(title, copy) {
+  return `<div class="char-empty" style="grid-column:1/-1"><span class="empty-glyph">◫</span><h3>${escapeHtml(title)}</h3><p>${escapeHtml(copy)}</p></div>`;
+}
+
+async function loadPacks({ force = false } = {}) {
+  if (packState.loaded && !force) return;
+  const grid = $("#pack-grid");
+  try {
+    const data = await api("/api/packs");
+    packState.list = data.packs || [];
+    packState.loaded = true;
+    if (!packState.list.length) {
+      if (grid) grid.innerHTML = packEmptyMarkup("还没有素材包", "把打包好的 zip 放进 vault\\packs\\，再点右上角「重新扫描」。");
+      const version = $("#pack-version");
+      if (version) version.textContent = "PACK —";
+      return;
+    }
+    if (!packState.list.some((pack) => pack.id === packState.current)) {
+      packState.current = packState.list[0].id;
+      packState.group = "";
+    }
+    renderPackChips();
+    await loadPackItems({ reset: true });
+  } catch (error) {
+    packState.loaded = false;
+    if (grid) grid.innerHTML = packEmptyMarkup("素材包读取失败", error.message);
+  }
+}
+
+function renderPackChips() {
+  const packBox = $("#pack-packs");
+  const groupBox = $("#pack-groups");
+  const meta = activePackMeta();
+  if (packBox) {
+    const many = packState.list.length > 1;
+    packBox.hidden = !many;
+    packBox.innerHTML = many
+      ? packState.list
+          .map(
+            (pack) =>
+              `<button type="button" class="cast-person-chip${pack.id === packState.current ? " is-active" : ""}" data-pack-key="${escapeAttr(pack.id)}">${escapeHtml(pack.title)}<span class="cast-person-count">${pack.count}</span></button>`
+          )
+          .join("")
+      : "";
+  }
+  if (groupBox) {
+    const groups = (meta?.groups || []).filter((group) => group.key && group.count);
+    const many = groups.length > 1;
+    groupBox.hidden = !many;
+    groupBox.innerHTML = many
+      ? `<button type="button" class="cast-person-chip${packState.group ? "" : " is-active"}" data-pack-group="">全部</button>` +
+        groups
+          .map(
+            (group) =>
+              `<button type="button" class="cast-person-chip${packState.group === group.key ? " is-active" : ""}" data-pack-group="${escapeAttr(group.key)}">${escapeHtml(group.label)}<span class="cast-person-count">${group.count}</span></button>`
+          )
+          .join("")
+      : "";
+  }
+  const version = $("#pack-version");
+  if (version) version.textContent = meta ? `PACK · ${meta.count} 张 · ${formatPackSize(meta.size)}` : "PACK —";
+}
+
+async function loadPackItems({ reset = false } = {}) {
+  if (!packState.current || packState.loading) return;
+  const requestId = ++packState.seq;
+  packState.loading = true;
+  const grid = $("#pack-grid");
+  if (reset) {
+    packState.items = [];
+    packState.offset = 0;
+    packState.selectedId = "";
+    if (grid) grid.innerHTML = `<div class="loading-panel"><span class="spinner"></span><p>正在从包里取缩略图…</p></div>`;
+  }
+  const params = new URLSearchParams({ offset: String(packState.offset), limit: "60" });
+  if (packState.q.trim()) params.set("q", packState.q.trim());
+  if (packState.group) params.set("group", packState.group);
+  try {
+    const data = await api(`/api/packs/${encodeURIComponent(packState.current)}/items?${params.toString()}`);
+    if (requestId !== packState.seq) return;
+    const incoming = data.items || [];
+    packState.total = data.total || 0;
+    const append = !reset && packState.items.length > 0;
+    packState.items = append ? packState.items.concat(incoming) : incoming;
+    packState.offset = packState.items.length;
+    renderPackGrid({ append });
+  } catch (error) {
+    toast(error.message, "error");
+  } finally {
+    if (requestId === packState.seq) packState.loading = false;
+  }
+}
+
+function packCard(item, index) {
+  const active = packState.selectedId === item.id;
+  const number = String(item.index || 0).padStart(3, "0");
+  return `<button type="button" class="pack-card${active ? " is-active" : ""}" data-pack-item="${escapeAttr(item.id)}" style="--i:${Math.min(index, 12)}" aria-pressed="${active}">
+      <span class="pack-thumb">
+        <img src="${escapeAttr(item.thumbUrl)}" alt="${escapeAttr(item.name || number)}" loading="lazy" decoding="async">
+        <span class="pack-no">#${number}</span>
+        ${item.hasPrompt ? '<span class="pack-has-dot"></span>' : ""}
+      </span>
+      <span class="pack-info">
+        <span class="pack-name">${escapeHtml(item.name || `第 ${number} 号`)}</span>
+        <span class="pack-ex">${escapeHtml(item.excerpt || item.groupLabel || "—")}</span>
+        <span class="pack-foot"><span>${(activePackMeta()?.groups || []).length > 1 ? escapeHtml(item.groupLabel || "") : ""}</span><span>${item.hasPrompt ? "含提示词 · " : ""}${item.width}×${item.height}</span></span>
+      </span>
+    </button>`;
+}
+
+function renderPackGrid({ append = false } = {}) {
+  const grid = $("#pack-grid");
+  const more = $("#pack-more");
+  const count = $("#pack-count");
+  if (!grid) return;
+  if (count) count.textContent = String(packState.total);
+  if (!packState.items.length) {
+    grid.innerHTML = packEmptyMarkup("没有匹配的素材", "换个编号、分类或提示词关键词试试。");
+    if (more) more.hidden = true;
+    return;
+  }
+  const cards = packState.items.map((item, index) => packCard(item, index)).join("");
+  if (append) grid.insertAdjacentHTML("beforeend", cards);
+  else grid.innerHTML = cards;
+  if (more) more.hidden = packState.items.length >= packState.total;
+}
+
+async function fetchPackPrompt(item) {
+  if (!item?.promptUrl) return null;
+  if (packState.promptCache.has(item.id)) return packState.promptCache.get(item.id);
+  try {
+    const response = await fetch(item.promptUrl, { cache: "force-cache" });
+    if (!response.ok) return null;
+    const data = await response.json();
+    packState.promptCache.set(item.id, data);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+async function openPackItem(itemId) {
+  const item = packState.items.find((entry) => entry.id === itemId);
+  if (!item) return;
+  packState.selectedId = itemId;
+  for (const card of $$("#pack-grid .pack-card")) {
+    const active = card.dataset.packItem === itemId;
+    card.classList.toggle("is-active", active);
+    card.setAttribute("aria-pressed", String(active));
+  }
+  const box = $("#pack-detail");
+  if (!box) return;
+  const number = String(item.index || 0).padStart(3, "0");
+  box.innerHTML = `<div class="pack-inspector">
+      <div class="char-toolbar">
+        <span class="eyebrow">SHEET · ${escapeHtml(item.cat || "素材")}</span>
+        <span class="pack-inspector-id">#${number}</span>
+      </div>
+      <a class="pack-sheet-link" href="${escapeAttr(item.fullUrl)}" target="_blank" rel="noopener">
+        <img class="pack-sheet" src="${escapeAttr(item.fullUrl)}" alt="${escapeAttr(item.name || number)}">
+      </a>
+      <div class="pack-prompt">
+        <div class="pack-prompt-head"><h4>正向提示词</h4><button type="button" class="button button-ghost" data-pack-copy="pos">复制</button></div>
+        <textarea class="pack-text" data-pack-field="pos" readonly>正在从包里读取…</textarea>
+        <div class="pack-prompt-head"><h4>负面提示词</h4><button type="button" class="button button-ghost" data-pack-copy="neg">复制</button></div>
+        <textarea class="pack-text" data-pack-field="neg" readonly></textarea>
+      </div>
+    </div>`;
+  const positive = box.querySelector('[data-pack-field="pos"]');
+  const negative = box.querySelector('[data-pack-field="neg"]');
+  const data = await fetchPackPrompt(item);
+  if (packState.selectedId !== itemId) return;
+  if (positive) positive.value = data?.pos || "（这个角色没有配到提示词）";
+  if (negative) negative.value = data?.neg || "（无）";
+}
+
+function bindPackEvents() {
+  const search = $("#pack-search");
+  if (search) {
+    const run = debounce(() => {
+      packState.q = search.value;
+      loadPackItems({ reset: true });
+    }, 260);
+    search.addEventListener("input", () => {
+      if (!search.value.trim()) {
+        packState.q = "";
+        loadPackItems({ reset: true });
+        return;
+      }
+      run();
+    });
+  }
+  $("#packs-refresh")?.addEventListener("click", async () => {
+    packState.loaded = false;
+    await loadPacks({ force: true });
+    toast("素材包已重新扫描。", "success");
+  });
+  $("#pack-more")?.addEventListener("click", () => loadPackItems({}));
+  $("#pack-grid")?.addEventListener("click", (event) => {
+    const card = event.target.closest("[data-pack-item]");
+    if (card) openPackItem(card.dataset.packItem);
+  });
+  $("#pack-packs")?.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-pack-key]");
+    if (!chip) return;
+    packState.current = chip.dataset.packKey;
+    packState.group = "";
+    renderPackChips();
+    loadPackItems({ reset: true });
+  });
+  $("#pack-groups")?.addEventListener("click", (event) => {
+    const chip = event.target.closest("[data-pack-group]");
+    if (!chip) return;
+    packState.group = chip.dataset.packGroup || "";
+    renderPackChips();
+    loadPackItems({ reset: true });
+  });
+  $("#pack-detail")?.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-pack-copy]");
+    if (!button) return;
+    const field = button.dataset.packCopy;
+    const area = document.querySelector(`[data-pack-field="${field}"]`);
+    if (!area || !area.value || area.value.startsWith("（")) return;
+    try {
+      await copyText(area.value);
+      toast("已复制。", "success");
+    } catch {
+      area.select();
+      toast("复制失败，已帮你选中，按 Ctrl+C。", "error");
+    }
+  });
+}
+
+/* --------------------------------------------------------------------------
    17. event binding
    -------------------------------------------------------------------------- */
 
@@ -10918,6 +12105,7 @@ function bindEvents() {
   $("#film-tone-btn")?.addEventListener("click", openFilmTone);
   $("#film-voice-btn")?.addEventListener("click", openFilmVoice);
   $("#film-style-key")?.addEventListener("change", (event) => updateFilmStyle(event.target.value));
+  $("#film-director-key")?.addEventListener("change", (event) => updateFilmDirectorStyle(event.target.value));
   $("#film-gag-option")?.addEventListener("change", (event) => updateFilmGag(event.target.checked));
   $("#film-new").addEventListener("click", newFilmProject);
   $("#film-save").addEventListener("click", () => saveFilmStoryboard(false));
@@ -10944,6 +12132,11 @@ function bindEvents() {
     openFilmEpisode(item.dataset.filmEpisode);
   });
   $("#film-cast").addEventListener("click", (event) => {
+    const look = event.target.closest("[data-film-cast-look]");
+    if (look) {
+      openFilmCastLook(Number(look.dataset.filmCastLook));
+      return;
+    }
     const remove = event.target.closest("[data-film-cast-remove]");
     if (remove) {
       removeFilmCastMember(Number(remove.dataset.filmCastRemove));
@@ -10996,6 +12189,16 @@ function bindEvents() {
     const inspect = event.target.closest("[data-film-shot-inspect]");
     if (inspect) {
       openFilmShotInspector(inspect.dataset.filmShotInspect);
+      return;
+    }
+    const graphicOn = event.target.closest("[data-film-scene-graphic]");
+    if (graphicOn) {
+      attachFilmGraphicLayer(graphicOn.dataset.filmSceneGraphic);
+      return;
+    }
+    const graphicOff = event.target.closest("[data-film-graphic-off]");
+    if (graphicOff) {
+      detachFilmGraphicLayer(graphicOff.dataset.filmGraphicOff);
       return;
     }
     const keyframes = event.target.closest("[data-film-keyframes]");
@@ -11147,6 +12350,11 @@ function bindEvents() {
   });
   $("#film-video-refresh")?.addEventListener("click", pollFilmScenesNow);
   $("#film-beats").addEventListener("click", (event) => {
+    const triage = event.target.closest("[data-film-beat-triage]");
+    if (triage) {
+      retriageFilmBeat(triage.dataset.filmBeatTriage);
+      return;
+    }
     const rebreak = event.target.closest("[data-film-beat-rebreak]");
     if (rebreak) {
       rebreakFilmBeat(rebreak.dataset.filmBeatRebreak);
@@ -11162,6 +12370,7 @@ function bindEvents() {
   });
   $("#film-prepare").addEventListener("click", prepareFilmCast);
   $("#film-view-chapter")?.addEventListener("click", viewFilmChapter);
+  $("#film-copy-chapter")?.addEventListener("click", () => copyFilmChapter());
   $("#film-board-chapter")?.addEventListener("click", () => viewFilmChapter());
   $("#film-replan")?.addEventListener("click", replanFilmFromChapter);
   $("#film-style-replan")?.addEventListener("click", replanFilmFromChapter);
@@ -11171,6 +12380,7 @@ function bindEvents() {
     if (chainButton) generateFilmChain(chainButton.dataset.filmChain);
   });
   $("#film-scan-sources").addEventListener("click", scanFilmSources);
+  $("#film-triage")?.addEventListener("click", triageFilmBeats);
   $("#film-direct").addEventListener("click", directFilmBeats);
   $("#film-breakdown").addEventListener("click", breakdownFilmBeats);
   $("#film-scriptify").addEventListener("click", scriptifyFilmScenes);
@@ -11367,6 +12577,11 @@ function bindEvents() {
       renderSource();
       return;
     }
+    const copySource = event.target.closest("[data-source-copy-text]");
+    if (copySource) {
+      copySourceText(copySource.dataset.sourceCopyText);
+      return;
+    }
     if (event.target.closest("[data-source-episode-list]")) {
       state.source.episodeChapter = null;
       renderSource();
@@ -11407,6 +12622,8 @@ function bindEvents() {
       event.returnValue = "";
     }
   });
+
+  bindPackEvents();
 }
 
 function handleQuickFilter(scope, quick) {
@@ -12518,6 +13735,8 @@ async function init() {
 }
 
 document.addEventListener("DOMContentLoaded", init);
+
+
 
 
 

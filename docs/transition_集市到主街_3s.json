@@ -1,0 +1,25 @@
+{
+  "image": "G:\\harness\\prompt-darkroom\\docs\\world_master_奥斯尔洛.png",
+  "out": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_3s.mp4",
+  "preview": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_3s_预览.png",
+  "duration": 3.0,
+  "fps": 30,
+  "size": [
+    1920,
+    1080
+  ],
+  "start": [
+    0.0,
+    1008.0,
+    2048.0,
+    2160.0
+  ],
+  "end": [
+    1000.0,
+    100.0,
+    3048.0,
+    1252.0
+  ],
+  "easing": "smoothstep",
+  "note": "2.5D 裁切窗口动画；不是视频模型生成。"
+}

@@ -165,12 +165,13 @@ class StyleBibleService:
     # ------------------------------------------------------------------
     # prompt / filter helpers
     # ------------------------------------------------------------------
-    def prompt_suffix(self, project_id: str = "") -> str:
+    def prompt_suffix(self, project_id: str = "", *, label: str = "项目风格") -> str:
+        """风格串；``label`` 由调用方决定，避免套两层「项目风格：项目风格：」。"""
         data = self.load(project_id)
         parts: list[str] = []
         name = str(data.get("name") or "").strip()
         if name:
-            parts.append(f"项目风格：{name}")
+            parts.append(f"{label}：{name}" if label else name)
         palette = data.get("palette") or []
         if palette:
             parts.append("主色板：" + "、".join(palette))

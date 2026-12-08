@@ -854,7 +854,7 @@ class ShortVideoService:
         prompt = "；".join(part for part in parts if part)
         if style_negative_line:
             prompt += f"\n避免：{style_negative_line}"
-        prompt += "\n画面中不要出现任何文字、字幕、水印、边框或 UI。"
+        prompt += "\n画面中不要出现任何文字、字幕、边框或 UI。"
         return prompt[:6000]
 
     def _video_prompt(self, project: dict[str, Any], shot: dict[str, Any]) -> str:

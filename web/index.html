@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>板砖漫剧工坊 · 提示词与影像工作台</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=20261201-shorts1">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261205-director1">
 </head>
 <body>
   <div class="page-grain" aria-hidden="true"></div>
@@ -56,6 +56,7 @@
         <button type="button" class="library-tab" data-library-tab="archive">图片库</button>
         <button type="button" class="library-tab" data-library-tab="videos">影像库</button>
         <button type="button" class="library-tab" data-library-tab="cast">人物卡</button>
+        <button type="button" class="library-tab" data-library-tab="packs">人物素材</button>
         <button type="button" class="library-tab" data-library-tab="source">原著文字库</button>
         <button type="button" class="library-tab" data-library-tab="assets">资产卡</button>
         <button type="button" class="library-tab" data-library-tab="poses">骨架</button>
@@ -535,6 +536,52 @@
         </aside>
       </section>
 
+      <!-- ============================ CHARACTER ASSET PACKS ============================ -->
+      <section class="view view-cast" id="view-packs" data-view-panel="packs">
+        <section class="panel cast-main" aria-label="人物素材包">
+          <header class="cast-header">
+            <div class="cast-title-line">
+              <div>
+                <p class="eyebrow">ASSET PACKS / 07</p>
+                <h1>人物素材</h1>
+              </div>
+              <div class="cast-title-actions">
+                <button type="button" class="button button-ghost" id="packs-refresh">↻ 重新扫描</button>
+              </div>
+            </div>
+            <p class="cast-lede">整包压缩存放的三视图。磁盘上只有一个 zip，界面里照样一张张点开看——服务端按偏移量直接从包里取这一张，不落临时文件、不用先解压。</p>
+            <div class="cast-toolbar">
+              <div class="search-field compact">
+                <span class="search-glyph" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m16 16 4.3 4.3"/></svg>
+                </span>
+                <input type="search" id="pack-search" placeholder="搜编号、分类、提示词…" autocomplete="off" aria-label="搜索人物素材">
+              </div>
+              <p class="cast-count"><b id="pack-count">—</b> 张</p>
+            </div>
+            <div class="cast-people-filter" id="pack-packs"></div>
+            <div class="cast-people-filter" id="pack-groups"></div>
+          </header>
+          <div class="cast-grid pack-grid" id="pack-grid">
+            <div class="loading-panel"><span class="spinner"></span><p>正在打开素材包…</p></div>
+          </div>
+          <div class="pack-more-wrap"><button type="button" class="button button-ghost" id="pack-more" hidden>加载更多</button></div>
+          <footer class="retrieval-footer">
+            <span>COMPRESSED PACK <span class="dot-sep">·</span> 包里是 WebP，看图不解压</span>
+            <span class="retrieval-version" id="pack-version">PACK —</span>
+          </footer>
+        </section>
+
+        <aside class="panel cast-detail pack-detail" id="pack-detail" aria-label="素材详情">
+          <div class="detail-empty">
+            <span class="detail-mark">◫</span>
+            <p class="eyebrow">SHEET INSPECTOR</p>
+            <h2>点一张三视图</h2>
+            <p>整张大图和这个角色的正向、负面提示词会出现在这里，可以直接复制去出图。</p>
+          </div>
+        </aside>
+      </section>
+
       <!-- ============================ EPISODE PIPELINE ============================ -->
       <section class="view view-film view-assets" id="view-assets" data-view-panel="assets">
         <aside class="panel film-script">
@@ -668,6 +715,7 @@
               <p class="film-hero-copy">文本模型只负责拆解与选角；角色图、分镜视频、成片各是一道人工闸门。每一步产生什么，都先让你看见。</p>
             </header>
             <div class="film-form">
+              <label class="film-field"><span>NOVEL / 小说名 <b>用来给同一本书的项目编号</b></span><input id="film-novel" maxlength="80" placeholder="例如：咸鱼魔女的二周目生产法则"></label>
               <label class="film-field"><span>CHAPTER TITLE / 章节名</span><input id="film-title" maxlength="80" placeholder="例如：雨夜末班车"></label>
               <div class="film-dropzone" id="film-dropzone" role="button" tabindex="0" aria-label="拖入章节文件">
                 <input type="file" id="film-file-input" accept=".txt,.text,.md,.markdown,.docx,.docm,.odt,.rtf,.html,.htm,.pdf,.doc" multiple hidden>
@@ -742,9 +790,9 @@
                 <div class="flow-tile-body" data-flow-body="chapter">
                   <div class="flow-card-tools">
                     <p class="flow-card-note" id="flow-chapter-note">章节原文存在 vault/chapters，重做节拍不用再拖一次文件。</p>
-                    <div class="flow-card-actions"><button type="button" class="text-link" id="film-view-chapter">查看全文 ↗</button></div>
+                    <div class="flow-card-actions"><button type="button" class="text-link" id="film-copy-chapter">复制全文 ⧉</button><button type="button" class="text-link" id="film-view-chapter">查看全文 ↗</button></div>
                   </div>
-                  <pre class="flow-card-reader" id="flow-chapter-preview">展开这张卡时读取章节原文。</pre>
+                  <textarea class="flow-card-reader" id="flow-chapter-preview" readonly spellcheck="false" wrap="soft" rows="12">展开这张卡时读取章节原文。</textarea>
                 </div>
               </article>
 
@@ -784,10 +832,13 @@
                   <div class="flow-card-tools">
                     <span class="flow-card-note">先定空间与信息顺序，再谈镜头；一张卡一拍的 coverage。逐拍不满意可以只重做那一拍。</span>
                     <div class="flow-card-actions">
+                      <label class="flow-director-style"><span>DIRECTOR / 导演风格</span><select id="film-director-key"></select></label>
                       <button type="button" class="text-link" id="film-director-kb">导演知识库 ↗</button>
+                      <button type="button" class="button button-ghost" id="film-triage">叙述分诊 ↗</button>
                       <button type="button" class="button button-accent" id="film-direct">生成导演计划 ↗</button>
                     </div>
                   </div>
+                  <div class="flow-director-style-preview" id="film-director-style-preview" hidden></div>
                   <div class="flow-director-list" id="film-directors"></div>
                 </div>
               </article>
@@ -886,6 +937,7 @@
                   <div class="flow-card-tools">
                     <p class="flow-card-note" id="film-video-note">只生成「已勾选且未完成」的镜头；每条都会产生 Seedance 调用费用。失败的那一条可以在行内单独重试。</p>
                     <div class="flow-card-actions">
+                      <button type="button" class="button button-ghost" id="film-voice-btn" title="逐句 TTS：声音卡、时长适配、响度与 BGM ducking">配音 / VOICE ↗</button>
                       <button type="button" class="button button-ghost" id="film-video-refresh">刷新生成状态 ↻</button>
                       <button type="button" class="button button-accent" id="film-generate">生成待生成 <span>↗</span></button>
                     </div>
@@ -948,7 +1000,7 @@
   <div id="modal-root"></div>
   <div class="toast-stack" id="toast-root" role="status" aria-live="polite"></div>
 
-  <script src="/assets/app.js?v=20261129-voice6" defer></script>
+  <script src="/assets/app.js?v=20261207-timing1" defer></script>
 </body>
 </html>
 

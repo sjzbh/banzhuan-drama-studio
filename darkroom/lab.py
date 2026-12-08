@@ -320,8 +320,11 @@ PARAMETER_GROUPS: list[dict[str, Any]] = [
             {
                 "key": "background",
                 "label": "背景",
+                # 1 = 跟随画风。人物定妆的构图/背景由 CHARACTER_SHEET_TAIL 统一给，
+                # 这一档再写一句「纯白色无缝背景」，就会和尾句的「干净中性灰背景」打对台——
+                # 2026-12-03 之前默认档正是这么写的，于是每张参数卡的提示词里有两个背景。
                 "levels": _levels(
-                    (1, "纯白", "纯白色无缝背景"),
+                    (1, "跟随画风", ""),
                     (2, "浅灰", "浅灰色无缝背景"),
                     (3, "浅米", "浅米色无缝背景"),
                 ),
@@ -330,7 +333,7 @@ PARAMETER_GROUPS: list[dict[str, Any]] = [
                 "key": "light",
                 "label": "光线",
                 "levels": _levels(
-                    (1, "柔棚拍", "柔和棚拍光，低对比"),
+                    (1, "跟随画风", ""),
                     (2, "侧逆光", "柔和侧逆光，轮廓光"),
                     (3, "窗光", "自然窗光，柔和阴影"),
                 ),
@@ -338,8 +341,10 @@ PARAMETER_GROUPS: list[dict[str, Any]] = [
             {
                 "key": "skinDetail",
                 "label": "皮肤质感",
+                # 基础皮肤由画风段负责（semi 是「肤质细腻如瓷、无毛孔」）；
+                # 这里默认不再写「轻微纹理」，否则正向要瓷肌、这行又要纹理。
                 "levels": _levels(
-                    (1, "细腻", "皮肤细腻，轻微纹理"),
+                    (1, "跟随画风", ""),
                     (2, "写实", "皮肤有真实纹理与轻微毛孔"),
                     (3, "柔焦", "皮肤柔焦，商业修图感"),
                 ),
@@ -348,7 +353,7 @@ PARAMETER_GROUPS: list[dict[str, Any]] = [
                 "key": "eyeHighlight",
                 "label": "眼神光",
                 "levels": _levels(
-                    (1, "标准", "眼睛有自然高光"),
+                    (1, "跟随画风", ""),
                     (2, "强", "眼睛有明亮双高光，虹膜通透"),
                 ),
             },
@@ -588,7 +593,8 @@ def parameter_prompt(values: dict[str, int]) -> str:
         for param in group["params"]:
             value = values.get(param["key"], DEFAULTS[param["key"]])
             level = next((item for item in param["levels"] if item["value"] == value), None)
-            if level:
+            # 「跟随画风」档的 prompt 是空串：它表示这一项不写进提示词。
+            if level and str(level["prompt"]).strip():
                 parts.append(str(level["prompt"]))
     return "；".join(parts)
 
@@ -687,14 +693,16 @@ def compose_fields(base: Character, values: dict[str, int], name: str) -> dict[s
     for key in ("background", "light", "skinDetail", "eyeHighlight"):
         param = PARAMETERS[key]
         level = next((item for item in param["levels"] if item["value"] == values.get(key, DEFAULTS[key])), None)
-        if level:
+        if level and str(level["prompt"]).strip():
             render_parts.append(str(level["prompt"]))
     appearance = base_source
     tags = list(dict.fromkeys(tags + ["参数实验", "LAB", f"源自:{base.name or '模板'}"]))
     notes = "LAB参数: " + json.dumps(values, ensure_ascii=False, sort_keys=True)
     negative_parts: list[str] = []
     if gender_level and gender_level["value"] == 1:
-        negative_parts.append("女性化，女性身体，胸部，女性妆容，长睫毛，圆脸")
+        # 「圆脸」已经写在年龄护栏里（不要儿童脸、娃娃脸、圆脸…），
+        # 「长睫毛」是部位词，会和画风/人物卡抢同一格——两样都不再重复写。
+        negative_parts.append("女性化，女性身体，胸部，女性妆容")
     if age_level and age_level["value"] == 1:
         negative_parts.append("成年化，成熟化")
     if age_level and age_level["value"] == 5:

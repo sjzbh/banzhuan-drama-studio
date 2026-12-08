@@ -792,6 +792,21 @@ GET /api/episodes/{id}/beats/{index}/action-plan
 - 拆镜头时会再次注入模板；旧项目对受影响节拍点「重拆」即可获得新结构。
 - 镜头生成阶段还会追加第一帧角色存在、空间/家具锁定、一镜一主动作、物理机位、自然表演约束。
 
+### 导演风格库（按工序切片）
+
+```http
+GET /api/director-styles
+PUT /api/episodes/{id}   {"directorStyle": "ang-lee"}
+```
+
+- `GET /api/director-styles` 返回 `提示词包/导演风格库/`（以及 `vault/director_styles/` 覆盖层）的条目，
+  每条带 `stages.director / image / video / grade` 四段现成切片；坏文件在 `errors` 里列出，不影响其他条目。
+- `directorStyle` 存在 `episode.settings.directorStyle`，空字符串表示不启用。
+- 导演计划 / 拆镜头：只注入 `stages.director`（核心风格一句），并且不再拼画风预设的长描述。
+- 关键帧 / 视频：才注入 `stages.image` / `stages.video`（视觉、调色、镜头参考、英文后缀）。
+- 调色 / 其他脚本：`python -m darkroom.director_styles compose <key> --stage grade`。
+- 详见 `docs/DIRECTOR_STYLES.md`。
+
 ## 质量门禁 / 交付 / 成本（P5）
 
 ```http

@@ -1,0 +1,24 @@
+[
+  {
+    "name": "集市",
+    "id": "i0335",
+    "copy": "G:\\harness\\prompt-darkroom\\docs\\scene_集市_世界母版裁切.png",
+    "references": [
+      "G:\\harness\\prompt-darkroom\\docs\\world_master_奥斯尔洛.png",
+      "G:\\harness\\prompt-darkroom\\docs\\refs\\ref_集市_母版裁切.png"
+    ],
+    "model": "doubao-seedream-5-5-261028",
+    "provider": "seedream"
+  },
+  {
+    "name": "主街",
+    "id": "i0336",
+    "copy": "G:\\harness\\prompt-darkroom\\docs\\scene_主街_世界母版裁切.png",
+    "references": [
+      "G:\\harness\\prompt-darkroom\\docs\\world_master_奥斯尔洛.png",
+      "G:\\harness\\prompt-darkroom\\docs\\refs\\ref_主街_母版裁切.png"
+    ],
+    "model": "doubao-seedream-5-5-261028",
+    "provider": "seedream"
+  }
+]

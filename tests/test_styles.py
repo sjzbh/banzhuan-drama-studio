@@ -92,54 +92,92 @@ class StylePresetTest(unittest.TestCase):
         self.assertIn("萝莉", service._age_guard(loli))
 
     def test_semi_slot_holds_the_witch_drama_look(self):
-        """semi 槽位 2026-11-28 换成《瞒不住了，绝世魔女竟是个纯爷们》的画风。"""
-        self.assertEqual(style_revision("semi"), 7)
+        """semi 槽位 rev 8：只留媒材/质感/光，五官段整段退休。"""
+        self.assertEqual(style_revision("semi"), 8)
         preset = resolve_style("semi")
         self.assertEqual(preset["label"], "2.5D 漫剧半写实")
         self.assertIn("2.5D", preset["visual"])
-        self.assertIn("不是实拍", preset["visual"])
+        self.assertIn("肤质细腻如瓷", preset["visual"])
         self.assertNotIn("次世代高模", preset["visual"])
         self.assertIn("手办", preset["negative"])
         self.assertTrue(style_scene_line("semi").startswith("2.5D 半写实漫剧"))
+        self.assertIn("不是实拍", style_visual_line("semi"))
+        # rev 8：这四句在 i0315–i0319 的对照里与人物卡逐项对撞，已从画风段退休。
+        for phrase in ("眼睛大而圆长", "鼻子极小", "下巴尖而干净", "薄腮红"):
+            self.assertNotIn(phrase, preset["character"])
 
-    def test_cgcine_keeps_option_with_empty_prompt(self):
-        """CG 电影感只留选项、画风提示词清空（待补）。"""
+    def test_style_presets_do_not_repeat_the_sheet_tail(self):
+        """画风段不许自带构图/背景/棚光：这三样只由 CHARACTER_SHEET_TAIL 说一次。"""
+        for key, preset in STYLE_PRESETS.items():
+            if preset.get("hidden"):
+                continue
+            body = "".join(
+                str(preset.get(part) or "") for part in ("visual", "character", "scene")
+            )
+            for phrase in ("半身像", "奶油背景", "中性灰", "棚拍光", "棚光", "三分之四侧身"):
+                self.assertNotIn(phrase, body, f"{key} 的画风段又在写「{phrase}」")
+
+    def test_character_sheet_tail_is_written_once(self):
+        character = Character(
+            id="c0001", seq=1, name="星瑕", appearance="十八岁少年，黑色短发", style_key="semi",
+        )
+        prompt = self.episodes._character_image_prompt(character, "semi")
+        # 「半身像」在人体比例里本来就会出现一次（即使是半身像……），
+        # 所以这里盯的是那几个只该由尾句说一次的短语。
+        for phrase in ("中性灰背景", "柔和棚拍光", "统一面部特征与发型"):
+            self.assertEqual(prompt.count(phrase), 1, f"「{phrase}」出现了 {prompt.count(phrase)} 次")
+        self.assertNotIn("三分之四侧身", prompt)
+        # 「五官按人物卡」只出现一次；不许再逐项指定眼睛/鼻子/下巴。
+        self.assertEqual(prompt.count("按人物卡"), 1)
+
+    def test_cgcine_carries_the_cg_recipe(self):
+        """CG 电影感 2026-12-03 按实测配方补齐（rev 1），不再是空壳。"""
         preset = resolve_style("cgcine")
         self.assertEqual(preset["label"], "CG 电影感")
-        for part in ("visual", "character", "scene", "anchor", "negative"):
-            self.assertEqual(str(preset.get(part) or ""), "", part)
-        self.assertTrue(style_options() and any(
-            item["key"] == "cgcine" for item in style_options()
-        ))
-        # 清空的预设不能把人物卡里每个画风词都报成冲突
-        self.assertEqual(style_conflict_words("写实电影感皮肤", "cgcine"), [])
+        self.assertEqual(style_revision("cgcine"), 1)
+        self.assertIn("高级CG渲染", preset["visual"])
+        self.assertIn("肤质细腻如瓷", preset["visual"])
+        self.assertIn("8K", preset["visual"])
+        self.assertIn("不是实拍", style_visual_line("cgcine"))
+        for phrase in ("眼睛大", "鼻子极小", "下巴尖"):
+            self.assertNotIn(phrase, preset["character"])
 
     def test_empty_preset_prompts_stay_clean(self):
         """画风清空后，提示词里不能留下「画风：。」这种空壳。"""
-        character = Character(
-            id="c0001", seq=1, name="星瑕", appearance="十八岁少年，黑发",
-            style_key="cgcine",
-        )
-        card = self.episodes._character_image_prompt(character, "cgcine")
-        self.assertNotIn("画风：", card)
-        self.assertNotIn("反向约束（画面不要出现）：。", card)
-        self.assertIn("半身像", card)
+        preset = STYLE_PRESETS["cgcine"]
+        saved = {part: preset.get(part) for part in ("visual", "character", "scene", "anchor", "negative")}
+        try:
+            for part in saved:
+                preset[part] = ""
+            # 清空的预设不能把人物卡里每个画风词都报成冲突
+            self.assertEqual(style_conflict_words("写实电影感皮肤", "cgcine"), [])
 
-        episode = {
-            "id": "ep0002",
-            "ratio": "16:9",
-            "settings": {"styleKey": "cgcine"},
-            "cast": [],
-            "scenes": [],
-        }
-        scene = {"id": "s1", "setting": "魔女学院走廊", "videoPrompt": "中景，推近。", "characters": []}
-        keyframe = self.episodes._keyframe_prompt(episode, scene, [])
-        self.assertNotIn("画风：", keyframe)
+            character = Character(
+                id="c0001", seq=1, name="星瑕", appearance="十八岁少年，黑发",
+                style_key="cgcine",
+            )
+            card = self.episodes._character_image_prompt(character, "cgcine")
+            self.assertNotIn("画风：", card)
+            self.assertNotIn("反向约束（画面不要出现）：。", card)
+            self.assertIn("半身像", card)
 
-        asset = self.episodes._scene_asset_prompt(body="魔女学院走廊", style_key="cgcine")
-        self.assertIn("空镜", asset)
-        self.assertNotIn("画风：", asset)
-        self.assertNotIn("反向约束", asset)
+            episode = {
+                "id": "ep0002",
+                "ratio": "16:9",
+                "settings": {"styleKey": "cgcine"},
+                "cast": [],
+                "scenes": [],
+            }
+            scene = {"id": "s1", "setting": "魔女学院走廊", "videoPrompt": "中景，推近。", "characters": []}
+            keyframe = self.episodes._keyframe_prompt(episode, scene, [])
+            self.assertNotIn("画风：", keyframe)
+
+            asset = self.episodes._scene_asset_prompt(body="魔女学院走廊", style_key="cgcine")
+            self.assertIn("空镜", asset)
+            self.assertNotIn("画风：", asset)
+            self.assertNotIn("反向约束", asset)
+        finally:
+            preset.update(saved)
 
     def test_presets_resolve_by_key_label_and_inference(self):
         # 12 visible project presets; "original" is img2img-only and hidden.
@@ -182,6 +220,67 @@ class StylePresetTest(unittest.TestCase):
         self.assertNotIn("真实自然皮肤纹理", anime)
         realistic = self.episodes._character_image_prompt(character, "realistic")
         self.assertIn("自然皮肤纹理", realistic)
+
+    def test_action_prompts_drop_pose_but_the_sheet_keeps_it(self):
+        """表情/脸朝向属于「这一张怎么拍」：定妆图保留，分镜与关键帧必须剥掉。"""
+        created = self.library.create_character({
+            "name": "顾青",
+            "people": ["少女"],
+            "face": "清秀，表情平静，嘴角自然不笑，正面，头部正对镜头，眼型细长",
+            "hair": "齐肩黑发",
+            "styleKey": "semi",
+        })
+        card = self.library.get_character(created["id"])
+        assert card is not None
+
+        sheet = self.episodes._character_image_prompt(card, "semi")
+        self.assertIn("头部正对镜头", sheet)
+
+        episode = {
+            "id": "ep0009",
+            "ratio": "16:9",
+            "settings": {"styleKey": "semi"},
+            "cast": [{"name": "顾青", "characterId": card.id}],
+            "scenes": [],
+            "beats": [],
+        }
+        scene = {
+            "id": "s1",
+            "setting": "内景·走廊·日",
+            "videoPrompt": "中景，顾青回头看向门口。",
+            "characters": ["顾青"],
+            "dialogue": [],
+            "duration": 5,
+        }
+        for prompt in (
+            self.episodes._keyframe_prompt(episode, scene, []),
+            self.episodes._scene_prompt(episode, scene, ["顾青"], lean=False),
+        ):
+            self.assertNotIn("表情平静", prompt)
+            self.assertNotIn("头部正对镜头", prompt)
+            self.assertIn("眼型细长", prompt)
+
+    def test_generic_scene_rules_carry_no_story_residue(self):
+        """通用条款里不许留上一个项目的剧情（老师抱起空气 / 报名表 / 被抱走的椅子）。"""
+        episode = {
+            "id": "ep0010",
+            "ratio": "16:9",
+            "settings": {"styleKey": "semi"},
+            "cast": [],
+            "scenes": [],
+            "beats": [],
+        }
+        scene = {
+            "id": "s1",
+            "setting": "内景·走廊",
+            "videoPrompt": "中景，两个人站在窗边。",
+            "characters": [],
+            "dialogue": [],
+            "duration": 5,
+        }
+        prompt = self.episodes._scene_prompt(episode, scene, [], lean=False)
+        for residue in ("老师", "报名表", "被抱走", "抱起空气"):
+            self.assertNotIn(residue, prompt)
 
     def test_original_style_is_img2img_only(self):
         keys = {item["key"] for item in style_options()}
@@ -262,6 +361,9 @@ class StylePresetTest(unittest.TestCase):
         self.assertIn("不是实拍", prompt)
         self.assertIn("反向约束", prompt)
         self.assertIn("手办", prompt)
+        # 2026-12-03 修：这里曾经是「项目风格：项目风格：主风格」（两层标签套在一起）
+        self.assertIn("项目风格：主风格", prompt)
+        self.assertNotIn("项目风格：项目风格", prompt)
 
     def test_scene_asset_prompt_is_empty_shot_with_negative(self):
         prompt = self.episodes._scene_asset_prompt(
@@ -421,11 +523,14 @@ class StyleLookTests(unittest.TestCase):
         )
 
     def test_style_words_are_stripped_from_appearance_prompt(self):
+        # 2026-12-03：「皮肤质感」本身也是画风词。以前只删前半段，卡上会剩一个
+        # 没有主语的尾巴（星瑕卡里就留着「……眉眼温和，皮肤质感」），
+        # 而现在「皮肤质感」进了 STYLE_WORD_MARKERS，整段一起删掉。
         self.assertEqual(
             strip_style_words("十八岁，写实电影感皮肤质感，黑色短发"),
-            "十八岁，皮肤质感，黑色短发",
+            "十八岁，黑色短发",
         )
-        self.assertEqual(style_words_in("写实电影感，皮肤质感"), ["写实电影感"])
+        self.assertEqual(style_words_in("写实电影感，皮肤质感"), ["写实电影感", "皮肤质感"])
         self.assertEqual(style_conflict_words("写实电影感皮肤", "semi"), ["写实电影感"])
         self.assertEqual(style_conflict_words("写实电影感皮肤", "realistic"), [])
         character = Character(
