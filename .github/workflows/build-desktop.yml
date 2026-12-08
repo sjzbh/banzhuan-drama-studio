@@ -56,6 +56,20 @@ jobs:
           --distpath out --workpath work
           packaging/windows/BanzhuanStudio.spec
 
+      # 可选：配置了 WIN_PFX_BASE64/WIN_PFX_PASSWORD 才签（个人证书也行，见 docs/CODE_SIGNING.md）
+      - name: Sign exe (optional)
+        if: ${{ secrets.WIN_PFX_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          $pfx = [Convert]::FromBase64String("${{ secrets.WIN_PFX_BASE64 }}")
+          [IO.File]::WriteAllBytes("cert.pfx", $pfx)
+          $exe = Get-ChildItem out\板砖漫剧工坊 -Filter *.exe | Select-Object -First 1
+          & signtool sign /f cert.pfx /p "${{ secrets.WIN_PFX_PASSWORD }}" `
+            /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "签名失败" }
+          Get-AuthenticodeSignature $exe.FullName | Format-List Status, SignerCertificate
+          Remove-Item cert.pfx
+
       - name: Assemble and zip
         shell: pwsh
         run: |

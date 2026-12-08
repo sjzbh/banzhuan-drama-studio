@@ -8,6 +8,8 @@ vault/
 
 # ---- 构建、打包与安装包 ----
 build/
+out/
+work/
 dist/
 dist_pack/
 release/

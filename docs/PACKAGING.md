@@ -26,6 +26,11 @@ python -m PyInstaller --noconfirm --distpath out --workpath work packaging\windo
 
 细节、说明文件、ffmpeg 版本与 Mac 打包命令见 [packaging/README.md](../packaging/README.md)。
 
+## 代码签名
+
+产物默认**未签名**，Windows 会提示「未知发布者」。个人也能签（不必有公司），
+做法、证书选项与 CI 步骤见 [CODE_SIGNING.md](CODE_SIGNING.md)。
+
 ## 已知限制
 
 - 全部产物**没有代码签名**：Windows 会有 SmartScreen 提示，macOS 会被 Gatekeeper 拦一次；两份 `使用说明.txt` 都写了放行方式。
