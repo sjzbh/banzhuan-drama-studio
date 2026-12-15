@@ -76,6 +76,7 @@ context.window = Object.assign(context, {
   innerHeight: 1000,
   addEventListener: noop,
   removeEventListener: noop,
+  dispatchEvent: noop,
   isSecureContext: true,
   localStorage: context.localStorage,
   location: context.location,
@@ -106,5 +107,34 @@ for (const entry of entries) {
   });
   await rootModule.evaluate();
 }
-console.log(`frontend modules OK: ${modules.size} modules linked and evaluated`);
+// Verify the persistent-job indicator reads /api/jobs instead of relying on page polling alone.
+const storeModule = modules.get(path.resolve(root, "modules/store.js"));
+const jobNode = {
+  textContent: "",
+  title: "",
+  classList: { toggle: noop },
+};
+context.document.getElementById = (id) => (id === "job-indicator" ? jobNode : null);
+context.fetch = async () => ({
+  ok: true,
+  json: async () => ({
+    jobs: [
+      {
+        job_id: "job-check",
+        kind: "library_video",
+        status: "running",
+        error: "",
+      },
+    ],
+    summary: {
+      counts: { queued: 0, running: 1, succeeded: 0, failed: 0, cancelled: 0 },
+      pending: 1,
+    },
+  }),
+});
+await storeModule.namespace.refreshJobs();
+if (!jobNode.textContent.includes("收片中 1") || !jobNode.title.includes("持久任务")) {
+  throw new Error(`job indicator did not update: ${jobNode.textContent} / ${jobNode.title}`);
+}
+console.log(`frontend modules OK: ${modules.size} modules linked, evaluated, job indicator checked`);
 process.exit(0);

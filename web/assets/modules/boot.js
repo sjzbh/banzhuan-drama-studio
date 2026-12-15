@@ -1,6 +1,6 @@
 /* boot module — split from the former app.js. Maintain this file directly. */
 import { $, $$ } from "./utils.js";
-import { state } from "./store.js";
+import { refreshJobs, startJobWatch, state } from "./store.js";
 import { hideBoot, refreshBootstrap, showBootError } from "./ui.js";
 import { isLibraryView, loadPrompts, renderExposure, setView } from "./library.js";
 import { ensureFlowTileGrips, installFlowTileClickSuppressor, restoreFlowSlots } from "./film.js";
@@ -8,6 +8,10 @@ import { bindEvents } from "./events.js";
 
 export async function init() {
   bindEvents();
+  document.getElementById("job-indicator")?.addEventListener("click", () => {
+    void refreshJobs();
+  });
+  startJobWatch();
   ensureFlowTileGrips();
   installFlowTileClickSuppressor();
   restoreFlowSlots();

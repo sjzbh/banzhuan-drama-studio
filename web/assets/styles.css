@@ -7780,3 +7780,9 @@ body.is-dragging-flow-tile * {
 .vp-cast-table table { width: 100%; border-collapse: collapse; font-size: 11px; }
 .vp-cast-table th, .vp-cast-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .vp-cast-table th { position: sticky; top: 0; background: var(--panel-raised); font-weight: 500; }
+
+/* 持久任务队列状态（页面只查询 /api/jobs，实际收片在后台 Worker） */
+.job-indicator { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.job-indicator.has-pending { color: var(--gold); border-color: rgba(181, 141, 91, 0.45); }
+.job-indicator.has-error { color: var(--danger); border-color: rgba(207, 91, 71, 0.5); }
+.job-indicator.is-offline { opacity: 0.65; }

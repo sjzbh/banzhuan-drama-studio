@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "banzhuan",
+  "project_id": "44ec264e-5de6-4423-8aa6-5419045c06ce"
+}

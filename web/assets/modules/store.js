@@ -24,6 +24,13 @@ export async function api(path, options = {}) {
 export const state = {
   view: "desk",
   libraryTab: "desk",
+  jobs: {
+    items: [],
+    summary: null,
+    loading: false,
+    timer: null,
+    lastError: "",
+  },
   taxonomy: [],
   styles: [],
   directorStyles: [],
@@ -174,6 +181,84 @@ export const state = {
   modalCleanup: null,
   lastFocused: null,
 };
+
+// ---------------------------------------------------------------------------
+// persistent job status (registry.sqlite -> /api/jobs)
+// ---------------------------------------------------------------------------
+const JOB_STATUS_LABELS = {
+  queued: "排队",
+  running: "收片中",
+  succeeded: "完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+export function jobStatusLabel(status) {
+  return JOB_STATUS_LABELS[String(status || "").toLowerCase()] || String(status || "未知");
+}
+
+export function renderJobIndicator() {
+  const node = typeof document === "undefined" ? null : document.getElementById("job-indicator");
+  if (!node) return;
+  const summary = state.jobs.summary || {};
+  const counts = summary.counts || {};
+  const pending = Number(summary.pending || 0);
+  const failed = Number(counts.failed || 0);
+  const running = Number(counts.running || 0);
+  const queued = Number(counts.queued || 0);
+  let text = "任务 空闲";
+  if (state.jobs.loading && !state.jobs.summary) text = "任务 …";
+  else if (pending) text = `任务 收片中 ${pending}`;
+  else if (failed) text = `任务 失败 ${failed}`;
+  else if (state.jobs.lastError) text = "任务 离线";
+  node.textContent = text;
+  node.classList.toggle("has-pending", pending > 0);
+  node.classList.toggle("has-error", failed > 0 && pending === 0);
+  node.classList.toggle("is-offline", !pending && !failed && Boolean(state.jobs.lastError));
+  const lines = [
+    `持久任务：排队 ${queued} · 收片中 ${running} · 失败 ${failed}` +
+      (state.jobs.lastError ? ` · 状态读取失败：${state.jobs.lastError}` : ""),
+  ];
+  for (const job of (state.jobs.items || []).slice(0, 8)) {
+    const kind = String(job.kind || "").replace("library_video", "库视频")
+      .replace("episode_scene", "分镜视频")
+      .replace("short_video", "短视频");
+    lines.push(
+      `${job.job_id || ""} · ${kind} · ${jobStatusLabel(job.status)}` +
+        (job.error ? ` · ${String(job.error).slice(0, 120)}` : ""),
+    );
+  }
+  node.title = lines.join("\n");
+}
+
+export async function refreshJobs({ limit = 20 } = {}) {
+  if (state.jobs.loading) return state.jobs;
+  state.jobs.loading = true;
+  try {
+    const data = await api(`/api/jobs?limit=${Math.max(1, Math.min(50, Number(limit) || 20))}`);
+    state.jobs.items = Array.isArray(data.jobs) ? data.jobs : [];
+    state.jobs.summary = data.summary || null;
+    state.jobs.lastError = "";
+    window.dispatchEvent(new CustomEvent("banzhuan:jobs", { detail: data }));
+  } catch (error) {
+    state.jobs.lastError = String(error?.message || error || "unknown");
+  } finally {
+    state.jobs.loading = false;
+    renderJobIndicator();
+  }
+  return state.jobs;
+}
+
+export function startJobWatch(intervalMs = 5000) {
+  if (typeof window === "undefined") return null;
+  if (state.jobs.timer) window.clearInterval(state.jobs.timer);
+  renderJobIndicator();
+  void refreshJobs();
+  state.jobs.timer = window.setInterval(() => {
+    if (!document.hidden) void refreshJobs();
+  }, Math.max(2000, Number(intervalMs) || 5000));
+  return state.jobs.timer;
+}
 
 export const ASPECT_TO_SIZE = {
   "1:1": "2048x2048",

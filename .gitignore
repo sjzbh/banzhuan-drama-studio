@@ -90,3 +90,10 @@ tools/render/miopen_kcache/
 tools/render/*.pt
 tools/render/*.stdout
 tools/render/*.png
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

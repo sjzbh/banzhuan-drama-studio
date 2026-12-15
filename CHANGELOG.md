@@ -12,10 +12,13 @@
 - 版本号统一到 0.3.0。
 
 ### 工程底座
-- CI：新增 Linux `linux-test`（compileall、622 条 unittest、node --check、前端模块图、
+- CI：新增 Linux `linux-test`（compileall、623 条 unittest、node --check、前端模块图、
   API 文档漂移）；打包 workflow 的 windows/macos job 依赖同一套测试。
 - 持久任务队列：`registry.sqlite` WAL + `jobs` 表 + 独立 Worker；覆盖库视频、
   分镜视频、短视频，启动时从磁盘恢复未完成任务。
+- 任务队列端到端回归：`tests/test_jobs_e2e.py` 用 Fake Ark + 真实 `server.py`
+  进程验证「worker 关闭 → 任务持久化 → 杀进程 → 重启 → 自动收片」；
+  前端顶栏新增「任务」状态，只查询 `/api/jobs`。
 - 拆分：路由迁到 `darkroom/routes/`（ manifest 204 条路径 / 246 个方法-路径对）；
   `pipeline.py` 595 KB → 54.5 KB + `darkroom/drama/` 六个阶段；
   `app.js` 768 KB → 0.3 KB 入口 + 12 个 ES modules；`shorts.js` 同样模块化。
