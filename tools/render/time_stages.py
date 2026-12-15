@@ -13,9 +13,9 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, r"G:\harness\prompt-darkroom\tools\render\vendor")
+sys.path.insert(0, r"tools\render\vendor")
 
-LOG = Path(r"G:\harness\prompt-darkroom\tools\render\timing.log")
+LOG = Path(r"tools\render\timing.log")
 _T0 = time.time()
 
 
@@ -62,7 +62,7 @@ def main() -> None:
         torch.cuda.synchronize()
         log(f"第{round_index + 1}轮 encode_prompt {time.time() - t:.1f}s")
 
-    pose = Image.open(r"G:\harness\prompt-darkroom\tools\render\test_pose.png").convert("RGB").resize((1024, 1024))
+    pose = Image.open(r"tools\render\test_pose.png").convert("RGB").resize((1024, 1024))
     for round_index in range(2):
         t = time.time()
         latents = pipe(

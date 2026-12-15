@@ -9,10 +9,10 @@ import sys
 import time
 from pathlib import Path
 
-VENDOR = Path(r"G:\harness\prompt-darkroom\tools\render\vendor")
+VENDOR = Path(r"tools\render\vendor")
 sys.path.insert(0, str(VENDOR))
 
-LOG = Path(r"G:\harness\prompt-darkroom\tools\render\vae_probe.log")
+LOG = Path(r"tools\render\vae_probe.log")
 
 
 def log(text: str) -> None:

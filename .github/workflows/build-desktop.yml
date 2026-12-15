@@ -22,10 +22,37 @@ permissions:
   contents: write
 
 env:
-  VERSION: "0.2.0"
+  VERSION: "0.3.0"
 
 jobs:
+  test:
+    name: test-before-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install test deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pillow pypdf requests
+      - name: Compile + tests + JS check
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m compileall -q darkroom server.py desktop.py launcher.py tests tools/check_api_docs.py
+          python -m unittest discover -s tests -p "test_*.py"
+          find web -name "*.js" -print0 | while IFS= read -r -d '' file; do node --check "$file"; done
+          node --experimental-vm-modules tools/check_frontend_modules.mjs
+          python tools/check_api_docs.py
+
   windows:
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +102,10 @@ jobs:
         run: |
           Copy-Item "packaging/windows/使用说明.txt" "out/板砖漫剧工坊/使用说明.txt"
           Copy-Item LICENSE "out/板砖漫剧工坊/LICENSE.txt"
+          Copy-Item "packaging/FFMPEG-NOTICE.txt" "out/板砖漫剧工坊/FFMPEG-NOTICE.txt"
+          Copy-Item "packaging/FFMPEG-GPLv3.txt" "out/板砖漫剧工坊/FFMPEG-GPLv3.txt"
+          $ffmpeg = Get-ChildItem "out/板砖漫剧工坊" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if ($ffmpeg) { & $ffmpeg.FullName -version | Out-File "out/板砖漫剧工坊/ffmpeg-version.txt" -Encoding utf8 }
           $name = "banzhuan-studio-$env:VERSION-Windows-x64.zip"
           Compress-Archive -Path "out/板砖漫剧工坊" -DestinationPath $name
           Write-Output "ASSET=$name" >> $env:GITHUB_ENV
@@ -94,6 +125,7 @@ jobs:
           gh release upload $tag $env:ASSET --clobber
 
   macos:
+    needs: test
     strategy:
       fail-fast: false
       matrix:

@@ -67,7 +67,7 @@ def render(pose: dict[str, list[float]], size: int = 1024, bg: int = 0) -> Image
 
 
 def main(argv: list[str]) -> None:
-    out_dir = Path(r"G:\harness\.tmp\lora-gen\poses")
+    out_dir = Path(r"<workspace>\.tmp\lora-gen\poses")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if len(argv) > 1:

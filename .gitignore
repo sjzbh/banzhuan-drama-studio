@@ -52,6 +52,31 @@ ui-shots*/
 ui-flow-shots*/
 screenshot-*.png
 
+# ---- 媒体与过程产物：演示素材挂 GitHub Release Assets / 图床，不进 Git ----
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+*.flac
+*.m4a
+*.mp3
+*.ogg
+docs/_*.png
+docs/_*.jpg
+docs/screenshots/_*
+docs/debug/
+*.err
+
+# ---- 一次性补丁脚本：改代码必须落在模块里，不准再用字符串替换脚本 ----
+/patch_*.py
+/_patch_*.py
+
+# ---- 本地临时文件 ----
+*.tmp
+*.bak
+
 # ---- 分发版构建产物（ffmpeg 与 out/work 不入库）----
 packaging/**/bin/
 packaging/**/out/
@@ -65,4 +90,3 @@ tools/render/miopen_kcache/
 tools/render/*.pt
 tools/render/*.stdout
 tools/render/*.png
-

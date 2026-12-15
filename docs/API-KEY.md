@@ -13,7 +13,7 @@
 保存后，密钥会自动写入：
 
 ```text
-G:\harness\banzhuan-drama-studio\vault\.secrets.json
+vault\.secrets.json
 ```
 
 文件内容格式如下（**不要把真实 Key 发给别人或提交到 git**）：
@@ -32,7 +32,7 @@ G:\harness\banzhuan-drama-studio\vault\.secrets.json
 
 ```powershell
 $env:ARK_API_KEY = "你的火山方舟 API Key"
-cd G:\harness\banzhuan-drama-studio
+cd <workspace>\banzhuan-drama-studio
 python server.py --no-browser
 ```
 
@@ -49,7 +49,7 @@ $env:VOLC_ARK_API_KEY = "你的火山方舟 API Key"
 创建：
 
 ```text
-G:\harness\banzhuan-drama-studio\vault\.secrets.json
+vault\.secrets.json
 ```
 
 写入：

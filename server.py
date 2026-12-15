@@ -30,6 +30,22 @@ from darkroom.store import Library
 LOGGER = logging.getLogger("darkroom")
 
 
+def _safe_console() -> None:
+    """Never let a decorative startup glyph crash a GBK Windows console.
+
+    Changing the encoding of an attached Windows console can make Chinese log
+    lines unreadable; only switch errors to ``replace`` and keep the console's
+    own encoding.  The startup banner itself is ASCII now.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, OSError):
+            pass
+
+
 def _prepare_frozen_runtime() -> None:
     """Expose bundled ffmpeg/ffprobe and keep console output UTF-8 safe."""
     if not getattr(sys, "frozen", False):
@@ -101,6 +117,7 @@ def setup_logging(config: Config) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _safe_console()
     _prepare_frozen_runtime()
     args = parse_args(argv)
     vault_arg = args.vault
@@ -125,6 +142,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     context = AppContext(config, library)
+    try:
+        context.start_jobs()
+    except Exception as exc:  # noqa: BLE001 - queue must not block startup
+        LOGGER.warning("持久任务 Worker 启动失败：%s", exc)
     handler = make_handler(context)
     from http.server import ThreadingHTTPServer
 
@@ -152,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     url = f"http://{display_host}:{args.port}/"
     stats = library.stats()
     LOGGER.info("")
-    LOGGER.info("  ◐  %s  v%s", APP_NAME, __version__)
+    LOGGER.info("  [BZ]  %s  v%s", APP_NAME, __version__)
     LOGGER.info("  ─────────────────────────────────────────────")
     LOGGER.info("  地址    %s", url)
     LOGGER.info("  数据    %s", config.vault_dir)
@@ -376,6 +397,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         LOGGER.info("正在停止 …")
     finally:
+        try:
+            context.stop_jobs()
+        except Exception:  # noqa: BLE001
+            pass
         server.server_close()
     return 0
 

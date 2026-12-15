@@ -2,7 +2,7 @@ import json
 import sys
 import urllib.request
 
-sys.path.insert(0, r"G:\harness\banzhuan-drama-studio")
+sys.path.insert(0, r"<workspace>\banzhuan-drama-studio")
 from darkroom.styles import STYLE_PRESETS  # noqa: E402
 
 BASE = "http://127.0.0.1:8765"

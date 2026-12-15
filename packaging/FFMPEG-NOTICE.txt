@@ -1,0 +1,29 @@
+FFmpeg 许可与源码获取说明
+=========================
+
+板砖漫剧工坊的 Windows 便携版内置了一个 FFmpeg 可执行文件，用于本地视频合成、
+字幕烧录与音频处理。该可执行文件是采用 GPL 许可构建的独立程序，不是本项目
+MIT 许可代码的一部分。
+
+本仓库不包含 FFmpeg 的二进制源码。发布包内的 FFmpeg 版本以同目录的
+`ffmpeg-version.txt`（构建时由 `ffmpeg -version` 生成）为准。当前 CI 与本地
+构建可能使用以下 GPL 构建之一：
+
+  * BtbN/FFmpeg-Builds（CI 下载的 win64-gpl 构建）
+    https://github.com/BtbN/FFmpeg-Builds
+  * gyan.dev FFmpeg builds（部分本地构建使用）
+    https://www.gyan.dev/ffmpeg/builds/
+
+FFmpeg 项目与对应源码：
+
+  * 项目主页：https://ffmpeg.org/
+  * 源码仓库：https://git.ffmpeg.org/ffmpeg.git
+  * 下载页：https://ffmpeg.org/download.html
+
+如果你需要与发布包中可执行文件完全对应的源码，请按 `ffmpeg-version.txt` 中的
+版本/构建信息，向上述构建发布方获取对应源码包；BtbN/FFmpeg-Builds 与 gyan.dev
+均公开了其构建脚本与源码获取方式。FFmpeg 的许可证为 GNU General Public
+License version 3（GPLv3）；GPLv3 全文见同目录的 `FFMPEG-GPLv3.txt`。
+
+FFmpeg 是独立程序，其许可不改变板砖漫剧工坊自身代码的 MIT 许可。分发本软件时
+请保留本说明、`FFMPEG-GPLv3.txt` 与 `ffmpeg-version.txt`。

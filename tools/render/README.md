@@ -17,7 +17,7 @@
 2. **vendor 目录要手动注入**
    embedded python 忽略 `PYTHONPATH`，脚本里必须写：
    ```python
-   sys.path.insert(0, r"G:\harness\prompt-darkroom\tools\render\vendor")
+   sys.path.insert(0, r"tools\render\vendor")
    ```
 
 3. **import torch 之前要设三个环境变量（第三个是 2026-11-30 新发现的病根）**
@@ -56,7 +56,7 @@
 ## 运行
 
 ```powershell
-cd G:\harness\prompt-darkroom\tools\render
+cd tools\render
 & "G:\ComfyUI\python_embeded\python.exe" p0_split.py --mode pipe --steps 4 --find FAST
 ```
 

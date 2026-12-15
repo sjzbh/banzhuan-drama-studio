@@ -8,14 +8,14 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
-os.environ.setdefault("MIOPEN_USER_DB_PATH", r"G:\harness\prompt-darkroom\tools\render\miopen_db")
+os.environ.setdefault("MIOPEN_USER_DB_PATH", r"tools\render\miopen_db")
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, r"G:\harness\prompt-darkroom\tools\render\vendor")
+sys.path.insert(0, r"tools\render\vendor")
 
 import torch  # noqa: E402
 from diffusers import AutoencoderKL, ControlNetModel, StableDiffusionXLControlNetPipeline  # noqa: E402
@@ -24,8 +24,8 @@ from PIL import Image  # noqa: E402
 CKPT = r"G:\ComfyUI\ComfyUI\models\checkpoints\Juggernaut-XL_v9.safetensors"
 CONTROLNET = r"G:\ComfyUI\ComfyUI\models\controlnet\controlnet-openpose-sdxl.safetensors"
 VAE_PATH = r"G:\ComfyUI\ComfyUI\models\vae\sdxl-vae-fp16-fix.safetensors"
-POSE = Path(r"G:\harness\prompt-darkroom\tools\render\test_pose.png")
-OUT = Path(r"G:\harness\prompt-darkroom\tools\render\test_out2.png")
+POSE = Path(r"tools\render\test_pose.png")
+OUT = Path(r"tools\render\test_out2.png")
 
 PROMPT = (
     "a teenaged boy in a torn coarse hemp robe standing on mossy stone steps, "

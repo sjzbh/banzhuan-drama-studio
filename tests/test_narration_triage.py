@@ -104,7 +104,7 @@ class NarrationTriageTests(unittest.TestCase):
         self.assertEqual(narration["lines"][0]["text"], SENTENCES[0]["text"])
         self.assertEqual(
             narration["counts"],
-            {"visual": 1, "dialogue": 1, "text": 0, "voiceover": 1, "cut": 0},
+            {"visual": 1, "dialogue": 1, "text": 0, "graphic": 0, "voiceover": 1, "cut": 0},
         )
 
     def test_second_run_is_cached_unless_forced(self):

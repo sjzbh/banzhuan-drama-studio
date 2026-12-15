@@ -73,7 +73,7 @@ safetensors 0.8.0
    它靠 `python312._pth` 固化搜索路径。所以 vendor 目录必须在脚本里手动注入：
 
    ```python
-   sys.path.insert(0, r"G:\harness\prompt-darkroom\tools\render\vendor")
+   sys.path.insert(0, r"tools\render\vendor")
    ```
 
 2. **HuggingFace 正式站被墙**
@@ -356,7 +356,7 @@ ROCm 驱动在显存完全耗尽时，连释放操作需要的临时缓冲都申
 
 ## 7. 代码资产
 
-全部在 `G:\harness\prompt-darkroom\tools\render\`：
+全部在 `tools\render\`：
 
 | 文件 | 用途 | 状态 |
 |---|---|---|
@@ -401,7 +401,7 @@ ComfyUI 侧的相关资产（不要动）：
 **做法**：现在缓存目录已可写，跑两遍：
 
 ```powershell
-cd G:\harness\prompt-darkroom\tools\render
+cd tools\render
 # 第 1 遍：付 find 的钱，把 perf db 写出来
 & "G:\ComfyUI\python_embeded\python.exe" p0_split.py --mode pipe --steps 4
 # 第 2 遍：新进程，看能不能直接复用

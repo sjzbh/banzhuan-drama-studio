@@ -65,8 +65,8 @@ def coco_to_op18(kp: np.ndarray) -> dict[str, list[float]]:
 
 
 def main(argv: list[str]) -> None:
-    src = Path(argv[1] if len(argv) > 1 else r"G:\harness\.tmp\lora-gen\real")
-    dst = Path(argv[2] if len(argv) > 2 else r"G:\harness\.tmp\lora-gen\skeletons")
+    src = Path(argv[1] if len(argv) > 1 else r"<workspace>\.tmp\lora-gen\real")
+    dst = Path(argv[2] if len(argv) > 2 else r"<workspace>\.tmp\lora-gen\skeletons")
     limit = int(argv[argv.index("--limit") + 1]) if "--limit" in argv else 0
 
     from rtmlib import Wholebody

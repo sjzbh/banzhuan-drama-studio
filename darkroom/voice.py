@@ -11,7 +11,7 @@ without regenerating the picture.  This module keeps the model layer replaceable
       -> fit to the shot that is actually in the cut (atempo <= 1.18x)
       -> dialogue track + subtitles + QC + compose
 
-2026-12-05: 接回漫剧流水线。模型仍住在 ``G:\\harness\\大肥鱼数字形象\\voice``
+2026-12-05: 接回漫剧流水线。模型仍住在 ``<VOICE_ROOT>``
 （``voiceRoot`` 可改），主服务只跑数据层，不 import torch；真实引擎走独立 venv
 的常驻 worker（``--serve``，模型只加载一次），兼容旧的「一句一进程」。
 """
@@ -2103,6 +2103,7 @@ def synthesize_plan(
     only_missing: bool = True,
     progress: Callable[[dict[str, Any]], None] | None = None,
     line_ids: Iterable[str] | None = None,
+    split_line_ids: Iterable[str] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else build_plan(episode, config)
@@ -2123,7 +2124,9 @@ def synthesize_plan(
         takes_per_line = max(1, min(3, int(settings.get("voiceTakes") or 1)))
     except (TypeError, ValueError):
         takes_per_line = 1
-    segment_mode = "split" if str(settings.get("voiceSegmentMode") or "").lower() == "split" else "prompt"
+    # 整集配音永远走常规模式（一句话一条 take，成本可预估）。
+    # 分段合成只作为单句「精修」：调用方必须显式传 split_line_ids。
+    split_wanted = {str(value) for value in (split_line_ids or [])}
     errors: list[str] = []
     total_lines = len(lines)
     done_lines = 0
@@ -2220,7 +2223,7 @@ def synthesize_plan(
                     continue
             try:
                 use_split = (
-                    segment_mode == "split"
+                    str(line.get("id")) in split_wanted
                     and len(line_segments) > 1
                     and engine_name in API_ENGINE_NAMES
                 )
@@ -3437,4 +3440,3 @@ def start_local_install(config: Any, name: str) -> dict[str, Any]:
 
 def local_install_job(name: str) -> dict[str, Any]:
     return dict(_INSTALL_JOBS.get(name) or {})
-

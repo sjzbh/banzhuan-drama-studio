@@ -4,8 +4,8 @@
 在本机构建：
 
     python -m PyInstaller --noconfirm ^
-      --distpath G:\\harness\\.tmp\\pkg-win ^
-      --workpath G:\\harness\\.tmp\\pkg-win-work ^
+      --distpath out ^
+      --workpath work ^
       packaging\\windows\\BanzhuanStudio.spec
 
 需要 packaging/windows/bin/ffmpeg.exe（CI 会现下，本机可直接放一份）。

@@ -224,7 +224,7 @@ takes           [{id, videoId, videoFile, videoUrl, duration, created, trashed}]
 ## 6. 验证
 
 ```powershell
-cd G:\harness\prompt-darkroom
+cd <workspace>\prompt-darkroom
 $env:PYTHONIOENCODING = "utf-8"
 python -m unittest discover -s tests -p "test_shorts_check.py" -v
 python -m unittest discover -s tests -p "test_shorts.py" -v

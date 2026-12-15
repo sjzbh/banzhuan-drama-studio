@@ -7,16 +7,16 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
-os.environ.setdefault("MIOPEN_USER_DB_PATH", r"G:\harness\prompt-darkroom\tools\render\miopen_db")
+os.environ.setdefault("MIOPEN_USER_DB_PATH", r"tools\render\miopen_db")
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, r"G:\harness\prompt-darkroom\tools\render\vendor")
+sys.path.insert(0, r"tools\render\vendor")
 
-LOG = Path(r"G:\harness\prompt-darkroom\tools\render\diag.log")
+LOG = Path(r"tools\render\diag.log")
 _T0 = time.time()
 
 
@@ -48,7 +48,7 @@ def main() -> None:
     ckpt = r"G:\ComfyUI\ComfyUI\models\checkpoints\Juggernaut-XL_v9.safetensors"
     controlnet_path = r"G:\ComfyUI\ComfyUI\models\controlnet\controlnet-openpose-sdxl.safetensors"
     vae_path = r"G:\ComfyUI\ComfyUI\models\vae\sdxl-vae-fp16-fix.safetensors"
-    pose_path = Path(r"G:\harness\prompt-darkroom\tools\render\test_pose.png")
+    pose_path = Path(r"tools\render\test_pose.png")
 
     log("① 加载 ControlNet")
     controlnet = ControlNetModel.from_single_file(controlnet_path, torch_dtype=torch.float16)
@@ -113,7 +113,7 @@ def main() -> None:
     log(f"⑧ 解码完成 {tuple(image.shape)}")
     image = (image / 2 + 0.5).clamp(0, 1).cpu().permute(0, 2, 3, 1).numpy()[0]
     Image.fromarray((image * 255).round().astype("uint8")).save(
-        r"G:\harness\prompt-darkroom\tools\render\test_out3.png"
+        r"tools\render\test_out3.png"
     )
     log("⑨ 已保存 test_out3.png")
     log("=== 全部完成 ===")

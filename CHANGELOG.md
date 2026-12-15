@@ -1,0 +1,39 @@
+# Changelog
+
+## v0.3.0 — 整改版（2026-12-15）
+
+### 止血
+- 清理工作树：删除 `patch_refvideo*.py`、运行日志与未引用过程截图；一次性
+  `_patch_*.py` 从工作区根目录移入本地 `_work/legacy-patch-scripts-20261215/`。
+- `.gitignore` 禁止 mp4/mov/wav/mp3 等媒体、`docs/_*.png`、`patch_*.py`、`_patch_*.py`
+  再进入 Git；删除 19 个未被引用的 docs 图片。
+- `reference_video` 的 provider 半成品从 `main` 收回，原型保留在
+  `feature/reference-video` 分支；v0.3.0 不夹带未闭环功能。
+- 版本号统一到 0.3.0。
+
+### 工程底座
+- CI：新增 Linux `linux-test`（compileall、622 条 unittest、node --check、前端模块图、
+  API 文档漂移）；打包 workflow 的 windows/macos job 依赖同一套测试。
+- 持久任务队列：`registry.sqlite` WAL + `jobs` 表 + 独立 Worker；覆盖库视频、
+  分镜视频、短视频，启动时从磁盘恢复未完成任务。
+- 拆分：路由迁到 `darkroom/routes/`（ manifest 204 条路径 / 246 个方法-路径对）；
+  `pipeline.py` 595 KB → 54.5 KB + `darkroom/drama/` 六个阶段；
+  `app.js` 768 KB → 0.3 KB 入口 + 12 个 ES modules；`shorts.js` 同样模块化。
+- API 文档：`tools/check_api_docs.py` 从 AST 生成 manifest 和本文件索引；
+  `GET /api` 也读取同一份 manifest。
+- Provider：错误分类、带抖动指数退避、文本/生图主备路由、旧路径清理。
+
+### 产品收敛
+- 整集配音固定常规模式；`split` 只在单句「精修」按钮触发。
+- README 明确“逐字可控配音与音色一致，不承诺口型同步”；新增 LIPSYNC 路线。
+- 同场自动衔接开关（默认关）：同拍多镜自动串成长镜头链，换拍重起新链。
+- MCP stdio Server（工具 11 个，资源 3 个 + 3 个资源模板）与测试。
+- 便携版补 FFmpeg GPLv3 全文/来源说明；启动日志去特殊字符并做安全控制台编码。
+- 重写 README 为 3 分钟最小 Demo；长版说明移至 `docs/README-FULL.md`。
+
+### 已知未完成 / 未验证
+- 60–90 秒真实演示视频：镜头脚本与录制检查已写（`docs/DEMO.md`），尚未录制上传。
+- `awesome-*` 收录 PR：需要 GitHub 账号与已发布的 v0.3.0，尚未提交。
+- 真实付费 API 冒烟：本轮只跑 Fake Ark/DeepSeek 测试；Agent Plan 新额度需在
+  12-24 之后用真实 Key 验证。
+- 本地未跑浏览器自动化；前端以 `node --check` + ESM 图链接/求值测试验证。

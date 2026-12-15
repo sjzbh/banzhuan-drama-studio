@@ -160,7 +160,7 @@ def main() -> int:
             {
                 "image_provider": "comfy",
                 "comfy_host": args.host,
-                "comfy_input_dir": r"G:\harness\.tmp\comfy-in",
+                "comfy_input_dir": r"<workspace>\.tmp\comfy-in",
                 "comfy_ckpt": "sd_xl_base_1.0.safetensors",
                 "comfy_autostart": False,
                 "request_timeout": 600,

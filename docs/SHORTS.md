@@ -145,7 +145,7 @@ POST https://open.douyin.com/api/douyin/v1/video/create_video/?open_id=...
 ## 测试
 
 ```powershell
-cd G:\harness\prompt-darkroom
+cd <workspace>\prompt-darkroom
 $env:PYTHONIOENCODING = "utf-8"
 python -m unittest discover -s tests -p "test_shorts*.py" -v
 python -m unittest discover -s tests -p "test_publish.py" -v

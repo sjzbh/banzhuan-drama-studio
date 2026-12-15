@@ -2,13 +2,13 @@
   {
     "name": "集市",
     "id": "i0337",
-    "copy": "G:\\harness\\prompt-darkroom\\docs\\clean_集市_无人.png",
-    "reference": "G:\\harness\\prompt-darkroom\\docs\\scene_集市_世界母版裁切.png"
+    "copy": "docs/clean_集市_无人.png",
+    "reference": "docs/scene_集市_世界母版裁切.png"
   },
   {
     "name": "主街",
     "id": "i0338",
-    "copy": "G:\\harness\\prompt-darkroom\\docs\\clean_主街_无人.png",
-    "reference": "G:\\harness\\prompt-darkroom\\docs\\scene_主街_世界母版裁切.png"
+    "copy": "docs/clean_主街_无人.png",
+    "reference": "docs/scene_主街_世界母版裁切.png"
   }
 ]

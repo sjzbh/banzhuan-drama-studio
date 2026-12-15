@@ -19,9 +19,9 @@ import wave
 from pathlib import Path
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, r"G:\harness\prompt-darkroom")
+sys.path.insert(0, r"<workspace>\prompt-darkroom")
 
-PROJECT = Path(r"G:\harness\prompt-darkroom")
+PROJECT = Path(r"<workspace>\prompt-darkroom")
 VAULT = Path(r"C:\Users\30244\AppData\Local\BanzhuanStudio\vault")
 FFMPEG = "ffmpeg"
 

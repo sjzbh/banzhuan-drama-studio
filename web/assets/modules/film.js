@@ -1,0 +1,3727 @@
+/* film module — split from the former app.js. Maintain this file directly. */
+import { $, $$, copyText, escapeAttr, escapeHtml, pad, relativeTime } from "./utils.js";
+import { api, state } from "./store.js";
+import { closeModal, confirmDialog, lookText, openModal, refreshStats, styleLabel, toast } from "./ui.js";
+import { openSettings, setView } from "./library.js";
+import { saveFilmStoryboard, scheduleFilmPoll, stopFilmPolling, viewFilmChapter } from "./voice.js";
+import { renderAssetWorkbench } from "./workbench.js";
+
+export const FILM_SCENE_LABELS = {
+  draft: "未生成",
+  queued: "排队中",
+  running: "生成中",
+  succeeded: "已完成",
+  failed: "失败",
+  expired: "已过期",
+};
+
+export const FILM_EPISODE_LABELS = {
+  plan: "节拍规划",
+  storyboard: "分镜草稿",
+  cast_ready: "角色就绪",
+  generating: "生成中",
+  scenes_ready: "分镜就绪",
+  scene_error: "有分镜失败",
+  composed: "已合成",
+};
+
+export function filmPendingScenes(episode = state.film.episode) {
+  return (episode?.scenes || []).filter((scene) => ["queued", "running"].includes(scene.status));
+}
+
+export function updateFilmChapterCount() {
+  const length = ($("#film-chapter")?.value || "").length;
+  const target = $("#film-chapter-count");
+  if (target) target.textContent = `${length.toLocaleString("zh-CN")} 字符`;
+}
+
+export function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error(`读取 ${file.name} 失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function applyFilmDocuments(documents) {
+  const chapter = $("#film-chapter");
+  const status = $("#film-drop-status");
+  if (!chapter) return;
+  const docs = (documents || []).filter((item) => String(item?.text || "").trim());
+  if (!docs.length) throw new Error("没有从文件里提取到可用正文。");
+  const text = docs.map((item) => String(item.text || "")).join("\n\n\n").trim();
+  const warnings = docs.flatMap((item) => (Array.isArray(item.warnings) ? item.warnings : []));
+  chapter.value = text;
+  chapter.dispatchEvent(new Event("input", { bubbles: true }));
+  state.film.chapters = docs.map((item) => ({
+    title: String(item.title || item.filename || "").replace(/\.[^.]+$/, "").trim(),
+    text: String(item.text || ""),
+  }));
+  state.film.chapterText = text;
+  if (!$("#film-title").value.trim() && docs[0]?.title) $("#film-title").value = docs[0].title;
+  if (status) {
+    status.textContent = `✓ ${docs.length} 个文件`;
+    status.title = warnings.join("\n");
+  }
+  if (warnings.length) toast(warnings.join(" "), "info", 6500);
+  if (text.length > 30000) {
+    toast("导入正文超过 30,000 字符；请先截取单章再分析。", "info", 6500);
+  }
+  toast(`已解析 ${docs.length} 个文件，共 ${text.length.toLocaleString("zh-CN")} 字符。`, "success", 4500);
+  chapter.focus();
+}
+
+export async function importFilmFiles(fileList) {
+  const files = Array.from(fileList || []).filter((file) => file && file.size >= 0);
+  if (!files.length || state.film.importing) return;
+  const zone = $("#film-dropzone");
+  const status = $("#film-drop-status");
+  const input = $("#film-file-input");
+  const chapter = $("#film-chapter");
+  if (!zone || !chapter) return;
+  if (state.film.busy) {
+    toast("流水线正在执行当前步骤，稍后再导入文件。", "info");
+    return;
+  }
+  const oversized = files.find((file) => file.size > 20 * 1024 * 1024);
+  if (oversized) {
+    toast(`${oversized.name} 超过 20 MB，无法解析。`, "error", 6000);
+    return;
+  }
+  if (chapter.value.trim()) {
+    const replace = await confirmDialog({
+      kicker: "IMPORT / REPLACE",
+      title: "替换当前正文？",
+      message: `正文里已有 ${chapter.value.length.toLocaleString("zh-CN")} 个字符。导入 ${files.length} 个文件会替换当前正文；章节名不会被覆盖。`,
+      confirmLabel: "替换正文",
+    });
+    if (!replace) return;
+  }
+  state.film.importing = true;
+  zone.classList.add("is-busy");
+  zone.classList.remove("is-error");
+  status?.classList.remove("is-error");
+  const documents = [];
+  try {
+    for (const file of files) {
+      if (status) status.textContent = `解析 ${file.name.slice(0, 18)}…`;
+      const data = await readFileAsDataUrl(file);
+      const result = await api("/api/documents/extract", {
+        method: "POST",
+        body: { filename: file.name, data },
+      });
+      documents.push(result);
+    }
+    applyFilmDocuments(documents);
+  } catch (error) {
+    if (status) {
+      status.textContent = "解析失败";
+      status.title = error.message;
+    }
+    zone.classList.add("is-error");
+    toast(error.message, "error", 7000);
+  } finally {
+    state.film.importing = false;
+    zone.classList.remove("is-busy", "is-dragging");
+    if (input) input.value = "";
+  }
+}
+
+export async function importFilmSourcePaths(paths) {
+  if (!paths.length || state.film.importing) return false;
+  const zone = $("#film-dropzone");
+  const status = $("#film-drop-status");
+  const chapter = $("#film-chapter");
+  if (!zone || !chapter) return false;
+  if (state.film.busy) {
+    toast("流水线正在执行当前步骤，稍后再导入文件。", "info");
+    return false;
+  }
+  if (chapter.value.trim()) {
+    const replace = await confirmDialog({
+      kicker: "IMPORT / REPLACE",
+      title: "替换当前正文？",
+      message: `正文里已有 ${chapter.value.length.toLocaleString("zh-CN")} 个字符。从原文仓库导入 ${paths.length} 个文件会替换当前正文；章节名不会被覆盖。`,
+      confirmLabel: "替换正文",
+    });
+    if (!replace) return false;
+  }
+  state.film.importing = true;
+  zone.classList.add("is-busy");
+  zone.classList.remove("is-error");
+  status?.classList.remove("is-error");
+  if (status) status.textContent = "正在读取原文仓库…";
+  try {
+    const data = await api("/api/sources/import", {
+      method: "POST",
+      body: { paths },
+    });
+    applyFilmDocuments(data.documents || []);
+    return true;
+  } catch (error) {
+    if (status) {
+      status.textContent = "读取失败";
+      status.title = error.message;
+    }
+    zone.classList.add("is-error");
+    toast(error.message, "error", 7000);
+    return false;
+  } finally {
+    state.film.importing = false;
+    zone.classList.remove("is-busy", "is-dragging");
+  }
+}
+
+export function sourceSizeLabel(size) {
+  const value = Number(size) || 0;
+  if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
+  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+  return `${value} B`;
+}
+
+export async function openFilmSourceBrowser() {
+  if (state.film.importing) return;
+  let data;
+  try {
+    data = await api("/api/sources");
+  } catch (error) {
+    toast(error.message, "error", 8000);
+    openSettings({ hint: "在「原文仓库 / CHAPTER SOURCE FOLDER」里填好原文文件夹；留空则使用数据目录里的 vault/chapters。" });
+    return;
+  }
+  const selected = new Set();
+  let currentPath = data.current || "";
+  const body = `
+    <div class="source-browser">
+      <div class="source-browser-head">
+        <span class="mini-label">SOURCE ROOT</span>
+        <code id="source-browser-root">${escapeHtml(data.root || "")}</code>
+        <span class="source-browser-current" id="source-browser-current">/</span>
+      </div>
+      <div class="source-browser-list" id="source-browser-list"></div>
+      <p class="field-hint">只读取「原文仓库」里的文件，不会复制到安装目录。点文件夹进入；点文件多选；导入后正文仍会保存到数据目录的 vault/chapters。</p>
+    </div>`;
+  openModal({
+    kicker: "SOURCE / CHAPTER REPOSITORY",
+    title: "从原文仓库导入章节",
+    lede: "这里显示的是设置里的原文仓库文件夹，不会随软件安装位置变化。",
+    body,
+    wide: true,
+    footer: `<span class="foot-note" id="source-browser-note">已选 0 个文件</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="source-browser-import" disabled>从仓库导入</button></div>`,
+    onMount: (layer) => {
+      const list = $("#source-browser-list", layer);
+      const note = $("#source-browser-note", layer);
+      const importButton = $("#source-browser-import", layer);
+      const sync = () => {
+        if (note) note.textContent = `已选 ${selected.size} 个文件`;
+        if (importButton) {
+          importButton.disabled = selected.size === 0;
+          importButton.textContent = selected.size ? `从仓库导入（${selected.size}）` : "从仓库导入";
+        }
+        for (const button of $$("[data-source-file]", layer)) {
+          button.classList.toggle("is-selected", selected.has(button.dataset.sourceFile));
+        }
+      };
+      const render = async (path) => {
+        if (!list) return;
+        list.innerHTML = `<p class="field-hint">正在读取…</p>`;
+        try {
+          const listing = await api(`/api/sources?path=${encodeURIComponent(path || "")}`);
+          currentPath = listing.current || "";
+          const rootLabel = $("#source-browser-root", layer);
+          const currentLabel = $("#source-browser-current", layer);
+          if (rootLabel) rootLabel.textContent = listing.root || "";
+          if (currentLabel) currentLabel.textContent = `/${currentPath}`;
+          const entries = listing.entries || [];
+          const rows = [];
+          if (currentPath) {
+            rows.push(`<button type="button" class="source-browser-row is-dir" data-source-dir="${escapeAttr(listing.parent || "")}"><span class="source-browser-kind">↑</span><b>上一级</b><small></small></button>`);
+          }
+          for (const entry of entries) {
+            if (entry.type === "dir") {
+              rows.push(`<button type="button" class="source-browser-row is-dir" data-source-dir="${escapeAttr(entry.path)}"><span class="source-browser-kind">DIR</span><b>${escapeHtml(entry.name)}</b><small></small></button>`);
+            } else {
+              const active = selected.has(entry.path) ? " is-selected" : "";
+              rows.push(`<button type="button" class="source-browser-row${active}" data-source-file="${escapeAttr(entry.path)}"><span class="source-browser-kind">TXT</span><b>${escapeHtml(entry.name)}</b><small>${escapeHtml(sourceSizeLabel(entry.size))}${entry.modified ? ` · ${escapeHtml(entry.modified)}` : ""}</small></button>`);
+            }
+          }
+          list.innerHTML = rows.length ? rows.join("") : `<div class="film-empty"><span class="empty-glyph">▤</span><h3>这个文件夹没有可导入的章节</h3><p>支持 TXT / MD / DOCX / ODT / RTF / HTML / PDF。目录为空或只有不支持的文件。</p></div>`;
+          sync();
+        } catch (error) {
+          list.innerHTML = `<div class="film-empty"><span class="empty-glyph">!</span><h3>读不到这个文件夹</h3><p>${escapeHtml(error.message)}</p></div>`;
+        }
+      };
+      list?.addEventListener("click", (event) => {
+        const dir = event.target.closest("[data-source-dir]");
+        if (dir) {
+          render(dir.dataset.sourceDir || "");
+          return;
+        }
+        const file = event.target.closest("[data-source-file]");
+        if (!file) return;
+        const path = file.dataset.sourceFile;
+        if (selected.has(path)) selected.delete(path);
+        else selected.add(path);
+        sync();
+      });
+      importButton?.addEventListener("click", async () => {
+        const paths = [...selected];
+        if (!paths.length) return;
+        importButton.disabled = true;
+        const ok = await importFilmSourcePaths(paths);
+        if (ok) closeModal();
+        else importButton.disabled = false;
+      });
+      render(currentPath);
+    },
+  });
+}
+
+export function bindFilmFileDrop() {
+  const zone = $("#film-dropzone");
+  const input = $("#film-file-input");
+  const chapter = $("#film-chapter");
+  if (!zone || !input || !chapter) return;
+  const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes("Files");
+  const showDrag = (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    zone.classList.add("is-dragging");
+  };
+  const hideDrag = () => zone.classList.remove("is-dragging");
+  zone.addEventListener("click", (event) => {
+    if (state.film.importing) return;
+    if (event.target.closest("#film-file-pick")) {
+      event.stopPropagation();
+      input.click();
+      return;
+    }
+    openFilmSourceBrowser();
+  });
+  $("#film-file-pick")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!state.film.importing) input.click();
+  });
+  $("#film-file-pick")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!state.film.importing) input.click();
+    }
+  });
+  zone.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (!state.film.importing) openFilmSourceBrowser();
+    }
+  });
+  zone.addEventListener("dragenter", showDrag);
+  zone.addEventListener("dragover", showDrag);
+  zone.addEventListener("dragleave", (event) => {
+    if (!zone.contains(event.relatedTarget)) hideDrag();
+  });
+  zone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    hideDrag();
+    importFilmFiles(event.dataTransfer?.files);
+  });
+  input.addEventListener("change", () => {
+    importFilmFiles(input.files);
+    input.value = "";
+  });
+  chapter.addEventListener("dragover", (event) => {
+    if (hasFiles(event)) showDrag(event);
+  });
+  chapter.addEventListener("dragleave", hideDrag);
+  chapter.addEventListener("drop", (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    hideDrag();
+    importFilmFiles(event.dataTransfer?.files);
+  });
+}
+
+export async function loadVideos() {
+  if (state.videos.loading) return;
+  state.videos.loading = true;
+  try {
+    const data = await api("/api/videos");
+    state.videos.items = data.videos || [];
+    state.videos.loaded = true;
+    renderVideos();
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  } finally {
+    state.videos.loading = false;
+  }
+}
+
+export function renderVideos() {
+  const grid = $("#video-grid");
+  const count = $("#video-count");
+  if (!grid) return;
+  const items = state.videos.items || [];
+  if (count) count.textContent = `${items.length} 段`;
+  if (!items.length) {
+    grid.innerHTML = `<div class="film-empty"><span class="empty-glyph">▷</span><p class="eyebrow">NO VIDEO YET</p><h3>还没有影像</h3><p>在人物卡生成场景视频，或在漫剧流水线合成成片后，会出现在这里。</p></div>`;
+    return;
+  }
+  grid.innerHTML = items.map((video) => `<article class="video-library-card">
+    <video controls preload="metadata" src="${escapeAttr(video.videoUrl)}"></video>
+    <div class="video-library-meta">
+      <b>${escapeHtml(video.title || video.id)}</b>
+      <small>${escapeHtml(video.mode || "video")} · ${Number(video.duration) || 0}s · ${escapeHtml(video.resolution || "")} · ${relativeTime(video.created)}</small>
+    </div>
+  </article>`).join("");
+}
+
+export const ASSET_CATEGORY_LABELS = {
+  face: "脸型",
+  hair: "发型",
+  body: "体型",
+  costume: "服装",
+  palette: "色板",
+  prop: "道具",
+};
+
+export async function loadAssets() {
+  if (state.assets.loading) return;
+  state.assets.loading = true;
+  try {
+    const data = await api("/api/assets");
+    state.assets.items = data.assets || [];
+    state.assets.summary = data.summary || null;
+    state.assets.loaded = true;
+    await loadAssetCharacters();
+    if (!state.assets.current && state.assets.items.length) {
+      state.assets.current = state.assets.items[0];
+    }
+    renderAssets();
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  } finally {
+    state.assets.loading = false;
+  }
+}
+
+export function assetFilteredItems() {
+  const q = state.assets.q.trim().toLowerCase();
+  return (state.assets.items || []).filter((item) => {
+    if (state.assets.category && item.category !== state.assets.category) return false;
+    if (!q) return true;
+    const haystack = [
+      item.id,
+      item.name,
+      item.summary,
+      item.prompt,
+      Object.values(item.params || {}).join(" "),
+      (item.tags || []).join(" "),
+    ].join(" ").toLowerCase();
+    return haystack.includes(q);
+  });
+}
+
+export function renderAssets() {
+  renderAssetCats();
+  renderAssetList();
+  renderAssetDetail();
+}
+
+export function renderAssetCats() {
+  const container = $("#asset-cats");
+  if (!container) return;
+  const summary = state.assets.summary || { categories: [], total: 0 };
+  const categories = summary.categories || [];
+  container.innerHTML = `<button type="button" class="asset-cat${state.assets.category === "" ? " is-active" : ""}" data-asset-cat="">全部 <span>${summary.total || 0}</span></button>`
+    + categories.map((item) => `<button type="button" class="asset-cat${state.assets.category === item.key ? " is-active" : ""}" data-asset-cat="${escapeAttr(item.key)}">${escapeHtml(item.label)} <span>${item.count || 0}</span></button>`).join("");
+}
+
+export function renderAssetList() {
+  const container = $("#asset-list");
+  const count = $("#asset-count");
+  if (!container) return;
+  const items = assetFilteredItems();
+  if (count) count.textContent = `${items.length} 张`;
+  if (!items.length) {
+    container.innerHTML = `<p class="film-history-empty">没有匹配的资产。点“新建资产卡”开始。</p>`;
+    return;
+  }
+  container.innerHTML = items.map((item) => {
+    const active = state.assets.current?.id === item.id;
+    return `<div class="asset-item${active ? " is-active" : ""}" role="button" tabindex="0" draggable="true" data-asset-id="${escapeAttr(item.id)}">
+      <span class="asset-thumb">${item.coverUrl ? `<img src="${escapeAttr(item.coverUrl)}" alt="${escapeAttr(item.name || "")}" loading="lazy">` : `<span>${escapeHtml(String(item.id).split("-")[0])}</span>`}</span>
+      <span class="asset-code">${escapeHtml(item.id)}</span>
+      <span class="asset-item-copy"><b>${escapeHtml(item.name || "未命名")}</b><small>${escapeHtml((ASSET_CATEGORY_LABELS[item.category] || item.category) + " · " + String(item.summary || item.prompt || "").slice(0, 34))}</small></span>
+    </div>`;
+  }).join("");
+}
+
+export function renderAssetDetail() {
+  const container = $("#asset-detail");
+  const item = state.assets.current;
+  const title = $("#asset-board-title");
+  const summary = $("#asset-board-summary");
+  const badge = $("#asset-code-badge");
+  const copy = $("#asset-copy");
+  const remove = $("#asset-delete");
+  if (!container) return;
+  if (state.assets.mode === "work") {
+    if (title) title.textContent = "工作台";
+    if (summary) summary.textContent = "人物 / 场景 / 道具的就绪度。缺什么就地补。";
+    if (badge) badge.textContent = "WORK";
+    if (copy) copy.disabled = true;
+    if (remove) remove.disabled = true;
+    container.innerHTML = renderAssetWorkbench();
+    return;
+  }
+  const isNew = !item || !item.id;
+  if (copy) copy.disabled = isNew;
+  if (remove) remove.disabled = isNew;
+  if (!item) {
+    if (title) title.textContent = "选一个资产";
+    if (summary) summary.textContent = "资产按类别顺序编号；人物卡挂上编号后，参考图和分镜会引用同一段描述。";
+    if (badge) badge.textContent = "EMPTY";
+    container.innerHTML = `<div class="film-empty"><span class="empty-glyph">⌗</span><p class="eyebrow">FACE · HAIR · BODY · COST · PAL · PROP</p><h3>先建一张资产卡</h3><p>脸型定骨相，发型定识别度，服装和色板定季风，道具定跨集记忆点。</p></div>`;
+    return;
+  }
+  if (title) title.textContent = isNew ? "新建资产卡" : item.name || "未命名资产";
+  if (summary) {
+    summary.textContent = isNew
+      ? "编号会在保存后自动生成。"
+      : `${item.id} · ${ASSET_CATEGORY_LABELS[item.category] || item.category} · 更新 ${relativeTime(item.updated)}`;
+  }
+  if (badge) badge.textContent = isNew ? "NEW" : item.id;
+  const categories = (state.assets.summary?.categories || []).map((entry) => entry.key);
+  if (!categories.length) categories.push("face", "hair", "body", "costume", "palette", "prop");
+  const paramsText = Object.entries(item.params || {}).map(([key, value]) => `${key}: ${value}`).join("\n");
+  container.innerHTML = `<div class="asset-editor">
+    <div class="asset-editor-grid">
+      <label class="film-field"><span>CATEGORY / 类别</span><select id="asset-category">${categories.map((key) => `<option value="${escapeAttr(key)}"${key === item.category ? " selected" : ""}>${escapeHtml(ASSET_CATEGORY_LABELS[key] || key)}</option>`).join("")}</select></label>
+      <label class="film-field"><span>NAME / 名称</span><input id="asset-name" maxlength="60" value="${escapeAttr(item.name || "")}" placeholder="如：清俊瓜子脸"></label>
+    </div>
+    <label class="film-field"><span>SUMMARY / 一句话</span><input id="asset-summary" maxlength="160" value="${escapeAttr(item.summary || "")}" placeholder="窄下颌、直鼻、薄唇"></label>
+    <label class="film-field"><span>PARAMS / 参数（每行“键: 值”）</span><textarea id="asset-params" rows="6" placeholder="脸型: 瓜子脸&#10;眼型: 杏眼&#10;肤色: 冷白">${escapeHtml(paramsText)}</textarea></label>
+    <label class="film-field"><span>PROMPT / 展开提示词（留空则用参数拼接）</span><textarea id="asset-prompt" rows="4" placeholder="瓜子脸，杏眼，直鼻，薄唇，冷白肤色">${escapeHtml(item.prompt || "")}</textarea></label>
+    <label class="film-field"><span>TAGS / 标签（逗号分隔）</span><input id="asset-tags" maxlength="160" value="${escapeAttr((item.tags || []).join("，"))}" placeholder="男主，清冷，少年感"></label>
+    <label class="film-field"><span>NOTES / 备注</span><textarea id="asset-notes" rows="2" placeholder="使用范围、禁用场景、和谁搭配">${escapeHtml(item.notes || "")}</textarea></label>
+    <div class="asset-cover-row">
+      <div class="asset-cover">${item.coverUrl ? `<img src="${escapeAttr(item.coverUrl)}" alt="${escapeAttr(item.name || "")}">` : `<span>NO IMAGE</span>`}</div>
+      <div class="asset-cover-actions">
+        <button type="button" class="button button-outline" data-asset-pick-image="1">从影像档案选封面</button>
+        ${(item.imageIds || []).length ? `<button type="button" class="button button-ghost" data-asset-clear-image="1">清除封面</button>` : ""}
+      </div>
+    </div>
+    <div class="asset-editor-actions"><button type="button" class="button button-accent" data-asset-save="1">保存资产</button></div>
+  </div>`;
+}
+
+export async function loadAssetCharacters() {
+  try {
+    const data = await api("/api/characters?limit=200");
+    state.assets.characters = data.items || [];
+  } catch (error) {
+    state.assets.characters = [];
+  }
+}
+
+export async function applyAssetToCharacter(characterId, assetId) {
+  const asset = (state.assets.items || []).find((item) => item.id === assetId);
+  const character = (state.assets.characters || []).find((item) => item.id === characterId);
+  if (!asset || !character) return;
+  if (asset.category === "costume") {
+    const confirmed = await confirmDialog({
+      kicker: "ASSET / WARDROBE",
+      title: `给「${character.name}」换上「${asset.name}」？`,
+      message: `会调用一次 Seedream，用人物卡的参考图生成穿着 ${asset.id} 的新造型，并把这个编号挂到人物卡。图片额度会消耗一次。`,
+      confirmLabel: "生成新造型",
+    });
+    if (!confirmed) return;
+    toast(`正在为「${character.name}」生成新造型…`, "info", 60000);
+    try {
+      const data = await api(`/api/characters/${encodeURIComponent(characterId)}/looks`, {
+        method: "POST",
+        body: {
+          name: asset.name,
+          outfit: asset.prompt,
+          assetIds: [asset.id],
+          attachAssets: true,
+        },
+      });
+      await loadAssetCharacters();
+      renderAssetDetail();
+      toast(`已生成 ${asset.id} 新造型；人物卡已挂载编号。`, "success", 6500);
+    } catch (error) {
+      toast(error.message, "error", 7000);
+    }
+    return;
+  }
+  try {
+    const detail = await api(`/api/characters/${encodeURIComponent(characterId)}`);
+    const assets = detail.character?.assets || {};
+    if (asset.category === "face" || asset.category === "hair" || asset.category === "body") {
+      assets[asset.category] = asset.id;
+    } else if (asset.category === "prop") {
+      const props = new Set(assets.props || []);
+      props.add(asset.id);
+      assets.props = [...props];
+    } else if (asset.category === "costume") {
+      const costumes = new Set(assets.costumes || []);
+      costumes.add(asset.id);
+      assets.costumes = [...costumes];
+    }
+    await api(`/api/characters/${encodeURIComponent(characterId)}`, {
+      method: "PUT",
+      body: { assets },
+    });
+    await loadAssetCharacters();
+    renderAssetDetail();
+    toast(`已把 ${asset.id} 挂到「${character.name}」；去人物卡生成角色图即可用上。`, "success", 6000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export async function openAssetImagePicker() {
+  const item = state.assets.current;
+  if (!item) return;
+  let data;
+  try {
+    data = await api("/api/images?limit=300&sort=newest");
+  } catch (error) {
+    toast(error.message, "error");
+    return;
+  }
+  const images = data.items || [];
+  let chosen = (item.imageIds || [])[0] || "";
+  openModal({
+    kicker: "ASSET / COVER",
+    title: "从影像档案选封面",
+    lede: "资产卡可以带一张参考图；拖动到人物卡时，这张图会显示在卡片上。",
+    body: `<div class="cast-picker-grid">${images.length ? images.map((image) => `<button type="button" class="cast-picker-card${chosen === image.id ? " is-selected" : ""}" data-asset-pick="${escapeAttr(image.id)}"><img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title)}" loading="lazy"><span>${escapeHtml(image.title)}</span></button>`).join("") : `<div class="char-links-empty" style="grid-column:1/-1">影像档案还是空的。</div>`}</div>`,
+    footer: `<span class="foot-note">点击选中 · 保存后写入资产卡</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="asset-pick-confirm">使用这张</button></div>`,
+    onMount: (layer) => {
+      layer.addEventListener("click", (event) => {
+        const option = event.target.closest("[data-asset-pick]");
+        if (!option) return;
+        chosen = option.dataset.assetPick;
+        for (const card of layer.querySelectorAll(".cast-picker-card")) {
+          card.classList.toggle("is-selected", card.dataset.assetPick === chosen);
+        }
+      });
+      $("#asset-pick-confirm", layer)?.addEventListener("click", () => {
+        if (!chosen) return;
+        item.imageIds = [chosen];
+        const picked = images.find((image) => image.id === chosen);
+        item.coverUrl = picked?.thumbUrl || null;
+        closeModal();
+        renderAssetDetail();
+        toast("封面已选；点“保存资产”写入。", "success", 4000);
+      });
+    },
+  });
+}
+
+export function parseAssetParams(text) {
+  const params = {};
+  for (const line of String(text || "").split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const index = trimmed.search(/[:：]/);
+    if (index <= 0) continue;
+    const key = trimmed.slice(0, index).trim();
+    const value = trimmed.slice(index + 1).trim();
+    if (key && value) params[key] = value;
+  }
+  return params;
+}
+
+export function collectAssetPayload() {
+  const item = state.assets.current;
+  if (!item) return null;
+  return {
+    category: $("#asset-category")?.value || item.category || "face",
+    name: ($("#asset-name")?.value || "").trim(),
+    summary: ($("#asset-summary")?.value || "").trim(),
+    params: parseAssetParams($("#asset-params")?.value || ""),
+    prompt: ($("#asset-prompt")?.value || "").trim(),
+    tags: ($("#asset-tags")?.value || "").split(/[,，]/).map((value) => value.trim()).filter(Boolean),
+    notes: ($("#asset-notes")?.value || "").trim(),
+    imageIds: item.imageIds || [],
+  };
+}
+
+export async function saveAsset() {
+  const item = state.assets.current;
+  const payload = collectAssetPayload();
+  if (!item || !payload) return;
+  if (!payload.name) {
+    toast("给资产起个名字。", "info");
+    $("#asset-name")?.focus();
+    return;
+  }
+  try {
+    const data = item.id
+      ? await api(`/api/assets/${encodeURIComponent(item.id)}`, { method: "PUT", body: payload })
+      : await api("/api/assets", { method: "POST", body: payload });
+    await loadAssets();
+    state.assets.current = state.assets.items.find((entry) => entry.id === data.asset.id) || data.asset;
+    renderAssets();
+    toast(`资产 ${data.asset.id} 已保存。`, "success", 4500);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export async function deleteAsset() {
+  const item = state.assets.current;
+  if (!item || !item.id) return;
+  const confirmed = await confirmDialog({
+    kicker: "ASSET / DELETE",
+    title: `删除 ${item.id}？`,
+    message: `「${item.name}」会从资产库移除；已经引用这个编号的人物卡会保留编号，但展开时找不到描述。`,
+    confirmLabel: "删除资产",
+    danger: true,
+  });
+  if (!confirmed) return;
+  try {
+    await api(`/api/assets/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+    state.assets.current = null;
+    await loadAssets();
+    toast("资产已删除。", "success");
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export function newAsset() {
+  state.assets.current = {
+    id: "",
+    category: state.assets.category || "face",
+    name: "",
+    summary: "",
+    params: {},
+    prompt: "",
+    tags: [],
+    notes: "",
+  };
+  renderAssetDetail();
+  $("#asset-name")?.focus();
+}
+
+export function openAsset(assetId) {
+  const item = (state.assets.items || []).find((entry) => entry.id === assetId);
+  if (!item) return;
+  state.assets.current = item;
+  renderAssetList();
+  renderAssetDetail();
+}
+
+export function startAssetSearch() {
+  const input = $("#asset-search");
+  if (!input) return;
+  let timer = null;
+  input.addEventListener("input", () => {
+    state.assets.q = input.value;
+    if (timer) window.clearTimeout(timer);
+    timer = window.setTimeout(renderAssetList, 120);
+  });
+}
+
+export const SOURCE_STATUS = {
+  queued: "排队中",
+  running: "扫描中",
+  done: "季书完成",
+  failed: "扫描失败",
+  cancelled: "已取消",
+};
+
+export function sourceStatusLabel(status) {
+  return SOURCE_STATUS[status] || status || "未开始";
+}
+
+export async function loadSourceSeasons() {
+  if (state.source.loading) return;
+  state.source.loading = true;
+  try {
+    const [seasonData, episodeData] = await Promise.all([
+      api("/api/seasons"),
+      api("/api/episodes"),
+    ]);
+    state.source.seasons = seasonData.seasons || [];
+    state.source.episodes = episodeData.episodes || [];
+    state.source.loaded = true;
+    if (!state.source.current && state.source.seasons.length) {
+      await openSourceSeason(state.source.seasons[0].id);
+      return;
+    }
+    renderSource();
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  } finally {
+    state.source.loading = false;
+  }
+}
+
+export async function openSourceSeason(seasonId) {
+  if (!seasonId || state.source.busy) return;
+  try {
+    const data = await api(`/api/seasons/${encodeURIComponent(seasonId)}`);
+    state.source.current = data.season;
+    state.source.chapter = null;
+    state.source.episodeChapter = null;
+    renderSource();
+    scheduleSourcePoll(800);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export function renderSourceEpisodes() {
+  const container = $("#source-episodes");
+  if (!container) return;
+  const items = state.source.episodes || [];
+  if (!items.length) {
+    container.innerHTML = `<p class="film-history-empty">还没有剧集项目。漫剧流水线分析过的章节会出现在这里。</p>`;
+    return;
+  }
+  container.innerHTML = items.map((episode) => {
+    const active = state.source.episodeChapter?.id === episode.id;
+    return `<div class="film-history-item${active ? " is-active" : ""}" role="button" tabindex="0" data-source-episode="${escapeAttr(episode.id)}">
+      <span class="history-seq">${escapeHtml(String(episode.id || "").toUpperCase())}</span>
+      <span class="history-copy">
+        <strong>${escapeHtml(episode.title || "未命名章节")}</strong>
+        <small>${Number(episode.chapterChars || 0).toLocaleString("zh-CN")} 字 · ${episode.beatCount || 0} 拍 · ${escapeHtml(episode.status || "")}</small>
+      </span>
+    </div>`;
+  }).join("");
+}
+
+export async function openEpisodeChapter(episodeId) {
+  if (!episodeId) return;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/chapter`);
+    const meta = (state.source.episodes || []).find((item) => item.id === episodeId);
+    const text = String(data.chapter || "");
+    state.source.episodeChapter = {
+      id: episodeId,
+      title: meta?.title || episodeId,
+      chars: text.length,
+      text,
+    };
+    state.source.mode = "text";
+    renderSource();
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export function renderSource() {
+  renderSourceSeasons();
+  renderSourceEpisodes();
+  renderSourceFiles();
+  const season = state.source.current;
+  const episodeChapter = state.source.episodeChapter;
+  const title = $("#source-board-title");
+  const summary = $("#source-board-summary");
+  const badge = $("#source-status-badge");
+  const detail = $("#source-detail");
+  const build = $("#source-build");
+  const cancel = $("#source-cancel");
+  if (!detail || !title || !summary || !badge) return;
+  if (episodeChapter) {
+    title.textContent = episodeChapter.title || episodeChapter.id;
+    summary.textContent = `剧集原文 · ${episodeChapter.chars.toLocaleString("zh-CN")} 字 · ${episodeChapter.id.toUpperCase()}`;
+    badge.textContent = "EPISODE TEXT";
+    if (build) build.disabled = true;
+    if (cancel) cancel.hidden = true;
+    detail.innerHTML = `<div class="source-reader">
+      <div class="source-reader-head">
+        <button type="button" class="text-link" data-source-episode-list="1">← 剧集原文</button>
+        <b>${escapeHtml(episodeChapter.title || episodeChapter.id)}</b>
+        <button type="button" class="text-link" data-source-copy-text="episode-chapter">复制全文 ⧉</button>
+        <span>${episodeChapter.chars.toLocaleString("zh-CN")} 字 · ${escapeHtml(episodeChapter.id)}</span>
+      </div>
+      <textarea class="source-reader-text" readonly spellcheck="false" wrap="soft">${escapeHtml(episodeChapter.text)}</textarea>
+    </div>`;
+    return;
+  }
+  if (!season) {
+    title.textContent = "等待一批章节";
+    summary.textContent = "扫描完成后，人物表、道具、揭示时间表和分集表会出现在这里；确认后按集建剧集。";
+    badge.textContent = "EMPTY";
+    build.disabled = true;
+    build.textContent = "按分集建剧集";
+    if (cancel) cancel.hidden = true;
+    detail.innerHTML = `<div class="film-empty"><span class="empty-glyph">▤</span><p class="eyebrow">CHAPTERS → CARDS → ARCS → SEASON</p><h3>先扫描一季的量</h3><p>一章一次调用，先出章卡，再按 8 章合成弧卡，最后汇总成季书。也可以从左侧「剧集原文」直接打开已分析章节的原文。</p></div>`;
+    return;
+  }
+  const chapters = season.chapters || [];
+  const chars = chapters.reduce((total, item) => total + (Number(item.chars) || 0), 0);
+  const progress = season.progress || {};
+  const scanning = ["queued", "running"].includes(season.status);
+  title.textContent = season.title || "未命名季";
+  summary.textContent = `${sourceStatusLabel(season.status)} · ${chapters.length} 章 · ${chars.toLocaleString("zh-CN")} 字 · ${styleLabel(season.styleKey || "semi")} · ${season.model || ""}${progress.message ? ` · ${progress.message}` : ""}`;
+  badge.textContent = sourceStatusLabel(season.status).toUpperCase();
+  if (cancel) cancel.hidden = !scanning;
+  const plan = (season.bible && season.bible.episodePlan) || [];
+  const built = (season.build && season.build.episodes) || [];
+  const builtNos = new Set(built.map((item) => Number(item.episodeNo)));
+  const missing = plan
+    .map((item) => Number(item.no) || 0)
+    .filter((no) => no && !builtNos.has(no));
+  const building = (season.build || {}).status === "running";
+  if (build) {
+    build.disabled = season.status !== "done" || !plan.length || building || missing.length === 0;
+    build.textContent = building
+      ? `建剧中（${(season.build || {}).done || 0}/${(season.build || {}).total || 0}）`
+      : missing.length
+        ? `按分集建剧集（${missing.length} 集）`
+        : "分集已全部建剧";
+  }
+  detail.innerHTML = renderSourceContent(season);
+}
+
+export function renderSourceContent(season) {
+  const mode = state.source.mode === "text" ? "text" : "bible";
+  const chapters = season.chapters || [];
+  const chars = chapters.reduce((sum, item) => sum + (Number(item.chars) || 0), 0);
+  const tabs = `<div class="source-view-tabs">
+    <button type="button" class="source-view-tab${mode === "bible" ? " is-active" : ""}" data-source-mode="bible">季书</button>
+    <button type="button" class="source-view-tab${mode === "text" ? " is-active" : ""}" data-source-mode="text">原文</button>
+    <span class="source-view-meta">${chapters.length} 章 · ${chars.toLocaleString("zh-CN")} 字</span>
+  </div>`;
+  return tabs + (mode === "text" ? renderSourceChapters(season) : renderSourceBible(season));
+}
+
+export function renderSourceChapters(season) {
+  const chapters = season.chapters || [];
+  const chapter = state.source.chapter;
+  if (chapter && chapter.text) {
+    return `<div class="source-reader">
+      <div class="source-reader-head">
+        <button type="button" class="text-link" data-source-chapter-list="1">← 章节目录</button>
+        <b>${escapeHtml(chapter.title || chapter.id)}</b>
+        <button type="button" class="text-link" data-source-copy-text="chapter">复制全文 ⧉</button>
+        <span>${Number(chapter.chars || 0).toLocaleString("zh-CN")} 字 · ${escapeHtml(chapter.id || "")}</span>
+      </div>
+      <textarea class="source-reader-text" readonly spellcheck="false" wrap="soft">${escapeHtml(chapter.text)}</textarea>
+    </div>`;
+  }
+  if (!chapters.length) {
+    return `<div class="film-empty"><span class="empty-glyph">▤</span><p class="eyebrow">NO CHAPTERS</p><h3>这一季还没有原文</h3><p>扫描时上传的章节会原样保存在这里，不会因为季书或剧集改动而丢失。</p></div>`;
+  }
+  return `<div class="source-chapter-list">
+    ${chapters.map((item) => `<button type="button" class="source-chapter-item" data-source-chapter="${escapeAttr(item.id)}">
+      <span class="source-chapter-id">${escapeHtml(item.id)}</span>
+      <span class="source-chapter-copy"><b>${escapeHtml(item.title || item.id)}</b><small>${Number(item.chars || 0).toLocaleString("zh-CN")} 字</small></span>
+      <span class="source-chapter-open">阅读 ↗</span>
+    </button>`).join("")}
+  </div>`;
+}
+
+export async function openSourceChapter(chapterId) {
+  const season = state.source.current;
+  if (!season || !chapterId) return;
+  try {
+    const data = await api(`/api/seasons/${encodeURIComponent(season.id)}/chapters/${encodeURIComponent(chapterId)}`);
+    state.source.chapter = data.chapter;
+    state.source.mode = "text";
+    renderSource();
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export async function copySourceText(kind) {
+  const holder = kind === "episode-chapter" ? state.source.episodeChapter : state.source.chapter;
+  const text = String(holder?.text || "");
+  if (!text) {
+    toast("这里没有可复制的原文。", "info", 4000);
+    return;
+  }
+  try {
+    await copyText(text);
+    toast(`已复制 ${text.length.toLocaleString("zh-CN")} 字。`, "success", 4000);
+  } catch {
+    toast("复制失败，请在正文里手动全选复制。", "error", 5000);
+  }
+}
+
+export function renderSourceSeasons() {
+  const container = $("#source-seasons");
+  if (!container) return;
+  const seasons = state.source.seasons || [];
+  if (!seasons.length) {
+    container.innerHTML = `<p class="film-history-empty">还没有季项目。拖入整季章节开始。</p>`;
+    return;
+  }
+  container.innerHTML = seasons.map((season) => {
+    const active = state.source.current?.id === season.id;
+    const progress = season.progress || {};
+    return `<div class="film-history-item${active ? " is-active" : ""}" role="button" tabindex="0" data-source-season="${escapeAttr(season.id)}">
+      <span class="history-seq">${escapeHtml(season.id || "").toUpperCase()}</span>
+      <span class="history-copy">
+        <strong>${escapeHtml(season.title || "未命名季")}</strong>
+        <small>${season.chapterCount || 0} 章 · ${Number(season.chars || 0).toLocaleString("zh-CN")} 字 · ${sourceStatusLabel(season.status)}${progress.message ? ` · ${escapeHtml(progress.message)}` : ""}</small>
+      </span>
+    </div>`;
+  }).join("");
+}
+
+export function renderSourceFiles() {
+  const container = $("#source-files");
+  if (!container) return;
+  const files = state.source.files || [];
+  if (!files.length) {
+    container.innerHTML = "";
+    return;
+  }
+  const total = files.reduce((sum, file) => sum + (file.text || "").length, 0);
+  container.innerHTML = `<div class="source-file-head"><span>${files.length} 个文件 · ${total.toLocaleString("zh-CN")} 字</span><button type="button" class="text-link" data-source-clear="1">清空</button></div>`
+    + files.map((file, index) => `<div class="source-file-row">
+        <span>${String(index + 1).padStart(2, "0")}</span>
+        <b>${escapeHtml(file.title || file.name)}</b>
+        <small>${(file.text || "").length.toLocaleString("zh-CN")} 字</small>
+        <button type="button" data-source-remove="${index}" aria-label="移除">×</button>
+      </div>`).join("");
+}
+
+export function renderSourceBible(season) {
+  const bible = season.bible;
+  const progress = season.progress || {};
+  const scanning = ["queued", "running"].includes(season.status);
+  const pieces = [];
+  if (scanning) {
+    const total = Number(progress.total) || 0;
+    const done = Number(progress.done) || 0;
+    const pct = total ? Math.min(100, Math.round((done * 100) / total)) : 4;
+    pieces.push(`<div class="source-progress">
+      <div class="source-progress-head"><span>${escapeHtml(progress.message || "扫描中")}</span><b>${done}/${total || "…"}</b></div>
+      <div class="source-progress-bar"><i style="width:${pct}%"></i></div>
+      <p>可以离开这一页，后台会继续；一次一章，先章卡再弧卡，最后汇总季书。</p>
+    </div>`);
+  }
+  if (season.error) {
+    pieces.push(`<p class="film-form-hint is-error">${escapeHtml(season.error)}</p>`);
+  }
+  if (!bible) {
+    pieces.push(`<p class="source-hint">${season.status === "failed" ? "扫描失败，改模型或减小批次后重新建一季。" : "季书还在生成。章卡完成后会自动汇总成弧卡和季书。"}</p>`);
+    return pieces.join("");
+  }
+  const tone = bible.tone || {};
+  pieces.push(`<section class="source-section">
+    <h3>${escapeHtml(bible.title || season.title || "季书")}</h3>
+    <p class="source-logline">${escapeHtml(bible.logline || "")}</p>
+    <div class="source-tags">${(tone.keywords || []).map((item) => `<span class="mini-tag">${escapeHtml(item)}</span>`).join("")}${(bible.themes || []).map((item) => `<span class="mini-tag">${escapeHtml(item)}</span>`).join("")}</div>
+    ${tone.visual ? `<p class="source-note"><b>视觉</b> ${escapeHtml(tone.visual)}</p>` : ""}
+    ${tone.pace ? `<p class="source-note"><b>节奏</b> ${escapeHtml(tone.pace)}</p>` : ""}
+  </section>`);
+
+  const cast = bible.castRoster || [];
+  if (cast.length) {
+    pieces.push(`<section class="source-section">
+      <h4>人物表 <span>${cast.length}</span></h4>
+      <table class="source-table"><thead><tr><th>人物</th><th>层级</th><th>造型</th><th>外形依据</th><th>揭示</th></tr></thead><tbody>
+      ${cast.map((item) => `<tr>
+        <td><b>${escapeHtml(item.name || "")}</b><br><small>${escapeHtml(item.notes || "")}</small></td>
+        <td>${escapeHtml(item.tier || "")}</td>
+        <td><span class="source-tag is-${escapeAttr(item.designStatus || "")}">${escapeHtml(item.designStatus || "")}</span></td>
+        <td>${escapeHtml(item.appearance || "")}</td>
+        <td>${escapeHtml(item.revealAt || "")}</td>
+      </tr>`).join("")}
+      </tbody></table>
+    </section>`);
+  }
+
+  const props = bible.props || [];
+  if (props.length) {
+    pieces.push(`<section class="source-section">
+      <h4>贯穿道具 <span>${props.length}</span></h4>
+      <table class="source-table"><thead><tr><th>道具</th><th>首现</th><th>揭示</th><th>状态</th><th>说明</th></tr></thead><tbody>
+      ${props.map((item) => `<tr>
+        <td><b>${escapeHtml(item.name || "")}</b></td>
+        <td>${escapeHtml(item.firstSeen || "")}</td>
+        <td>${escapeHtml(item.revealAt || "")}</td>
+        <td><span class="source-tag is-${escapeAttr(item.designStatus || "")}">${escapeHtml(item.designStatus || "")}</span></td>
+        <td>${escapeHtml(item.description || "")}</td>
+      </tr>`).join("")}
+      </tbody></table>
+    </section>`);
+  }
+
+  const reveals = bible.revealSchedule || [];
+  if (reveals.length) {
+    pieces.push(`<section class="source-section">
+      <h4>揭示时间表 <span>${reveals.length}</span></h4>
+      <ul class="source-reveals">${reveals.map((item) => `<li><b>${escapeHtml(item.at || "")}</b> ${escapeHtml(item.subject || "")}：${escapeHtml(item.what || "")}</li>`).join("")}</ul>
+    </section>`);
+  }
+
+  const plan = bible.episodePlan || [];
+  const built = (season.build && season.build.episodes) || [];
+  const builtNos = new Set(built.map((item) => Number(item.episodeNo)));
+  if (plan.length) {
+    pieces.push(`<section class="source-section">
+      <h4>分集表 <span>${plan.length} 集</span></h4>
+      <table class="source-table"><thead><tr><th>集</th><th>章范围</th><th>核心事件</th><th>钩子</th><th>时长</th><th>建剧</th></tr></thead><tbody>
+      ${plan.map((item) => {
+        const no = Number(item.no) || 0;
+        const done = builtNos.has(no);
+        return `<tr>
+          <td>${no}</td>
+          <td><small>${escapeHtml(item.chapterRange || (item.chapterIds || []).join("、"))}</small></td>
+          <td>${escapeHtml(item.coreEvent || "")}</td>
+          <td>${escapeHtml(item.hook || "")}</td>
+          <td>${Number(item.targetSeconds) || 120}s</td>
+          <td>${done ? `<span class="source-tag is-confirmed">已建</span>` : `<button type="button" class="text-link" data-source-build-episode="${no}">建这一集</button>`}</td>
+        </tr>`;
+      }).join("")}
+      </tbody></table>
+    </section>`);
+  }
+
+  const cut = bible.seasonCut || {};
+  if (cut.at) {
+    pieces.push(`<section class="source-section">
+      <h4>季末切点</h4>
+      <p class="source-note"><b>切在</b> ${escapeHtml(cut.at)}</p>
+      <p class="source-note"><b>理由</b> ${escapeHtml(cut.reason || "")}</p>
+      <p class="source-note"><b>下一季接</b> ${escapeHtml(cut.nextSeasonSetup || "")}</p>
+    </section>`);
+  }
+
+  const risks = bible.risks || [];
+  if (risks.length) {
+    pieces.push(`<section class="source-section">
+      <h4>改编风险 <span>${risks.length}</span></h4>
+      <ul class="source-risks">${risks.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>
+    </section>`);
+  }
+
+  const build = season.build || {};
+  if (build.status && build.status !== "idle") {
+    pieces.push(`<section class="source-section">
+      <h4>建剧进度</h4>
+      <p class="source-note">${build.status === "running"
+        ? `正在建第 ${build.current || 0} 集（${build.done || 0}/${build.total || 0}）`
+        : build.status === "done"
+          ? `已建 ${build.episodes?.length || 0} 集`
+          : `建剧失败：${escapeHtml(build.error || "")}`}</p>
+      ${(build.episodes || []).length ? `<div class="source-built">${build.episodes.map((item) => `<button type="button" class="button button-outline" data-source-open-episode="${escapeAttr(item.id)}">打开 ${escapeHtml(item.id.toUpperCase())}「${escapeHtml(item.title || "")}」↗</button>`).join("")}</div>` : ""}
+    </section>`);
+  }
+  return pieces.join("");
+}
+
+export async function importSourceFiles(fileList) {
+  const files = Array.from(fileList || []).filter((file) => file && file.size >= 0);
+  if (!files.length || state.source.importing || state.source.busy) return;
+  const zone = $("#source-dropzone");
+  const status = $("#source-drop-status");
+  const input = $("#source-file-input");
+  if (!zone || !status) return;
+  state.source.importing = true;
+  zone.classList.add("is-busy");
+  const added = [];
+  try {
+    for (const file of files) {
+      status.textContent = `解析 ${file.name.slice(0, 18)}…`;
+      const data = await readFileAsDataUrl(file);
+      const result = await api("/api/documents/extract", {
+        method: "POST",
+        body: { filename: file.name, data },
+      });
+      added.push({
+        name: file.name,
+        title: String(result.title || file.name.replace(/\.[^.]+$/, "") || "").trim(),
+        text: String(result.text || ""),
+      });
+    }
+    state.source.files.push(...added.filter((item) => item.text.trim()));
+    renderSourceFiles();
+    const total = state.source.files.reduce((sum, item) => sum + item.text.length, 0);
+    status.textContent = `✓ ${state.source.files.length} 个文件 / ${total.toLocaleString("zh-CN")} 字`;
+    toast(`已解析 ${added.length} 个文件；当前待扫描 ${state.source.files.length} 章。`, "success", 4500);
+  } catch (error) {
+    status.textContent = "解析失败";
+    toast(error.message, "error", 7000);
+  } finally {
+    state.source.importing = false;
+    zone.classList.remove("is-busy", "is-dragging");
+    if (input) input.value = "";
+  }
+}
+
+export async function startSeasonScan() {
+  if (state.source.busy || state.source.importing) return;
+  if (!(state.settings && state.settings.hasDeepseekKey)) {
+    openSettings({ hint: "原著扫描需要 DeepSeek API Key（文本模型）。" });
+    return;
+  }
+  const files = state.source.files || [];
+  if (!files.length) {
+    toast("先把整季章节文件拖进来。", "info");
+    return;
+  }
+  const title = ($("#source-title")?.value || "").trim() || files[0].title || "未命名季";
+  const model = $("#source-model")?.value || "deepseek-chat";
+  const styleKey = $("#source-style-key")?.value || "";
+  const gagEnabled = Boolean($("#source-gag-option")?.checked);
+  const total = files.reduce((sum, item) => sum + item.text.length, 0);
+  if (total > 1500000) {
+    toast("一次扫描超过 150 万字符，请分季。", "error", 6000);
+    return;
+  }
+  const status = $("#source-status");
+  state.source.busy = true;
+  if (status) status.textContent = `正在创建季项目（${files.length} 章 / ${total.toLocaleString("zh-CN")} 字）…`;
+  try {
+    const data = await api("/api/seasons", {
+      method: "POST",
+      body: {
+        title,
+        model,
+        styleKey,
+        gagEnabled,
+        chapters: files.map((item) => ({ title: item.title, text: item.text })),
+      },
+    });
+    state.source.current = data.season;
+    state.source.seasons = [data.season, ...(state.source.seasons || [])];
+    if (status) status.textContent = "已入队；一次一章扫描，完成会自动汇总弧卡和季书。";
+    toast(`季 ${data.season.id.toUpperCase()} 已开始扫描。`, "success", 5000);
+    renderSource();
+    scheduleSourcePoll(1200);
+  } catch (error) {
+    if (status) status.textContent = error.message;
+    toast(error.message, "error", 7000);
+  } finally {
+    state.source.busy = false;
+    renderSource();
+  }
+}
+
+export async function cancelSeason() {
+  const season = state.source.current;
+  if (!season) return;
+  try {
+    const data = await api(`/api/seasons/${encodeURIComponent(season.id)}/cancel`, {
+      method: "POST",
+      body: {},
+    });
+    state.source.current = data.season;
+    renderSource();
+    toast("已请求取消；当前这一章的调用结束后会停。", "info", 5000);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export async function buildSeason(numbers) {
+  const season = state.source.current;
+  if (!season || season.status !== "done") return;
+  try {
+    const data = await api(`/api/seasons/${encodeURIComponent(season.id)}/build`, {
+      method: "POST",
+      body: numbers && numbers.length ? { episodes: numbers } : {},
+    });
+    state.source.current = data.season;
+    renderSource();
+    scheduleSourcePoll(1500);
+    toast("开始按分集表建剧集；每集是一次章节分析。", "success", 5000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export function scheduleSourcePoll(delay = 1800) {
+  stopSourcePolling();
+  if (state.view !== "source") return;
+  const season = state.source.current;
+  if (!season) return;
+  const scanning = ["queued", "running"].includes(season.status);
+  const building = (season.build || {}).status === "running";
+  if (!scanning && !building) return;
+  state.source.pollTimer = window.setTimeout(pollSourceSeason, delay);
+}
+
+export function stopSourcePolling() {
+  if (state.source.pollTimer) {
+    window.clearTimeout(state.source.pollTimer);
+    state.source.pollTimer = null;
+  }
+}
+
+export async function pollSourceSeason() {
+  state.source.pollTimer = null;
+  const season = state.source.current;
+  if (!season) return;
+  try {
+    const data = await api(`/api/seasons/${encodeURIComponent(season.id)}`);
+    state.source.current = data.season;
+    renderSource();
+    const scanning = ["queued", "running"].includes(data.season.status);
+    const building = (data.season.build || {}).status === "running";
+    if (scanning || building) {
+      scheduleSourcePoll(1800);
+    } else {
+      const dataList = await api("/api/seasons");
+      state.source.seasons = dataList.seasons || [];
+      renderSourceSeasons();
+      // New episode projects may have just been created; refresh the film list.
+      if (!state.film.loaded || (data.season.build || {}).status === "done") {
+        await loadFilmEpisodes();
+      }
+      if (data.season.status === "done") {
+        toast(`季 ${data.season.id.toUpperCase()} 扫描完成。`, "success", 5000);
+      }
+    }
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export async function openSeasonEpisode(episodeId) {
+  if (!episodeId) return;
+  await setView("film");
+  await openFilmEpisode(episodeId);
+}
+
+export function renderFilmHistory() {
+  const container = $("#film-history");
+  if (!container) return;
+  const episodes = state.film.episodes || [];
+  if (!episodes.length) {
+    container.innerHTML = `<p class="film-history-empty">还没有漫剧项目。把一章小说放进左侧，分析后会出现在这里。</p>`;
+    return;
+  }
+  container.innerHTML = episodes.map((episode) => {
+    const active = state.film.episode?.id === episode.id;
+    const status = FILM_EPISODE_LABELS[episode.status] || episode.status || "草稿";
+    const series = episode.seriesId
+      ? ` · ${episode.seriesMaster ? "系列母版" : `第 ${Number(episode.episodeNo) || 0} 集`}`
+      : "";
+    const tone = episode.toneLabel ? ` · ${episode.toneLabel}` : "";
+    const novel = episode.novelTitle
+      ? `<span class="history-novel">《${escapeHtml(episode.novelTitle)}》${Number(episode.projectNo) ? ` · P${String(Number(episode.projectNo)).padStart(2, "0")}` : ""}${episode.variant ? ` · ${escapeHtml(episode.variant)}` : ""}</span>`
+      : "";
+    return `<div class="film-history-item${active ? " is-active" : ""}" role="button" tabindex="0" data-film-episode="${escapeAttr(episode.id)}">
+      <span class="history-seq">${escapeHtml(episode.id || "").toUpperCase()}</span>
+      <span class="history-copy">
+        ${novel}
+        <strong>${escapeHtml(episode.title || "未命名漫剧")}</strong>
+        <small>${episode.sceneCount ?? episode.scenes?.length ?? 0} 镜 · ${episode.beatCount ?? episode.beats?.length ?? 0} 节拍 · ${status}${tone}${series} · ${relativeTime(episode.updated)}</small>
+        <span class="history-actions">
+          <button type="button" class="history-action" data-film-chapter-view="${escapeAttr(episode.id)}" title="查看已保存的章节原文">原文</button>
+          <button type="button" class="history-action" data-film-chapter-new="${escapeAttr(episode.id)}" title="用这一章的原文新开一个项目（旧项目不受影响）">以此章新开</button>
+        </span>
+      </span>
+    </div>`;
+  }).join("");
+}
+
+export function filmStatusPill(status) {
+  const label = FILM_SCENE_LABELS[status] || status || "未生成";
+  const running = ["queued", "running"].includes(status);
+  const succeeded = status === "succeeded";
+  const failed = ["failed", "expired"].includes(status);
+  return `<span class="film-scene-status${running ? " is-running" : succeeded ? " is-succeeded" : failed ? " is-failed" : ""}">${escapeHtml(label)}</span>`;
+}
+
+export function renderFilmPlan(episode) {
+  const container = $("#film-beats");
+  const summary = $("#film-plan-summary");
+  const button = $("#film-breakdown");
+  const directButton = $("#film-direct");
+  const scanButton = $("#film-scan-sources");
+  const splitButton = $("#film-split");
+  if (!container || !summary || !button) return;
+  const beats = episode.beats || [];
+  if (!beats.length) {
+    container.innerHTML = `<p class="flow-card-empty">还没有节拍。把章节放进左侧点「分析章节 · 生成分镜」，或者用「自动叙事 + 拆镜」跑一遍；文本模型只出节拍表，不产生图片或视频费用。</p>`;
+    summary.textContent = "0 节拍";
+    if (directButton) {
+      directButton.disabled = true;
+      directButton.textContent = "生成导演计划";
+    }
+    const triageEmpty = $("#film-triage");
+    if (triageEmpty) {
+      triageEmpty.disabled = true;
+      triageEmpty.textContent = "叙述分诊";
+    }
+    button.disabled = true;
+    button.textContent = "按导演计划拆镜头";
+    if (scanButton) scanButton.hidden = true;
+    if (splitButton) splitButton.hidden = true;
+    const rebreakEmpty = $("#film-rebreak-all");
+    if (rebreakEmpty) {
+      rebreakEmpty.hidden = true;
+      rebreakEmpty.disabled = true;
+    }
+    const emptyNote = $("#film-plan-note");
+    if (emptyNote) emptyNote.textContent = "这一步只调用文本模型；确认节拍后再拆镜头。";
+    return;
+  }
+  const unavailable = state.film.busy || state.film.polling;
+  const estimatedShots = beats.reduce((total, beat) => total + (Number(beat.estimatedShots) || 1), 0);
+  const estimatedSeconds = beats.reduce((total, beat) => total + (Number(beat.targetDuration) || 5), 0);
+  const directed = beats.filter((beat) => beat.director).length;
+  const expanded = beats.filter((beat) => beat.status === "expanded" || (beat.sceneIds || []).length).length;
+  const scenesByBeat = new Map();
+  for (const scene of episode.scenes || []) {
+    if (scene.trashed || !scene.beatId) continue;
+    scenesByBeat.set(scene.beatId, (scenesByBeat.get(scene.beatId) || 0) + (Number(scene.duration) || 5));
+  }
+  const actualSeconds = [...scenesByBeat.values()].reduce((total, value) => total + value, 0);
+  const chapterTag = (episode.chapters || []).length > 1
+    ? ` · ${episode.chapters.length} 章合并`
+    : "";
+  const seriesTag = episode.seriesId
+    ? ` · ${episode.seriesMaster ? "系列母版" : `第 ${Number(episode.episodeNo) || 0} 集`}`
+    : "";
+  summary.textContent = `${beats.length} 节拍 · ${directed} 导演计划 · 预计 ${estimatedShots} 镜 / ${estimatedSeconds}s${actualSeconds ? ` · 实拆 ${actualSeconds}s` : ""} · 目标 ${episode.targetSeconds || "—"}s${chapterTag}${seriesTag}`;
+  if (splitButton) {
+    splitButton.hidden = beats.length < 2;
+    splitButton.disabled = unavailable || beats.length < 2;
+    splitButton.textContent = `按节拍切集（${beats.length} 拍）↗`;
+  }
+  const missingSources = beats.filter((beat) => !beat.sourceText).length;
+  if (scanButton) {
+    scanButton.hidden = missingSources === 0;
+    scanButton.disabled = unavailable;
+    scanButton.textContent = `补原文段落（${missingSources}）↗`;
+  }
+  if (directButton) {
+    directButton.disabled = unavailable || directed === beats.length;
+    directButton.textContent = directed === beats.length ? "导演计划已就绪" : `生成导演计划（${beats.length - directed}）↗`;
+  }
+  const triageButton = $("#film-triage");
+  if (triageButton) {
+    const triaged = beats.filter((beat) => beat.narration && (beat.narration.lines || []).length).length;
+    triageButton.disabled = unavailable || triaged === beats.length;
+    triageButton.textContent = triaged === beats.length
+      ? "叙述分诊已就绪"
+      : `叙述分诊（${beats.length - triaged}）↗`;
+  }
+  const missingDirectors = beats.filter((beat) => !beat.director).length;
+  button.disabled = unavailable || expanded === beats.length || missingDirectors > 0;
+  button.textContent = expanded === beats.length
+    ? "节拍已全部拆完"
+    : missingDirectors > 0
+      ? "先生成导演计划"
+      : `按导演计划拆镜头（${beats.length - expanded}）↗`;
+  const rebreakAll = $("#film-rebreak-all");
+  if (rebreakAll) {
+    const withScenes = beats.filter((beat) => (beat.sceneIds || []).length || beat.status === "expanded").length;
+    rebreakAll.hidden = withScenes === 0;
+    rebreakAll.disabled = unavailable || withScenes === 0 || missingDirectors > 0;
+    rebreakAll.textContent = `全部重拆（${withScenes}）↻`;
+  }
+  container.innerHTML = beats.map((beat) => {
+    const sceneCount = (beat.sceneIds || []).length;
+    const actualForBeat = scenesByBeat.get(beat.id) || 0;
+    const targetForBeat = Number(beat.targetDuration) || 5;
+    const drift = actualForBeat ? actualForBeat - targetForBeat : 0;
+    const driftTag = actualForBeat
+      ? `<span class="mini-tag${Math.abs(drift) >= 5 ? " is-drift" : ""}">实拆 ${actualForBeat}s${drift ? `（${drift > 0 ? "+" : ""}${drift}）` : ""}</span>`
+      : "";
+    const status = beat.status === "expanded" || sceneCount
+      ? `<span class="film-beat-status is-done">${sceneCount} 镜</span>`
+      : beat.director
+        ? `<span class="film-beat-status is-director">已导演</span>`
+        : beat.status === "failed"
+          ? `<span class="film-beat-status is-failed">失败</span>`
+          : `<span class="film-beat-status">待导演</span>`;
+    const director = beat.director;
+    const actionPlan = beat.actionPlan;
+    const narration = beat.narration && (beat.narration.lines || []).length
+      ? `<div class="film-beat-narration"><b>叙述分诊</b>${narrationSummary(beat.narration.counts)}</div>`
+      : "";
+    const actionPlanBlock = actionPlan ? `<details class="film-beat-action-plan"><summary>动作拆解模板 · ${escapeHtml(actionPlan.label || actionPlan.id || "")} · ${Number(actionPlan.minCoverage) || 0} 镜</summary><div><p>${escapeHtml(actionPlan.reason || "")}</p>${(actionPlan.coverage || []).map((item) => `<span><b>${escapeHtml(item.function || "")}</b>${escapeHtml(item.content || "")}</span>`).join("")}</div></details>` : "";
+    const directorBlock = director ? `<details class="film-beat-director-details"><summary>导演计划 <span>${escapeHtml(director.purpose || "coverage")} · ${(director.coverage || []).length} 镜</span></summary><div class="film-beat-director">
+      <div class="film-beat-director-head"><span>${escapeHtml(director.purpose || "coverage")}</span><em>${escapeHtml(director.audienceTakeaway || "")}</em></div>
+      ${director.subtext ? `<p>潜台词：${escapeHtml(director.subtext)}</p>` : ""}
+      ${director.performanceNotes ? `<p>表演：${escapeHtml(director.performanceNotes)}</p>` : ""}
+      ${(director.revealOrder || []).length ? `<p>信息顺序：${director.revealOrder.map((item) => escapeHtml(item)).join(" → ")}</p>` : ""}
+      ${(director.mustNotDo || []).length ? `<p class="is-ban">禁止提前：${director.mustNotDo.map((item) => escapeHtml(item)).join(" / ")}</p>` : ""}
+      <div class="film-beat-coverage">${(director.coverage || []).map((item) => `<span><b>${escapeHtml(item.function || "shot")}</b> ${escapeHtml(item.content || "")}${item.actionKey ? ` <i>${escapeHtml(item.actionKey)}</i>` : ""}</span>`).join("")}</div>
+    </div></details>` : "";
+    return `<article class="film-beat-card${beat.status === "failed" ? " is-failed" : ""}">
+      <span class="film-beat-seq">B.${pad(beat.index, 2)}</span>
+      <div class="film-beat-copy">
+        <strong>${escapeHtml(beat.title || "未命名节拍")}</strong>
+        ${beat.sourceText ? `<div class="film-beat-source-block"><span>原文段落${beat.sentenceStart && beat.sentenceEnd ? ` · S${beat.sentenceStart}–S${beat.sentenceEnd}` : ""}${beat.sourceEstimated ? " · 自动分段" : ""}</span><p>${escapeHtml(beat.sourceText)}</p></div>` : ""}
+        <p class="film-beat-summary">${escapeHtml(beat.summary || "")}</p>
+        ${beat.intent ? `<p class="film-beat-intent"><b>戏眼</b>${escapeHtml(beat.intent)}</p>` : ""}
+        ${(beat.dialogue || []).length ? `<p class="film-beat-dialogue"><b>台词</b>${beat.dialogue.map((line) => `${escapeHtml(line.speaker || "")}${line.speaker ? "：" : ""}「${escapeHtml(line.line || "")}」`).join(" ")}</p>` : ""}
+        <div class="film-beat-mode"><span class="mini-tag">${escapeHtml(beat.productionMode || "standard")}</span>${(beat.modeTags || []).map((tag) => `<span class="mini-tag">${escapeHtml(tag)}</span>`).join("")}${Number(beat.dialogueTurns) ? `<span class="mini-tag">${Number(beat.dialogueTurns)} 轮对白</span>` : ""}${actionPlan ? `<span class="mini-tag is-action-pattern">动作模板 ${escapeHtml(actionPlan.label || "")} · ${Number(actionPlan.minCoverage) || 0} 镜</span>` : ""}${driftTag}</div>
+        <small>${(beat.characters || []).map((name) => `@${escapeHtml(name)}`).join(" ")} · 预计 ${Number(beat.estimatedShots) || 1} 镜 · ${Number(beat.targetDuration) || 5}s${beat.location ? ` · 场景 ${escapeHtml(beat.location)}` : ""}${(beat.props || []).length ? ` · 道具 ${beat.props.map((name) => escapeHtml(name)).join("、")}` : ""}${beat.setting ? ` · ${escapeHtml(beat.setting)}` : ""}</small>
+        <button type="button" class="film-beat-edit" data-film-beat-edit="${beat.index}">展开原文 / 编辑节拍 ↗</button>
+        ${narration}
+        ${directorBlock}
+        ${actionPlanBlock}
+        ${beat.error ? `<em>${escapeHtml(beat.error)}</em>` : ""}
+      </div>
+      <div class="film-beat-side">${status}<button type="button" class="film-beat-triage" data-film-beat-triage="${beat.index}" title="只重做这一拍的叙述分诊">${beat.narration && (beat.narration.lines || []).length ? "重做分诊" : "分诊"}</button><button type="button" class="film-beat-jump" data-film-beat-jump="${beat.index}" title="跳到该节拍第一镜的镜头语言"${sceneCount ? "" : " disabled"}>镜头 →</button>${beat.chainId ? `<button type="button" class="film-beat-chain" data-film-chain="${escapeAttr(beat.chainId)}" title="逐段生成，上一段末帧作为下一段首帧">长镜头链 ↗</button>` : ""}${sceneCount ? `<button type="button" class="film-beat-rebreak" data-film-beat-rebreak="${beat.index}">重拆</button>` : ""}</div>
+    </article>`;
+  }).join("");
+  const warning = (episode.warnings || []).join(" ");
+  $("#film-plan-note").textContent = warning || "流程：节拍规划 → 导演 coverage（先空间/信息顺序）→ 按 coverage 拆镜头 → Critic 自动校验。所有阶段只调用文本模型。";
+}
+
+export function renderFilmCast(episode) {
+  const container = $("#film-cast");
+  if (!container) return;
+  const cast = episode.cast || [];
+  const ready = cast.filter((member) => member.status === "ready").length;
+  $("#film-cast-count").textContent = `${ready}/${cast.length} READY`;
+  if (!cast.length) {
+    container.innerHTML = `<div class="film-history-empty">模型没有提取到人物。</div>`;
+    return;
+  }
+  container.innerHTML = cast.map((member, index) => {
+    const portrait = member.referenceThumbUrl
+      ? `<img src="${escapeAttr(member.referenceThumbUrl)}" alt="${escapeAttr(member.name)}" loading="lazy">`
+      : `<span class="cast-initial">${escapeHtml(Array.from(member.name || "?").slice(0, 1).join(""))}</span>`;
+    const existing = member.existingCharacterId ? `<span class="mini-tag is-existing">现有卡</span>` : `<span class="mini-tag">新建</span>`;
+    const stale = Boolean(member.styleStale);
+    const readyTag = stale
+      ? `<span class="mini-tag is-stale">旧画风参考</span>`
+      : member.status === "ready"
+        ? `<span class="mini-tag is-ready">${member.referenceImageId ? `复用 ${escapeHtml(member.referenceImageId)}` : "REF READY"}</span>`
+        : `<span class="mini-tag">待准备</span>`;
+    const styleTag = member.styleKey ? `<span class="mini-tag">画风 ${escapeHtml(styleLabel(member.styleKey) || member.styleKey)}</span>` : "";
+    const staleTag = stale
+      ? `<span class="mini-tag is-stale">画风待重做</span><button type="button" class="film-cast-redo" data-film-cast-redo="${index}" title="按当前画风生成这张人物卡的定妆参考">按当前画风重做</button>`
+      : "";
+    const codeTag = member.identityCode ? `<span class="mini-tag">${escapeHtml(member.identityCode)}</span>` : "";
+    const formTag = member.formLabel ? `<span class="mini-tag is-form">形态 ${escapeHtml(member.formLabel)}</span>` : "";
+    const pendingFormTag = /原文尚未描写|待补/.test(String(member.face || member.appearance || "")) ? `<span class="mini-tag is-pending">待补外形</span>` : "";
+    const manualTag = member.manual ? `<span class="mini-tag">手动</span>` : "";
+    const remove = `<button type="button" class="film-cast-remove" data-film-cast-remove="${index}" title="从角色表移除（不会删人物卡）" aria-label="从角色表移除${escapeAttr(member.name || "")}">×</button>`;
+    const open = member.characterId
+      ? `<button type="button" class="film-cast-open" data-film-character="${escapeAttr(member.characterId)}">打开人物卡 ↗</button>`
+      : "";
+    return `<article class="film-cast-card${member.status === "ready" ? " is-ready" : ""}"${member.formOf ? ` data-form-of="${escapeAttr(member.formOf)}"` : ""}>
+      <button type="button" class="film-cast-portrait" data-film-cast-look="${index}" title="点开大图 / 换参考图">${portrait}<span class="film-cast-look-hint">换参考图</span></button>
+      <div class="film-cast-copy">
+        <strong>${escapeHtml(member.name || "未命名")}</strong>
+        <p>${escapeHtml([(member.people || []).join(" · "), lookText(member) || "待补充外观"].filter(Boolean).join(" / "))}</p>
+        <div class="film-cast-meta">${formTag}${pendingFormTag}${manualTag}${existing}${styleTag}${codeTag}${readyTag}${staleTag}${remove}</div>
+        ${open}
+      </div>
+    </article>`;
+  }).join("");
+}
+
+export function renderFilmWorld(episode) {
+  const locations = episode.locations || [];
+  const props = episode.props || [];
+  const count = $("#film-world-count");
+  if (count) count.textContent = `${locations.length} 场景 · ${props.length} 道具`;
+  const batchButton = $("#film-world-batch");
+  if (batchButton) {
+    const missing = locations.filter((item) => !(item.imageId || item.thumbUrl)).length;
+    batchButton.disabled = Boolean(state.film.busy) || missing === 0;
+    batchButton.textContent = missing ? `一键生成场景图（${missing}）` : "场景图都齐了";
+  }
+  if (!(locations.length || props.length)) {
+    $("#film-locations").innerHTML = `<p class="flow-card-empty">还没有场景卡。原文里出现地点后，重新分析或用「补原文段落」会一起扫出来。</p>`;
+    $("#film-props").innerHTML = "";
+    return;
+  }
+  const evidenceText = (item) => (item.evidence || []).length ? `原文 S${item.evidence.join(" / S")}` : "";
+  const busyIndex = state.film.locSceneBusy;
+  $("#film-locations").innerHTML = locations.map((item, index) => {
+    const thumb = item.thumbUrl || item.imageUrl || "";
+    const isBusy = state.film.busy && Number(busyIndex) === index;
+    const sceneImage = thumb
+      ? `<div class="film-world-shot"><img src="${escapeAttr(thumb)}" alt="${escapeAttr(item.name || "场景")}" loading="lazy"></div>`
+      : `<div class="film-world-shot is-empty"><span>${isBusy ? "正在生成…" : "还没有场景图"}</span></div>`;
+    const actionLabel = isBusy
+      ? "生成中… ◌"
+      : thumb
+        ? "重新生成场景图 ↻"
+        : item.imageError
+          ? "重试生成 ↗"
+          : "生成场景图 ↗";
+    const shotActions = `<div class="film-world-shot-actions">
+      <button type="button" class="text-link" data-film-location-shot="${index}"${state.film.busy ? " disabled" : ""}>${actionLabel}</button>
+      ${item.assetId ? `<span class="mini-tag">${escapeHtml(item.assetId)}</span>` : ""}
+    </div>`;
+    const errorBlock = item.imageError
+      ? `<p class="film-world-error" title="${escapeAttr(item.imageError)}">上次生成失败：${escapeHtml(String(item.imageError).slice(0, 220))}</p>`
+      : "";
+    return `<article class="film-world-card${item.imageError ? " is-failed" : ""}">
+      <div class="film-world-head"><b>${escapeHtml(item.name || "未命名场景")}</b><span>${escapeHtml([item.time, item.interiorExterior].filter(Boolean).join(" · "))}</span></div>
+      ${sceneImage}
+      ${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}
+      ${item.light ? `<small>光线：${escapeHtml(item.light)}</small>` : ""}
+      ${item.setDressing ? `<small>陈设：${escapeHtml(item.setDressing)}</small>` : ""}
+      ${errorBlock}
+      ${shotActions}
+      <div class="film-world-foot">${evidenceText(item) ? `<em>${escapeHtml(evidenceText(item))}</em>` : "<span></span>"}<button type="button" class="text-link" data-film-world-edit="location:${index}">编辑 ↗</button></div>
+    </article>`;
+  }).join("");
+  $("#film-props").innerHTML = props.map((item, index) => `
+    <article class="film-world-card">
+      <div class="film-world-head"><b>${escapeHtml(item.name || "未命名道具")}</b><span>${escapeHtml([item.material, item.color].filter(Boolean).join(" · "))}</span></div>
+      ${item.description ? `<p>${escapeHtml(item.description)}</p>` : ""}
+      ${item.state ? `<small>状态：${escapeHtml(item.state)}</small>` : ""}
+      <div class="film-world-foot">${evidenceText(item) ? `<em>${escapeHtml(evidenceText(item))}</em>` : "<span></span>"}<button type="button" class="text-link" data-film-world-edit="prop:${index}">编辑 ↗</button></div>
+    </article>`).join("");
+}
+
+export async function generateLocationScene(index) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const location = (episode.locations || [])[index];
+  if (!location) return;
+  const name = location.name || "这个场景";
+  const hasImage = Boolean(location.imageId);
+  const confirmed = await confirmDialog({
+    kicker: "SCENE / IMAGE",
+    title: hasImage ? `重新生成「${name}」场景图` : `生成「${name}」场景图`,
+    message: hasImage
+      ? "会按场景卡的当前描述重出一张空镜，旧图仍留在资产里。消耗 1 次 Seedream 图片额度。继续？"
+      : "会按场景卡的描述生成一张空镜（不含人物），并存成可复用的 SCENE 资产。消耗 1 次 Seedream 图片额度。继续？",
+    confirmLabel: hasImage ? "重新生成" : "生成场景图",
+  });
+  if (!confirmed) return;
+  state.film.busy = true;
+  state.film.locSceneBusy = index;
+  state.film.busyLabel = `正在生成场景图「${name}」· 可能需要 30–90 秒`;
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/locations/${index}/scene-image`, {
+      method: "POST",
+      body: { force: true },
+    });
+    state.film.episode = data.episode;
+    const saved = state.film.episode?.locations?.[index];
+    if (saved) delete saved.imageError;
+    await Promise.all([loadFilmEpisodes(), refreshStats()]);
+    if (data.skipped && !(data.images || []).length) {
+      toast(`「${name}」没有生成场景图：${data.skipped}`, "info", 9000);
+    } else if (!(data.images || []).length) {
+      toast(`「${name}」没有返回图片；场景卡保持原样。`, "error", 9000);
+    } else {
+      toast(`「${name}」的场景图已生成，可在资产库按「场景卡」筛到。`, "success", 6000);
+    }
+  } catch (error) {
+    // 失败也要留痕：把原因写在场景卡上，按钮变「重试」，不要只闪一下 toast。
+    const live = state.film.episode?.locations?.[index];
+    if (live) live.imageError = String(error.message || "生成失败");
+    toast(`「${name}」场景图生成失败：${error.message}`, "error", 12000);
+  } finally {
+    state.film.busy = false;
+    state.film.locSceneBusy = null;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+export async function generateMissingWorldAssets() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const locations = episode.locations || [];
+  const missing = locations
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !(item.imageId || item.thumbUrl));
+  if (!missing.length) {
+    toast("所有场景都已有图了。", "info", 4000);
+    return;
+  }
+  const names = missing.slice(0, 8).map(({ item }) => item.name || "未命名场景");
+  const ok = await confirmDialog({
+    kicker: "WORLD / BATCH",
+    title: `一次性生成 ${missing.length} 张场景图`,
+    message: `依次生成：${names.join("、")}${missing.length > 8 ? ` 等 ${missing.length} 个` : ""}。每张约 30–90 秒，共消耗 ${missing.length} 次 Seedream 图片额度；失败的会跳过并记在对应场景卡上。跑的时候请留在这页。`,
+    confirmLabel: "开始生成",
+  });
+  if (!ok) return;
+  state.film.busy = true;
+  const failed = [];
+  let done = 0;
+  for (const { item, index } of missing) {
+    state.film.locSceneBusy = index;
+    state.film.busyLabel = `场景图 ${done + 1}/${missing.length}「${item.name || "未命名"}」· 约 30–90 秒`;
+    renderFilm();
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/locations/${index}/scene-image`, {
+        method: "POST",
+        body: { force: true },
+      });
+      if (data.episode) state.film.episode = data.episode;
+      if (!(data.images || []).length) {
+        failed.push(`${item.name || "未命名"}：${data.skipped || "没有返回图片"}`);
+      }
+    } catch (error) {
+      failed.push(`${item.name || "未命名"}：${error.message}`);
+      const live = state.film.episode?.locations?.[index];
+      if (live) live.imageError = String(error.message || "生成失败");
+    }
+    done += 1;
+    renderFilm();
+  }
+  state.film.busy = false;
+  state.film.locSceneBusy = null;
+  state.film.busyLabel = "";
+  try {
+    await Promise.all([loadFilmEpisodes(), refreshStats()]);
+  } catch {
+    // 列表刷新失败不影响已生成的图
+  }
+  renderFilm();
+  if (failed.length) {
+    toast(
+      `场景图完成 ${done - failed.length}/${missing.length}；失败 ${failed.length} 个：${failed.slice(0, 3).join("；")}`,
+      "error",
+      14000,
+    );
+  } else {
+    toast(`已完成 ${done} 张场景图，可在资产库「场景卡」里筛到。`, "success", 7000);
+  }
+}
+
+export function openFilmWorldEditor(kind, index) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  const list = kind === "location" ? (episode.locations || []) : (episode.props || []);
+  const item = list[index];
+  if (!item) return;
+  const isLocation = kind === "location";
+  const fields = isLocation
+    ? [
+        ["name", "名称 / NAME", "牢房"],
+        ["time", "时间 / TIME", "雨夜"],
+        ["interiorExterior", "内外景 / INT-EXT", "内景"],
+        ["light", "光线 / LIGHT", "冷蓝雨光"],
+        ["description", "空间与陈设 / DESCRIPTION", "石墙、铁栅、潮湿地面"],
+        ["setDressing", "细节道具 / SET DRESSING", "稻草、铁链、破碗"],
+      ]
+    : [
+        ["name", "名称 / NAME", "图鉴"],
+        ["material", "材质 / MATERIAL", "半透明纸/光"],
+        ["color", "颜色 / COLOR", "青蓝"],
+        ["state", "状态 / STATE", "从胸口展开"],
+        ["description", "外形 / DESCRIPTION", "青蓝色半透明书册，展开时有墨线工程图"],
+      ];
+  const body = `<div class="beat-editor">${fields.map(([key, label, placeholder]) => `
+    <label><span>${label}</span><input data-world-field="${key}" maxlength="600" value="${escapeAttr(item[key] || "")}" placeholder="${escapeAttr(placeholder)}"></label>`).join("")}</div>`;
+  openModal({
+    kicker: isLocation ? "WORLD / LOCATION" : "WORLD / PROP",
+    title: `编辑${isLocation ? "场景卡" : "道具卡"}「${item.name || "未命名"}」`,
+    lede: isLocation ? "场景卡会拼进分镜视频提示词；同一场景的光线、陈设和空间必须保持一致。" : "道具卡会拼进分镜视频提示词；同一道具的外形、材质和颜色不能漂移。",
+    body,
+    footer: `<span class="foot-note">只改本地项目卡，不调用模型</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="world-edit-save">保存</button></div>`,
+    onMount: (layer) => {
+      $("#world-edit-save", layer)?.addEventListener("click", async () => {
+        const patch = { ...item };
+        for (const input of $$("[data-world-field]", layer)) {
+          patch[input.dataset.worldField] = input.value.trim();
+        }
+        const nextList = list.map((entry, position) => position === index ? patch : entry);
+        try {
+          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+            method: "PUT",
+            body: isLocation ? { locations: nextList } : { props: nextList },
+          });
+          state.film.episode = data.episode;
+          closeModal();
+          renderFilm();
+          toast(isLocation ? "场景卡已保存。" : "道具卡已保存。", "success", 4000);
+        } catch (error) {
+          toast(error.message, "error", 5000);
+        }
+      });
+    },
+  });
+}
+
+export function fillFilmCastPeople() {
+  const select = $("#film-cast-add-people");
+  if (!select) return;
+  const values = [];
+  const dimension = (state.taxonomy || []).find((item) => item.name === "人群");
+  for (const value of dimension?.values || []) {
+    values.push(typeof value === "string" ? value : value.name);
+  }
+  select.innerHTML = `<option value="">（不分类）</option>` + values
+    .map((value) => `<option value="${escapeAttr(value)}">${escapeHtml(value)}</option>`)
+    .join("");
+}
+
+export function openFilmCastAdd() {
+  const panel = $("#film-cast-add");
+  if (!panel) return;
+  fillFilmCastPeople();
+  panel.hidden = false;
+  $("#film-cast-add-name")?.focus();
+}
+
+export function closeFilmCastAdd() {
+  const panel = $("#film-cast-add");
+  if (!panel) return;
+  panel.hidden = true;
+  for (const id of [
+    "film-cast-add-name",
+    "film-cast-add-form",
+    "film-cast-add-formof",
+    "film-cast-add-face",
+    "film-cast-add-hair",
+    "film-cast-add-body",
+    "film-cast-add-outfit",
+    "film-cast-add-background",
+  ]) {
+    const input = $(`#${id}`);
+    if (input) input.value = "";
+  }
+  const people = $("#film-cast-add-people");
+  if (people) people.value = "";
+}
+
+export async function submitFilmCastAdd() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const name = ($("#film-cast-add-name")?.value || "").trim();
+  if (!name) {
+    toast("先填角色名。", "error", 4000);
+    $("#film-cast-add-name")?.focus();
+    return;
+  }
+  const body = {
+    name,
+    people: [$("#film-cast-add-people")?.value || ""].filter(Boolean),
+    formLabel: ($("#film-cast-add-form")?.value || "").trim(),
+    formOf: ($("#film-cast-add-formof")?.value || "").trim(),
+    face: ($("#film-cast-add-face")?.value || "").trim(),
+    hair: ($("#film-cast-add-hair")?.value || "").trim(),
+    body: ($("#film-cast-add-body")?.value || "").trim(),
+    outfit: ($("#film-cast-add-outfit")?.value || "").trim(),
+    background: ($("#film-cast-add-background")?.value || "").trim(),
+  };
+  state.film.busy = true;
+  state.film.busyLabel = "正在添加角色…";
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast`, { method: "POST", body });
+    state.film.episode = data.episode;
+    const label = body.formOf && body.formLabel ? `${body.formOf}·${body.formLabel}` : name;
+    closeFilmCastAdd();
+    toast(`已添加「${label}」到角色表。`, "success", 5000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+export async function removeFilmCastMember(index) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const member = (episode.cast || [])[index];
+  if (!member) return;
+  const ok = await confirmDialog({
+    kicker: "CAST / 移除角色",
+    title: `从角色表移除「${member.name}」？`,
+    message: "只影响这个漫剧项目的选角，不会删除人物卡库里的卡；该角色在节拍和分镜里的引用会一起清掉，已经生成的视频不受影响。",
+    confirmLabel: "移除",
+    danger: true,
+  });
+  if (!ok) return;
+  state.film.busy = true;
+  state.film.busyLabel = "正在移除角色…";
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast/${index}`, { method: "DELETE" });
+    state.film.episode = data.episode;
+    toast(`已移除「${member.name}」。`, "info", 4000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+export function renderFilmScenes(episode) {
+  const container = $("#film-scenes");
+  if (!container) return;
+  const allScenes = (episode.scenes || []).filter((scene) => !scene.trashed);
+  const pageCount = Math.max(1, Math.ceil(allScenes.length / state.film.pageSize));
+  state.film.page = Math.max(0, Math.min(state.film.page, pageCount - 1));
+  const start = state.film.page * state.film.pageSize;
+  const scenes = allScenes.slice(start, start + state.film.pageSize);
+  const selected = allScenes.filter((scene) => scene.selected).length;
+  $("#film-scene-count-label").textContent = `${selected}/${allScenes.length} SELECTED`;
+  const pageLabel = $("#film-page-label");
+  if (pageLabel) pageLabel.textContent = `${state.film.page + 1} / ${pageCount}`;
+  const prev = $("#film-page-prev");
+  const next = $("#film-page-next");
+  if (prev) prev.disabled = state.film.page <= 0 || state.film.busy || state.film.polling;
+  if (next) next.disabled = state.film.page >= pageCount - 1 || state.film.busy || state.film.polling;
+  if (!scenes.length) {
+    container.innerHTML = `<p class="film-history-empty">${allScenes.length ? "这一页没有镜头。" : "还没有分镜。先确认节拍并拆镜头。"}</p>`;
+    return;
+  }
+  const locked = state.film.busy || state.film.polling || filmPendingScenes(episode).length > 0;
+  container.innerHTML = scenes.map((scene) => {
+    const status = scene.status || "draft";
+    const classes = [
+      "film-scene-card",
+      status === "succeeded" ? "is-succeeded" : "",
+      status === "failed" ? "is-failed" : "",
+      scene.selected ? "" : "is-unselected",
+    ].filter(Boolean).join(" ");
+    const video = scene.videoUrl
+      ? `<div class="film-scene-video"><video controls preload="metadata" src="${escapeAttr(scene.videoUrl)}"></video></div>`
+      : "";
+    const copyrightBlocked = status === "failed" && /copyright|版权|IP/i.test(scene.error || "");
+    const error = scene.error ? `<span class="scene-error">${escapeHtml(scene.error)}</span>` : `<span>${scene.referenceImageIds?.length || 0} 个身份参考</span>`;
+    const retry = status === "failed"
+      ? `<button type="button" class="film-scene-retry" data-film-retry-scene="${escapeAttr(scene.id)}">重试本场 ↗</button>`
+      : status === "succeeded"
+        ? `<button type="button" class="film-scene-retry" data-film-retry-scene="${escapeAttr(scene.id)}" data-film-force="1">重生成本场 ↗</button>`
+        : `<span>${scene.videoUrl ? "CLIP SAVED" : "NO CLIP"}</span>`;
+    const help = copyrightBlocked
+      ? `<div class="film-scene-help">内容审核拦截通常来自可识别的作品/标志性设定。先改写这一场的动作和特效，删掉作品名、台词与过具体的设定，再重试；单纯重复提交通常仍会被拦。</div>`
+      : "";
+    const inspect = `<button type="button" class="film-scene-inspect" data-film-shot-inspect="${escapeAttr(scene.id)}">镜头语言 ↗</button>`;
+    const stagingIssues = Array.isArray(scene.stagingIssues) ? scene.stagingIssues : [];
+    const stagingBadge = stagingIssues.length
+      ? `<button type="button" class="film-scene-staging${stagingIssues.some((issue) => issue.level === "error") ? " is-error" : ""}" data-film-shot-inspect="${escapeAttr(scene.id)}" title="${escapeAttr(stagingIssues.map((issue) => issue.message).join("\n"))}">构图 ${stagingIssues.length}</button>`
+      : "";
+    const graphicLayer = scene.graphicLayer && typeof scene.graphicLayer === "object" ? scene.graphicLayer : null;
+    const graphicBadge = graphicLayer
+      ? `<button type="button" class="film-scene-staging is-graphic" data-film-graphic-off="${escapeAttr(scene.id)}" title="${escapeAttr(`图形层 · ${graphicLayer.type || "layer"} · ${graphicLayer.imageId || ""} · 合成时自动叠加；点击摘下`)}">图形 ${escapeHtml(String(graphicLayer.type || "layer"))}</button>`
+      : "";
+    const keyframe = `<button type="button" class="film-scene-inspect" data-film-keyframes="${escapeAttr(scene.id)}">关键帧 ${scene.keyframeImageIds?.length || 0} ↗</button>`;
+    const styleChip = scene.styleStale
+      ? `<span class="mini-tag is-stale" title="这组关键帧是按旧画风出的；重出关键帧就会换成新画风">旧画风</span>`
+      : "";
+    const sceneKeyframes = Array.isArray(scene.keyframes)
+      ? scene.keyframes.slice().sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
+      : [];
+    const keyframeStrip = sceneKeyframes.length
+      ? `<div class="film-scene-keyframes">${sceneKeyframes
+          .map((kf) => {
+            const role = String(kf.role || "event");
+            const roleLabel =
+              role === "first" ? "首帧" : role === "last" ? "尾帧" : `E${Number(kf.order || 0)}`;
+            const thumb = kf.thumbUrl || kf.imageUrl || "";
+            const eventText = String(kf.event || "").trim() || "（未写事件）";
+            return `<button type="button" class="film-kf-chip${
+              role === "first" ? " is-first" : ""
+            }" data-film-keyframes="${escapeAttr(scene.id)}" title="${escapeAttr(
+              `${roleLabel} · ${eventText}`
+            )}">
+              ${thumb ? `<img src="${escapeAttr(thumb)}" alt="">` : `<span class="film-kf-empty">空</span>`}
+              <span class="film-kf-label">${escapeHtml(roleLabel)}</span>
+              <span class="film-kf-event">${escapeHtml(eventText)}</span>
+            </button>`;
+          })
+          .join("")}</div>`
+      : "";
+    const hasScript = Boolean(scene.script);
+    const hasVideoPrompt = Boolean(scene.videoPrompt);
+    const takes = (episode.takes || []).filter(
+      (take) => take.status === "active" && take.sceneId === scene.id
+    );
+    const takeBlock = takes.length
+      ? `<div class="film-scene-takes"><span class="film-takes-label">TAKES / 成片</span>${takes.map((take) => `<div class="film-take-chip${String(take.id) === String(scene.primaryTakeId) ? " is-primary" : ""}" draggable="true" data-film-take="${escapeAttr(take.id)}" title="成片 ID ${escapeAttr(take.id)} · 点击设为主成片 · 拖动到其他镜头改映射"><span class="film-take-id">${escapeHtml(String(take.id))}</span>${String(take.id) === String(scene.primaryTakeId) ? `<b>主</b>` : ""}</div>`).join("")}</div>`
+      : "";
+    const scriptBlock = hasScript
+      ? `<details class="film-scene-script"><summary>剧本 / SCRIPT <span>点击展开编辑</span></summary><textarea data-film-scene-script="${escapeAttr(scene.id)}" rows="7"${locked ? " disabled" : ""} aria-label="剧本提示词">${escapeHtml(scene.script || "")}</textarea></details>`
+      : "";
+    const dialogue = (scene.dialogue || []).filter((item) => item?.speaker && item?.line);
+    const dialogueBlock = dialogue.length
+      ? `<div class="film-scene-dialogue"><span class="film-scene-dialogue-label">DIALOGUE / 对白 <em>需开启声音</em></span>${dialogue.map((item) => `<p><b>${escapeHtml(item.speaker)}</b>${item.delivery ? `（${escapeHtml(item.delivery)}）` : ""}：${escapeHtml(item.line)}</p>`).join("")}</div>`
+      : "";
+    const narrationBlock = scene.narration
+      ? `<div class="film-scene-narration"><span class="film-scene-narration-label">NARRATION / 旁白 <em>后期配音 · 已进字幕</em></span><p>${escapeHtml(scene.narration)}</p></div>`
+      : "";
+    return `<article class="${classes}" data-film-scene-card="${escapeAttr(scene.id)}" data-film-scene-drop="${escapeAttr(scene.id)}">
+      <div class="film-scene-head">
+        <button type="button" class="film-scene-drag" draggable="true" data-film-scene-drag="${escapeAttr(scene.id)}" title="拖动镜头到下方回收站">⋮⋮</button>
+        <label class="film-scene-check"><input type="checkbox" data-film-scene-selected="${escapeAttr(scene.id)}"${scene.selected ? " checked" : ""}${locked ? " disabled" : ""} aria-label="选择该分镜"></label>
+        <span class="film-scene-seq">S.${pad(scene.index, 2)}</span>
+        <span class="film-scene-serial">${escapeHtml(String(scene.serial || "—"))}</span>
+        <input class="film-scene-title" data-film-scene-title="${escapeAttr(scene.id)}" maxlength="40" value="${escapeAttr(scene.title || "")}"${locked ? " disabled" : ""} aria-label="分镜标题">
+        <span class="film-scene-time" title="${escapeAttr(scene.durationReason || "")}">${Number(scene.duration) || 5}s</span>
+        ${filmStatusPill(status)}
+        ${stagingBadge}
+        ${graphicBadge}
+        ${styleChip}
+      </div>
+      <div class="film-scene-characters">${(scene.characters || []).map((name) => `<span>@${escapeHtml(name)}</span>`).join("")}${hasScript ? `<span class="film-script-badge">SCRIPT</span>` : ""}</div>
+      ${(() => {
+        const tags = [];
+        if (scene.sceneAssetId) tags.push(`SCN ${scene.sceneAssetId}`);
+        for (const propId of scene.propAssetIds || []) tags.push(`PRP ${propId}`);
+        for (const ref of scene.castRefs || []) {
+          if (ref.characterId) tags.push(`${ref.characterId}${ref.lookId ? ` / ${ref.lookId}` : ""}`);
+        }
+        if (scene.styleId) tags.push(`STYLE ${scene.styleId}`);
+        if (scene.lutId) tags.push(scene.lutId);
+        if (scene.keyframeImageId) tags.push("KF LOCKED");
+        if (scene.poseId) tags.push(`POSE ${scene.poseId}`);
+        return tags.length ? `<div class="film-scene-assets">${tags.map((tag) => `<span>${escapeHtml(tag)}</span>`).join("")}</div>` : "";
+      })()}
+      ${keyframeStrip}
+      ${takeBlock}
+      ${dialogueBlock}
+      <div class="film-scene-prompt-label">${hasScript || hasVideoPrompt ? "VIDEO PROMPT / 视频提示词" : "SCENE PROMPT / 分镜提示词"}</div>
+      <textarea class="film-scene-prompt" data-film-scene-prompt="${escapeAttr(scene.id)}" rows="3"${locked ? " disabled" : ""} aria-label="${hasScript || hasVideoPrompt ? "视频提示词" : "分镜提示词"}">${escapeHtml(scene.videoPrompt || scene.prompt || "")}</textarea>
+      ${scriptBlock}
+      ${narrationBlock}
+      <div class="film-scene-foot">${error}<div class="film-scene-foot-actions"><button type="button" class="film-scene-mini" data-film-scene-pose="${escapeAttr(scene.id)}">姿势</button><button type="button" class="film-scene-mini" data-film-scene-graphic="${escapeAttr(scene.id)}" title="按这一拍原文里的字段/公文/头条，画一块程序图层（不出生图费用）">${graphicLayer ? "重画图形" : "图形层"}</button>${inspect}${keyframe}${retry}</div></div>
+      ${help}
+      ${video}
+    </article>`;
+  }).join("");
+}
+
+export function renderFilmTrash(episode) {
+  const list = $("#film-trash-list");
+  const count = $("#film-trash-count");
+  if (!list || !count) return;
+  const takes = (episode.takes || []).filter((take) => take.status === "trash");
+  const scenes = (episode.scenes || []).filter((scene) => scene.trashed);
+  count.textContent = String(takes.length + scenes.length);
+  if (!takes.length && !scenes.length) {
+    list.innerHTML = `<p class="film-trash-empty">把成片或镜头拖到这里；文件会保留，可还原。</p>`;
+    return;
+  }
+  const sceneTitle = (id) => (episode.scenes || []).find((scene) => scene.id === id)?.title || "未知镜头";
+  list.innerHTML = [
+    ...takes.map((take) => `<div class="film-trash-item"><span class="film-trash-kind">TAKE</span><span class="film-trash-copy"><b>${escapeHtml(String(take.id))}</b><small>${escapeHtml(sceneTitle(take.trashedFromSceneId))}</small></span><button type="button" class="text-link" data-film-restore-take="${escapeAttr(take.id)}">还原</button></div>`),
+    ...scenes.map((scene) => `<div class="film-trash-item"><span class="film-trash-kind">SHOT</span><span class="film-trash-copy"><b>S.${pad(scene.index, 2)}</b><small>${escapeHtml(scene.title || "未命名")}</small></span><button type="button" class="text-link" data-film-restore-scene="${escapeAttr(scene.id)}">还原</button></div>`),
+  ].join("");
+}
+
+export async function reloadFilmMutation(promise, message) {
+  try {
+    const data = await promise;
+    state.film.episode = data.episode;
+    state.film.dirty = false;
+    renderFilm();
+    toast(message, "success", 4500);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export async function attachFilmGraphicLayer(sceneId) {
+  const episode = state.film.episode;
+  if (!episode || !sceneId) return;
+  let data;
+  try {
+    data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/graphic`);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+    return;
+  }
+  const blocks = data.blocks || [];
+  if (!blocks.length) {
+    toast("这一拍的原文里没有可程序制图的内容（字段块 / 公文 / 头条）。", "info", 6500);
+    return;
+  }
+  if (blocks.length === 1) return submitFilmGraphic(sceneId, 0);
+  return openFilmGraphicPicker(sceneId, blocks, data.current);
+}
+
+export function submitFilmGraphic(sceneId, blockIndex) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/graphic`, {
+      method: "POST",
+      body: { blockIndex },
+    }),
+    "图形层已挂上，合成这一集时会自动叠进画面。"
+  );
+}
+
+export function openFilmGraphicPicker(sceneId, blocks, current) {
+  const initial = Number.isInteger(current) && current >= 0 && current < blocks.length ? current : 0;
+  const rows = blocks.map((block, index) => `
+    <label class="graphic-pick${index === initial ? " is-on" : ""}">
+      <input type="radio" name="graphic-block" value="${index}"${index === initial ? " checked" : ""}>
+      <span class="graphic-pick-type">${escapeHtml(String(block.type || ""))}</span>
+      <span class="graphic-pick-range">S${block.range?.[0] ?? "?"}–S${block.range?.[1] ?? "?"} · ${Math.round(Number(block.confidence || 0) * 100)}%</span>
+      <span class="graphic-pick-preview">${escapeHtml(String(block.preview || ""))}</span>
+    </label>`).join("");
+  openModal({
+    kicker: "GRAPHIC LAYER / 程序图层",
+    title: `选一块来画`,
+    lede: `这一拍的原文里有 ${blocks.length} 块可以程序制图的内容。选中的那一块会画成图层，挂到这一镜上；合成时自动叠加。`,
+    body: `<div class="graphic-pick-list">${rows}</div>`,
+    footer: `<span class="foot-note">本地渲染，不出生图费用；改数值重画即可</span>
+      <div class="modal-foot-actions">
+        <button type="button" class="button button-ghost" data-modal-close="1">取消</button>
+        <button type="button" class="button button-accent" id="graphic-pick-ok">画这一块</button>
+      </div>`,
+    onMount: (layer) => {
+      layer.querySelectorAll(".graphic-pick input").forEach((input) => {
+        input.addEventListener("change", () => {
+          layer.querySelectorAll(".graphic-pick").forEach((node) => node.classList.remove("is-on"));
+          input.closest(".graphic-pick")?.classList.add("is-on");
+        });
+      });
+      layer.querySelector("#graphic-pick-ok")?.addEventListener("click", async (event) => {
+        event.preventDefault();
+        const picked = layer.querySelector(".graphic-pick input:checked");
+        const blockIndex = picked ? Number(picked.value) : initial;
+        closeModal();
+        await submitFilmGraphic(sceneId, blockIndex);
+      });
+    },
+  });
+}
+
+export async function detachFilmGraphicLayer(sceneId) {
+  const episode = state.film.episode;
+  if (!episode || !sceneId) return;
+  const confirmed = await confirmDialog({
+    kicker: "GRAPHIC LAYER",
+    title: "摘下这一镜的图形层",
+    message: "只移除镜头上的图层记录，图片还在库里。合成会回到原片。继续？",
+    confirmLabel: "摘下",
+  });
+  if (!confirmed) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/graphic`, {
+      method: "DELETE",
+    }),
+    "图形层已摘下。"
+  );
+}
+
+export function mapTake(takeId, sceneId) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/takes/${encodeURIComponent(takeId)}/map`, {
+      method: "POST",
+      body: { sceneId },
+    }),
+    "成片映射已更新。"
+  );
+}
+
+export function trashTake(takeId) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/takes/${encodeURIComponent(takeId)}/trash`, {
+      method: "POST", body: {},
+    }),
+    "成片已移入废片回收站。"
+  );
+}
+
+export function restoreTrash(kind, id) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/${kind === "take" ? "takes" : "scenes"}/${encodeURIComponent(id)}/restore`, {
+      method: "POST", body: {},
+    }),
+    "已从回收站还原。"
+  );
+}
+
+export function trashScene(sceneId) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(sceneId)}/trash`, {
+      method: "POST", body: {},
+    }),
+    "镜头及其成片已移入废片回收站。"
+  );
+}
+
+export function primaryTake(takeId) {
+  const episode = state.film.episode;
+  if (!episode) return;
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/takes/${encodeURIComponent(takeId)}/primary`, {
+      method: "POST", body: {},
+    }),
+    "已切换主成片。"
+  );
+}
+
+export function reorderScenes(draggedId, targetId) {
+  const episode = state.film.episode;
+  if (!episode || draggedId === targetId) return;
+  const active = (episode.scenes || []).filter((scene) => !scene.trashed);
+  const ids = active.map((scene) => scene.id);
+  const from = ids.indexOf(draggedId);
+  const to = ids.indexOf(targetId);
+  if (from < 0 || to < 0) return;
+  ids.splice(from, 1);
+  ids.splice(to, 0, draggedId);
+  return reloadFilmMutation(
+    api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/reorder`, {
+      method: "POST",
+      body: { sceneIds: ids },
+    }),
+    "镜头顺序已更新。"
+  );
+}
+
+export function renderFilmFinal(episode) {
+  const player = $("#film-final-player");
+  if (!player) return;
+  if (!episode.finalVideoUrl) {
+    player.innerHTML = `<div class="film-final-empty"><span>FINAL CUT</span><h4>还没有合成成片</h4><p>先在「06 视频」卡里把选中镜头生成完，回到这张卡点「合成漫剧」；本机 ffmpeg 拼接，不调用云端。</p></div>`;
+    return;
+  }
+  $("#film-final-duration").textContent = `约 ${episode.finalDuration || "—"} 秒 · ${episode.scenes?.filter((scene) => scene.selected).length || 0} 场`;
+  player.innerHTML = `<video controls preload="metadata" src="${escapeAttr(episode.finalVideoUrl)}"></video>
+    <div class="film-final-note"><span>LOCAL FFMPEG CUT · ${escapeHtml(episode.ratio || "16:9")} · 24 FPS · ${episode.finalHasAudio ? "AUDIO" : "SILENT"}</span><a href="${escapeAttr(episode.finalVideoUrl)}" download>下载 MP4 ↗</a></div>`;
+}
+
+export function renderFilmStagebar(episode) {
+  const stagebar = $("#film-stagebar");
+  if (!stagebar) return;
+  const cast = episode.cast || [];
+  const ready = cast.filter((member) => member.status === "ready").length;
+  const stale = cast.filter((member) => member.styleStale).length;
+  const selectedScenes = (episode.scenes || []).filter((scene) => scene.selected && !scene.trashed);
+  const succeeded = selectedScenes.filter((scene) => scene.status === "succeeded").length;
+  const pending = filmPendingScenes(episode).length;
+  const notReady = cast.filter((member) => member.status !== "ready" || member.styleStale).length;
+  const remaining = selectedScenes.filter((scene) => !["succeeded", "queued", "running"].includes(scene.status)).length;
+  const missingRefs = selectedScenes.some((scene) =>
+    (scene.characters || []).some((name) => {
+      const member = cast.find((item) => item.name === name);
+      return !member || !member.referenceImageId || member.styleStale;
+    })
+  );
+  const canCompose = selectedScenes.length > 0 && selectedScenes.every((scene) => scene.status === "succeeded");
+  const busy = state.film.busy || state.film.polling;
+  const busyLabel = String(state.film.busyLabel || "");
+  markFilmBusy(busyLabel);
+  const progress = busyLabel
+    ? busyLabel
+    : state.film.polling
+      ? "正在查询分镜任务状态…"
+      : `角色 ${ready}/${cast.length} 就绪${stale ? ` · ${stale} 个画风待重做` : ""} · 分镜 ${succeeded}/${selectedScenes.length} 已完成 · ${episode.finalVideoUrl ? "成片已合成" : "成片未合成"}`;
+  const progressEl = $("#film-progress");
+  if (busyLabel) {
+    // 计时交给 1s 的 interval 刷，别为了走秒重渲染整块
+    progressEl.innerHTML = `${escapeHtml(busyLabel)}<span class="film-busy-timer" id="film-busy-timer"></span>`;
+  } else {
+    progressEl.textContent = progress;
+  }
+  progressEl.classList.toggle("is-active", Boolean(state.film.busy || state.film.polling || pending));
+  const prepare = $("#film-prepare");
+  if (prepare) {
+    prepare.textContent = notReady ? `准备/重做角色参考（${notReady}）` : "角色参考已就绪";
+    prepare.disabled = busy || notReady === 0;
+  }
+  const generate = $("#film-generate");
+  if (generate) {
+    generate.innerHTML = pending
+      ? `生成中…（${pending}） <span>◌</span>`
+      : `生成待生成（${remaining}） <span>↗</span>`;
+    generate.disabled = busy || pending > 0 || remaining === 0 || missingRefs;
+    generate.title = !selectedScenes.length
+      ? "先在「05 分镜」卡里勾选镜头"
+      : missingRefs
+        ? "先按当前画风准备所有出场角色的参考图"
+        : "生成所有「已勾选且未完成」的镜头；每一条都会产生 Seedance 调用费用";
+  }
+  const compose = $("#film-compose");
+  if (compose) {
+    compose.disabled = busy || !canCompose;
+    compose.title = canCompose
+      ? "用本机 ffmpeg 把已生成分镜合成一段视频"
+      : selectedScenes.length
+        ? "所有选中分镜都生成完成后才能合成"
+        : "先在「05 分镜」卡里勾选镜头";
+  }
+  $("#film-save").disabled = state.film.busy || state.film.polling;
+  const scriptify = $("#film-scriptify");
+  if (scriptify) scriptify.disabled = state.film.busy || state.film.polling;
+  const audioToggle = $("#film-audio-toggle");
+  if (audioToggle) {
+    audioToggle.checked = Boolean(episode.audio);
+    audioToggle.disabled = state.film.busy || state.film.polling;
+  }
+  const resolutionSelect = $("#film-resolution");
+  if (resolutionSelect) {
+    resolutionSelect.value = episode.videoResolution === "1080p" ? "1080p" : "720p";
+    resolutionSelect.disabled = state.film.busy || state.film.polling;
+  }
+}
+
+export async function setFilmAudio(enabled) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy || state.film.polling) return;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+      method: "PUT",
+      body: { audio: Boolean(enabled) },
+    });
+    state.film.episode = data.episode;
+    renderFilm();
+    toast(enabled ? "已开启声音：只影响之后生成的分镜。" : "已关闭声音：只影响之后生成的分镜。", "info", 5000);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    renderFilm();
+  }
+}
+
+export async function setFilmResolution(resolution) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy || state.film.polling) return;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+      method: "PUT",
+      body: { videoResolution: resolution === "1080p" ? "1080p" : "720p" },
+    });
+    state.film.episode = data.episode;
+    renderFilm();
+    toast(
+      resolution === "1080p"
+        ? "已切到 1080p：之后生成的分镜和合成成片按 1080p 目标；已有片段不会自动重生成。"
+        : "已切到 720p：之后生成的分镜按 720p。",
+      "info",
+      5500,
+    );
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    renderFilm();
+  }
+}
+
+export function chooseFilmStage(episode) {
+  if (!episode) return "chapter";
+  if (episode.finalVideoUrl) return "final";
+  const beats = episode.beats || [];
+  const scenes = episode.scenes || [];
+  const missingDirector = beats.some((beat) => !beat.director);
+  const missingShots = beats.some((beat) => !(beat.sceneIds || []).length);
+  if (!beats.length) return "plan";
+  if (missingDirector) return "director";
+  if (!scenes.length || missingShots) return "shots";
+  return "video";
+}
+
+export const FLOW_CARDS = [
+  { id: "chapter", stage: "chapter", name: "原文", sub: "CHAPTER · 章节正文与分段", seq: "00" },
+  { id: "beats", stage: "plan", name: "拆节拍", sub: "BEATS · 原文 → 可确认的叙事节拍表", seq: "01" },
+  { id: "director", stage: "director", name: "导演计划", sub: "DIRECTOR · 每拍 coverage / mustNotDo", seq: "02" },
+  { id: "cast", stage: "cast", name: "角色资产", sub: "CAST · 身份码与定妆参考图", seq: "03" },
+  { id: "world", stage: "world", name: "世界资产", sub: "WORLD · 场景卡 / 道具卡 / 空镜底图", seq: "04" },
+  { id: "shots", stage: "shots", name: "分镜", sub: "SHOTS · 镜头语言、提示词与关键帧", seq: "05" },
+  { id: "voice", stage: "voice", name: "声音", sub: "VOICE · 台词时长 / TTS 预演", seq: "06" },
+  { id: "video", stage: "video", name: "视频", sub: "VIDEO · Seedance 生成与成片条", seq: "07" },
+  { id: "final", stage: "final", name: "成片", sub: "FINAL · 本地合成与质量门禁", seq: "08" },
+];
+
+export const FLOW_CARD_BY_STAGE = FLOW_CARDS.reduce((map, card) => {
+  map[card.stage] = card.id;
+  return map;
+}, {});
+
+export const FLOW_STAGES = ["chapter", "plan", "director", "cast", "world", "shots", "voice", "video", "final"];
+
+export const FLOW_SNAP_LAYOUTS = {
+  left: { x: 0, y: 0, w: 0.5, h: 1, label: "左半屏" },
+  right: { x: 0.5, y: 0, w: 0.5, h: 1, label: "右半屏" },
+  tl: { x: 0, y: 0, w: 0.5, h: 0.5, label: "左上" },
+  tr: { x: 0.5, y: 0, w: 0.5, h: 0.5, label: "右上" },
+  bl: { x: 0, y: 0.5, w: 0.5, h: 0.5, label: "左下" },
+  br: { x: 0.5, y: 0.5, w: 0.5, h: 0.5, label: "右下" },
+  max: { x: 0, y: 0, w: 1, h: 1, label: "全屏" },
+};
+
+export const FLOW_SNAP_GAP = 8;
+
+export let flowWindowZ = 500;
+
+export let flowDrag = null;
+
+export let flowLayoutTimer = null;
+
+export function flowDesktop() { return $("#film-workspace"); }
+
+export function flowLayer() { return $("#film-window-layer"); }
+
+export function flowWindowNode(cardId) { return document.querySelector(`[data-flow-window="${cardId}"]`); }
+
+export function flowBodyNode(cardId) { return document.querySelector(`[data-flow-body="${cardId}"]`); }
+
+export function flowCardDef(cardId) { return FLOW_CARDS.find((card) => card.id === cardId); }
+
+export function flowCardOpen(cardId) { return Boolean(flowWindowNode(cardId)); }
+
+export function flowDesktopRect() {
+  const node = flowDesktop();
+  return node ? node.getBoundingClientRect() : null;
+}
+
+export function flowLayoutRect(key) {
+  const box = flowDesktopRect();
+  const layout = FLOW_SNAP_LAYOUTS[key];
+  if (!box || !layout) return null;
+  const g = FLOW_SNAP_GAP;
+  const x = Math.round(box.width * layout.x) + (layout.x > 0 ? g / 2 : g);
+  const y = Math.round(box.height * layout.y) + (layout.y > 0 ? g / 2 : g);
+  const w = Math.round(box.width * layout.w) - (layout.x > 0 ? g / 2 : g) - (layout.x + layout.w >= 1 ? g : g / 2);
+  const h = Math.round(box.height * layout.h) - (layout.y > 0 ? g / 2 : g) - (layout.y + layout.h >= 1 ? g : g / 2);
+  return { x, y, w: Math.max(240, w), h: Math.max(180, h) };
+}
+
+export function clampFlowRect(rect) {
+  const box = flowDesktopRect();
+  if (!box) return rect;
+  const w = Math.max(260, Math.min(rect.w, box.width - 12));
+  const h = Math.max(200, Math.min(rect.h, box.height - 12));
+  return {
+    w,
+    h,
+    x: Math.max(6, Math.min(rect.x, box.width - w - 6)),
+    y: Math.max(6, Math.min(rect.y, box.height - h - 6)),
+  };
+}
+
+export function placeFlowWindow(cardId, rect) {
+  const win = flowWindowNode(cardId);
+  if (!win) return;
+  const next = clampFlowRect(rect);
+  win.style.left = `${Math.round(next.x)}px`;
+  win.style.top = `${Math.round(next.y)}px`;
+  win.style.width = `${Math.round(next.w)}px`;
+  win.style.height = `${Math.round(next.h)}px`;
+}
+
+export function flowDefaultWindowRect() {
+  const box = flowDesktopRect();
+  if (!box) return { x: 40, y: 40, w: 720, h: 460 };
+  const w = Math.min(Math.max(box.width * 0.74, 520), 1080);
+  const h = Math.min(Math.max(w * 0.5625, 360), box.height * 0.86);
+  const count = flowLayer()?.children.length || 0;
+  const shift = (count % 6) * 26;
+  return {
+    x: Math.max(10, (box.width - w) / 2 - 50 + shift),
+    y: Math.max(10, Math.min((box.height - h) / 2 + shift, box.height - h - 10)),
+    w,
+    h,
+  };
+}
+
+export function bringFlowWindowToFront(cardId) {
+  const win = flowWindowNode(cardId);
+  if (!win) return;
+  flowWindowZ += 1;
+  win.style.zIndex = String(flowWindowZ);
+  for (const node of document.querySelectorAll(".flow-window")) {
+    node.classList.toggle("is-front", node === win);
+  }
+}
+
+export function updateFlowWindowMeta(cardId) {
+  const win = flowWindowNode(cardId);
+  const tile = flowTileNode(cardId);
+  if (!win || !tile) return;
+  const tileCount = tile.querySelector(".flow-tile-count");
+  const tilePill = tile.querySelector(".flow-pill");
+  const countNode = win.querySelector(`[data-flow-window-count="${cardId}"]`);
+  const pillNode = win.querySelector(`[data-flow-window-pill="${cardId}"]`);
+  if (countNode && tileCount) countNode.textContent = tileCount.textContent;
+  if (pillNode && tilePill) {
+    pillNode.textContent = tilePill.textContent;
+    if (tilePill.dataset.tone) pillNode.dataset.tone = tilePill.dataset.tone;
+    else delete pillNode.dataset.tone;
+  }
+  win.dataset.next = tile.dataset.next || "false";
+}
+
+export function updateFlowWindowPositions() {
+  for (const card of FLOW_CARDS) {
+    const win = flowWindowNode(card.id);
+    if (!win) continue;
+    if (win.dataset.snap) {
+      applyFlowSnap(card.id, win.dataset.snap, { keepPrev: true });
+    } else {
+      placeFlowWindow(card.id, {
+        x: win.offsetLeft,
+        y: win.offsetTop,
+        w: win.offsetWidth,
+        h: win.offsetHeight,
+      });
+    }
+  }
+  drawFlowLinks();
+}
+
+export function scheduleFlowLayoutSync() {
+  window.clearTimeout(flowLayoutTimer);
+  flowLayoutTimer = window.setTimeout(updateFlowWindowPositions, 140);
+}
+
+export function openFlowWindow(cardId) {
+  const desktop = flowDesktop();
+  const layer = flowLayer();
+  const def = flowCardDef(cardId);
+  const body = flowBodyNode(cardId);
+  if (!desktop || !layer || !def || !body) return;
+  const existing = flowWindowNode(cardId);
+  if (existing) {
+    bringFlowWindowToFront(cardId);
+    return;
+  }
+  const win = document.createElement("article");
+  win.className = "flow-window";
+  win.dataset.flowWindow = cardId;
+  win.dataset.snap = "";
+  win.innerHTML = `
+    <header class="flow-window-bar" data-flow-window-drag="${cardId}">
+      <span class="flow-tile-seq">${def.seq}</span>
+      <span class="flow-window-title"><b>${escapeHtml(def.name)}</b><small>${escapeHtml(def.sub)}</small></span>
+      <span class="flow-window-meta">
+        <span class="flow-window-count" data-flow-window-count="${cardId}">—</span>
+        <span class="flow-pill" data-flow-window-pill="${cardId}">—</span>
+      </span>
+      <span class="flow-window-actions">
+        <button type="button" class="flow-win-btn" data-flow-snap-win="right" data-win="${cardId}" title="贴到右半屏">右半</button>
+        <button type="button" class="flow-win-btn" data-flow-snap-win="tr" data-win="${cardId}" title="贴到右上四分之一">右上</button>
+        <button type="button" class="flow-win-btn" data-flow-snap-win="br" data-win="${cardId}" title="贴到右下四分之一">右下</button>
+        <button type="button" class="flow-win-btn" data-flow-window-max="${cardId}" title="全屏 / 还原">⛶</button>
+        <button type="button" class="flow-win-btn is-close" data-flow-window-close="${cardId}" title="收起（产物还在，不会丢）">×</button>
+      </span>
+    </header>
+    <div class="flow-window-body" data-flow-window-body="${cardId}"></div>`;
+  layer.appendChild(win);
+  win.querySelector(`[data-flow-window-body="${cardId}"]`).appendChild(body);
+  body.classList.add("is-in-window");
+  placeFlowWindow(cardId, flowDefaultWindowRect());
+  bringFlowWindowToFront(cardId);
+  flowTileNode(cardId)?.classList.add("is-open");
+  updateFlowWindowMeta(cardId);
+  requestAnimationFrame(drawFlowLinks);
+}
+
+export function closeFlowWindow(cardId) {
+  const win = flowWindowNode(cardId);
+  if (!win) return;
+  const body = flowBodyNode(cardId);
+  const tile = flowTileNode(cardId);
+  if (body && tile) {
+    body.classList.remove("is-in-window");
+    tile.appendChild(body);
+  }
+  win.remove();
+  tile?.classList.remove("is-open");
+  requestAnimationFrame(drawFlowLinks);
+}
+
+export function closeAllFlowWindows() {
+  for (const card of FLOW_CARDS) closeFlowWindow(card.id);
+}
+
+export function setFlowCardOpen(cardId, open) {
+  if (!cardId) return;
+  if (open) openFlowWindow(cardId);
+  else closeFlowWindow(cardId);
+}
+
+export function toggleFlowCard(cardId) {
+  if (flowCardOpen(cardId)) closeFlowWindow(cardId);
+  else openFlowWindow(cardId);
+}
+
+export function noteFilmStage(stage) {
+  state.film.stage = stage;
+  const cardId = FLOW_CARD_BY_STAGE[stage];
+  if (cardId) openFlowWindow(cardId);
+}
+
+export function setFilmStage(stage) {
+  if (!FLOW_STAGES.includes(stage)) return;
+  state.film.stage = stage;
+  const cardId = FLOW_CARD_BY_STAGE[stage] || "chapter";
+  openFlowWindow(cardId);
+  renderFilm();
+}
+
+export function applyFlowSnap(cardId, key, { keepPrev = false } = {}) {
+  const win = flowWindowNode(cardId);
+  const rect = flowLayoutRect(key);
+  if (!win || !rect) return;
+  if (!keepPrev && win.dataset.snap !== key) {
+    win.dataset.prevRect = `${win.offsetLeft},${win.offsetTop},${win.offsetWidth},${win.offsetHeight}`;
+  }
+  placeFlowWindow(cardId, rect);
+  win.dataset.snap = key;
+  win.classList.toggle("is-max", key === "max");
+  win.classList.toggle("is-snapped", key !== "max");
+}
+
+export function snapFlowWindowTo(cardId, key) {
+  if (!FLOW_SNAP_LAYOUTS[key]) return;
+  applyFlowSnap(cardId, key);
+  bringFlowWindowToFront(cardId);
+}
+
+export function toggleFlowWindowMax(cardId) {
+  const win = flowWindowNode(cardId);
+  if (!win) return;
+  if (win.dataset.snap === "max") {
+    win.dataset.snap = "";
+    win.classList.remove("is-max", "is-snapped");
+    const prev = String(win.dataset.prevRect || "")
+      .split(",")
+      .map((value) => Number(value));
+    if (prev.length === 4 && prev.every((value) => Number.isFinite(value) && value > 0)) {
+      placeFlowWindow(cardId, { x: prev[0], y: prev[1], w: prev[2], h: prev[3] });
+    } else {
+      placeFlowWindow(cardId, flowDefaultWindowRect());
+    }
+  } else {
+    win.dataset.prevRect = `${win.offsetLeft},${win.offsetTop},${win.offsetWidth},${win.offsetHeight}`;
+    applyFlowSnap(cardId, "max", { keepPrev: true });
+  }
+  bringFlowWindowToFront(cardId);
+}
+
+export function flowSnapZone(clientX, clientY) {
+  const box = flowDesktop();
+  const rect = box?.getBoundingClientRect();
+  if (!rect) return "";
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+  if (x >= rect.width * 0.66) {
+    if (y <= rect.height / 3) return "tr";
+    if (y >= (rect.height * 2) / 3) return "br";
+    return "right";
+  }
+  if (x <= rect.width * 0.34) {
+    if (y <= rect.height / 3) return "tl";
+    if (y >= (rect.height * 2) / 3) return "bl";
+    return "left";
+  }
+  if (y <= 22) return "max";
+  return "";
+}
+
+export function showFlowSnapPreview(key) {
+  const preview = $("#film-snap-preview");
+  const chip = $("#film-snap-chip");
+  if (!preview || !chip) return;
+  if (!key) {
+    preview.hidden = true;
+    chip.hidden = true;
+    return;
+  }
+  const rect = flowLayoutRect(key);
+  if (!rect) return;
+  preview.style.left = `${rect.x}px`;
+  preview.style.top = `${rect.y}px`;
+  preview.style.width = `${rect.w}px`;
+  preview.style.height = `${rect.h}px`;
+  preview.hidden = false;
+  chip.textContent = FLOW_SNAP_LAYOUTS[key]?.label || "";
+  chip.hidden = false;
+}
+
+export function startFlowWindowDrag(event, cardId) {
+  if (event.button !== 0) return;
+  if (event.target.closest("button")) return;
+  const win = flowWindowNode(cardId);
+  const box = flowDesktopRect();
+  if (!win || !box) return;
+  if (win.dataset.snap) {
+    // 拖一个吸附中的窗口：先还原成浮窗尺寸，并让窗口跟住指针
+    const prev = String(win.dataset.prevRect || "")
+      .split(",")
+      .map((value) => Number(value));
+    const w = prev.length === 4 && prev[2] > 200 ? prev[2] : Math.round(box.width * 0.62);
+    const h = prev.length === 4 && prev[3] > 180 ? prev[3] : Math.round(box.height * 0.66);
+    const x = Math.max(6, Math.min(event.clientX - box.left - w * 0.5, box.width - w - 6));
+    const y = Math.max(6, Math.min(event.clientY - box.top - 16, box.height - h - 6));
+    win.style.width = `${Math.round(w)}px`;
+    win.style.height = `${Math.round(h)}px`;
+    win.style.left = `${Math.round(x)}px`;
+    win.style.top = `${Math.round(y)}px`;
+    win.dataset.snap = "";
+    win.classList.remove("is-max", "is-snapped");
+  }
+  flowDrag = {
+    cardId,
+    startX: event.clientX,
+    startY: event.clientY,
+    originX: win.offsetLeft,
+    originY: win.offsetTop,
+    zone: "",
+  };
+  win.classList.add("is-dragging");
+  bringFlowWindowToFront(cardId);
+  event.preventDefault();
+  window.addEventListener("pointermove", onFlowWindowDragMove);
+  window.addEventListener("pointerup", onFlowWindowDragEnd);
+  window.addEventListener("pointercancel", onFlowWindowDragEnd);
+}
+
+export function onFlowWindowDragMove(event) {
+  if (!flowDrag) return;
+  const win = flowWindowNode(flowDrag.cardId);
+  const box = flowDesktopRect();
+  if (!win || !box) return;
+  const x = Math.max(4, Math.min(flowDrag.originX + (event.clientX - flowDrag.startX), box.width - win.offsetWidth - 4));
+  const y = Math.max(4, Math.min(flowDrag.originY + (event.clientY - flowDrag.startY), box.height - win.offsetHeight - 4));
+  win.style.left = `${Math.round(x)}px`;
+  win.style.top = `${Math.round(y)}px`;
+  const zone = flowSnapZone(event.clientX, event.clientY);
+  if (zone !== flowDrag.zone) {
+    flowDrag.zone = zone;
+    showFlowSnapPreview(zone);
+  }
+}
+
+export function onFlowWindowDragEnd(event) {
+  window.removeEventListener("pointermove", onFlowWindowDragMove);
+  window.removeEventListener("pointerup", onFlowWindowDragEnd);
+  window.removeEventListener("pointercancel", onFlowWindowDragEnd);
+  const drag = flowDrag;
+  flowDrag = null;
+  if (!drag) return;
+  const win = flowWindowNode(drag.cardId);
+  win?.classList.remove("is-dragging");
+  showFlowSnapPreview("");
+  const zone = flowSnapZone(event.clientX, event.clientY);
+  if (zone && win) {
+    win.dataset.prevRect = `${win.offsetLeft},${win.offsetTop},${win.offsetWidth},${win.offsetHeight}`;
+    applyFlowSnap(drag.cardId, zone, { keepPrev: true });
+    bringFlowWindowToFront(drag.cardId);
+  }
+}
+
+export function flowEdgePath(a, b, offsetX = 0) {
+  const acx = a.x + a.w * (0.5 + offsetX);
+  const bcx = b.x + b.w / 2;
+  const sameRow = Math.abs(a.y - b.y) < a.h * 0.5;
+  if (sameRow) {
+    const leftToRight = b.x > a.x;
+    const x1 = leftToRight ? a.x + a.w + 6 : a.x - 6;
+    const x2 = leftToRight ? b.x - 9 : b.x + b.w + 9;
+    const y = a.y + a.h / 2;
+    return `M ${x1} ${y} L ${x2} ${y}`;
+  }
+  const sameCol = Math.abs(acx - bcx) < Math.max(a.w, b.w) * 0.4;
+  if (sameCol) {
+    const up = b.y < a.y;
+    const y1 = up ? a.y - 4 : a.y + a.h + 4;
+    const y2 = up ? b.y + b.h + 7 : b.y - 7;
+    return `M ${acx} ${y1} L ${acx} ${y2}`;
+  }
+  const up = b.y < a.y;
+  const midY = up ? (b.y + b.h + a.y) / 2 : (a.y + a.h + b.y) / 2;
+  const y1 = up ? a.y - 4 : a.y + a.h + 4;
+  const y2 = up ? b.y + b.h + 7 : b.y - 7;
+  return `M ${acx} ${y1} L ${acx} ${midY} L ${bcx} ${midY} L ${bcx} ${y2}`;
+}
+
+export function drawFlowLinks() {
+  const inner = $("#film-tiles-inner");
+  const svg = $("#film-links");
+  if (!inner || !svg) return;
+  const tiles = [...inner.querySelectorAll(".flow-tile")];
+  const base = inner.getBoundingClientRect();
+  const width = Math.max(inner.clientWidth, Math.round(base.width));
+  const height = Math.max(inner.clientHeight, Math.round(base.height));
+  if (width < 2 || height < 2) return;
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  if (tiles.length < 2) {
+    svg.innerHTML = "";
+    return;
+  }
+  const rects = {};
+  tiles.forEach((tile) => {
+    const box = tile.getBoundingClientRect();
+    rects[String(tile.dataset.flowCard || "")] = {
+      x: box.left - base.left,
+      y: box.top - base.top,
+      w: box.width,
+      h: box.height,
+    };
+  });
+  const paths = [];
+  const flags = flowBranchFlags(state.film.episode);
+  const branchOff = (id) => flags[id] === false;
+  for (const edge of FLOW_EDGES) {
+    const a = rects[edge.from];
+    const b = rects[edge.to];
+    if (!a || !b) continue;
+    let kind = edge.kind;
+    if (kind !== "main" && (branchOff(edge.from) || branchOff(edge.to))) kind = "off";
+    paths.push({ d: flowEdgePath(a, b, edge.aDx || 0), kind });
+  }
+  const solid = paths.filter((path) => path.kind === "main");
+  const dashed = paths.filter((path) => path.kind === "branch" || path.kind === "branch-arrow");
+  const off = paths.filter((path) => path.kind === "off");
+  svg.innerHTML = `<defs>
+    <marker id="flow-arrow-main" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" fill="rgba(226,83,47,0.9)" /></marker>
+    <marker id="flow-arrow-branch" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" fill="rgba(181,141,91,0.85)" /></marker>
+  </defs>${solid
+    .map((path) => `<path d="${path.d}" marker-end="url(#flow-arrow-main)" style="stroke:rgba(226,83,47,0.5);stroke-width:1.8;" />`)
+    .join("")}${dashed
+    .map(
+      (path) =>
+        `<path d="${path.d}" style="stroke:rgba(181,141,91,0.42);stroke-width:1.2;stroke-dasharray:4 6;"${
+          path.kind === "branch-arrow" ? ` marker-end="url(#flow-arrow-branch)"` : ""
+        } />`,
+    )
+    .join("")}${off
+    .map(
+      (path) =>
+        `<path d="${path.d}" style="stroke:rgba(120,110,95,0.16);stroke-width:1;stroke-dasharray:3 8;" />`,
+    )
+    .join("")}`;
+}
+
+export const FLOW_SLOT_KEY = "flowTileSlots.v2";
+
+export const FLOW_MAIN_IDS = ["chapter", "beats", "shots", "video", "final"];
+
+export const FLOW_BRANCH_IDS = ["director", "cast", "world", "voice"];
+
+export const FLOW_DEFAULT_SLOTS = {
+  director: { row: 1, col: 2 },
+  cast: { row: 1, col: 3 },
+  world: { row: 1, col: 4 },
+  chapter: { row: 2, col: 1 },
+  beats: { row: 2, col: 2 },
+  shots: { row: 2, col: 3 },
+  video: { row: 2, col: 4 },
+  final: { row: 2, col: 5 },
+  voice: { row: 3, col: 3 },
+};
+
+export const FLOW_EDGES = [
+  { from: "chapter", to: "beats", kind: "main" },
+  { from: "beats", to: "shots", kind: "main" },
+  { from: "shots", to: "video", kind: "main" },
+  { from: "video", to: "final", kind: "main" },
+  { from: "beats", to: "director", kind: "branch" },
+  { from: "shots", to: "cast", kind: "branch" },
+  { from: "shots", to: "world", kind: "branch", aDx: 0.3 },
+  { from: "shots", to: "voice", kind: "branch" },
+  { from: "voice", to: "video", kind: "branch-arrow" },
+];
+
+export let flowTileDrag = null;
+
+export let suppressFlowTileClickUntil = 0;
+
+export function flowTileNode(cardId) {
+  return document.querySelector(`#film-tiles-inner .flow-tile[data-flow-card="${cardId}"]`);
+}
+
+export function flowSlotMap() {
+  const map = {};
+  for (const [id, slot] of Object.entries(FLOW_DEFAULT_SLOTS)) map[id] = { ...slot };
+  try {
+    const raw = localStorage.getItem(FLOW_SLOT_KEY);
+    const saved = raw ? JSON.parse(raw) : null;
+    if (saved && typeof saved === "object") {
+      for (const [id, slot] of Object.entries(saved)) {
+        if (map[id] && slot && Number(slot.row) && Number(slot.col)) {
+          map[id] = { row: Number(slot.row), col: Number(slot.col) };
+        }
+      }
+    }
+  } catch {
+    // 坏数据回默认
+  }
+  return map;
+}
+
+export function applyFlowSlots(map) {
+  for (const [id, slot] of Object.entries(map || {})) {
+    const tile = flowTileNode(id);
+    if (!tile) continue;
+    tile.style.gridRow = String(slot.row);
+    tile.style.gridColumn = String(slot.col);
+  }
+  requestAnimationFrame(drawFlowLinks);
+}
+
+export function saveFlowSlots(map) {
+  try {
+    localStorage.setItem(FLOW_SLOT_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage 不可用只是记不住
+  }
+}
+
+export function restoreFlowSlots() {
+  applyFlowSlots(flowSlotMap());
+}
+
+export function currentSlots() {
+  const map = {};
+  for (const id of Object.keys(FLOW_DEFAULT_SLOTS)) {
+    const tile = flowTileNode(id);
+    if (!tile) continue;
+    map[id] = {
+      row: Number(tile.style.gridRow) || FLOW_DEFAULT_SLOTS[id].row,
+      col: Number(tile.style.gridColumn) || FLOW_DEFAULT_SLOTS[id].col,
+    };
+  }
+  return map;
+}
+
+export function swapFlowSlots(aId, bId) {
+  const map = currentSlots();
+  if (!map[aId] || !map[bId]) return;
+  const a = map[aId];
+  map[aId] = map[bId];
+  map[bId] = a;
+  applyFlowSlots(map);
+  saveFlowSlots(map);
+}
+
+export function resetFlowSlots() {
+  try {
+    localStorage.removeItem(FLOW_SLOT_KEY);
+  } catch {
+    // ignore
+  }
+  applyFlowSlots(FLOW_DEFAULT_SLOTS);
+  toast("流程卡已恢复默认布局（上支线 / 中主线 / 下声音）。", "success", 4500);
+}
+
+export function installFlowTileClickSuppressor() {
+  const inner = $("#film-tiles-inner");
+  if (!inner || inner.dataset.dragGuard === "1") return;
+  inner.dataset.dragGuard = "1";
+  inner.addEventListener(
+    "click",
+    (event) => {
+      if (Date.now() < suppressFlowTileClickUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
+}
+
+export function startFlowTileDrag(event, tile) {
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  if (flowTileDrag) return;
+  flowTileDrag = { tile, startX: event.clientX, startY: event.clientY, active: false };
+  window.addEventListener("pointermove", onFlowTileDragMove);
+  window.addEventListener("pointerup", endFlowTileDrag);
+  window.addEventListener("pointercancel", endFlowTileDrag);
+}
+
+export function onFlowTileDragMove(event) {
+  const drag = flowTileDrag;
+  if (!drag) return;
+  if (!drag.active) {
+    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
+    drag.active = true;
+    suppressFlowTileClickUntil = Date.now() + 400;
+    drag.tile.classList.add("is-dragging");
+    document.body.classList.add("is-dragging-flow-tile");
+  }
+  const hit = document.elementFromPoint(event.clientX, event.clientY);
+  const target = hit ? hit.closest(".flow-tile") : null;
+  const nextHover = target && target !== drag.tile ? target : null;
+  if (drag.hoverTile === nextHover) return;
+  drag.hoverTile?.classList.remove("is-drop-target");
+  drag.hoverTile = nextHover;
+  drag.hoverTile?.classList.add("is-drop-target");
+}
+
+export function endFlowTileDrag() {
+  window.removeEventListener("pointermove", onFlowTileDragMove);
+  window.removeEventListener("pointerup", endFlowTileDrag);
+  window.removeEventListener("pointercancel", endFlowTileDrag);
+  const drag = flowTileDrag;
+  flowTileDrag = null;
+  if (!drag) return;
+  drag.tile.classList.remove("is-dragging");
+  drag.hoverTile?.classList.remove("is-drop-target");
+  document.body.classList.remove("is-dragging-flow-tile");
+  if (drag.active) {
+    suppressFlowTileClickUntil = Date.now() + 400;
+    if (drag.hoverTile) {
+      // 只在松手那一刻换位，拖过路过的卡不会连着换
+      swapFlowSlots(
+        String(drag.tile.dataset.flowCard || ""),
+        String(drag.hoverTile.dataset.flowCard || ""),
+      );
+    }
+    saveFlowSlots(currentSlots());
+    requestAnimationFrame(drawFlowLinks);
+  }
+}
+
+export const FLOW_BRANCH_LABELS = { director: "导演计划", cast: "角色资产", world: "世界资产", voice: "声音" };
+
+export function flowBranchFlags(episode) {
+  const saved = (episode && episode.branchFlags) || {};
+  const flags = { director: true, cast: true, world: true, voice: true };
+  for (const key of Object.keys(flags)) {
+    if (typeof saved[key] === "boolean") flags[key] = saved[key];
+  }
+  return flags;
+}
+
+export async function toggleFlowBranch(cardId) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const flags = flowBranchFlags(episode);
+  flags[cardId] = !flags[cardId];
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+      method: "PUT",
+      body: { branchFlags: flags },
+    });
+    state.film.episode = data.episode;
+    renderFilm();
+    toast(
+      flags[cardId]
+        ? `「${FLOW_BRANCH_LABELS[cardId]}」已启用。`
+        : `「${FLOW_BRANCH_LABELS[cardId]}」已忽略：主线不再等它，已经生成的东西保留。`,
+      "info",
+      5500,
+    );
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export function ensureFlowTileGrips() {
+  document.querySelectorAll("#film-tiles-inner .flow-tile").forEach((tile) => {
+    const cardId = String(tile.dataset.flowCard || "");
+    tile.classList.toggle("is-main", FLOW_MAIN_IDS.includes(cardId));
+    tile.classList.toggle("is-branch", FLOW_BRANCH_IDS.includes(cardId));
+
+    // 整张卡都能拖：按住卡面移动超过 5px 才开始，轻点仍然是"展开卡片"。
+    if (tile.dataset.dragBound !== "1") {
+      tile.dataset.dragBound = "1";
+      tile.addEventListener("pointerdown", (event) => {
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        if (target.closest(".flow-tile-grip")) return;
+        if (target.closest("a, input, textarea, select")) return;
+        if (target.closest(".flow-tile-body")) return;
+        startFlowTileDrag(event, tile);
+      });
+    }
+    if (tile.querySelector(".flow-tile-grip")) return;
+    const grip = document.createElement("span");
+    grip.className = "flow-tile-grip";
+    grip.setAttribute("role", "button");
+    grip.setAttribute("tabindex", "0");
+    grip.title = "拖动换位置";
+    grip.setAttribute("aria-label", "拖动换位置");
+    grip.textContent = "⠿";
+    grip.addEventListener("pointerdown", (event) => startFlowTileDrag(event, tile));
+    grip.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    tile.appendChild(grip);
+    if (FLOW_BRANCH_IDS.includes(cardId) && !tile.querySelector(".flow-branch-toggle")) {
+      const toggle = document.createElement("span");
+      toggle.className = "flow-branch-toggle";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("tabindex", "0");
+      toggle.dataset.branchToggle = cardId;
+      toggle.title = "关掉这条支线：已生成的东西保留，但主线不再等它";
+      toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+      toggle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleFlowBranch(cardId);
+      });
+      toggle.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        toggleFlowBranch(cardId);
+      });
+      const top = tile.querySelector(".flow-tile-top");
+      if (top) top.prepend(toggle);
+      else tile.appendChild(toggle);
+    }
+  });
+}
+
+export function setFlowCount(cardId, text) {
+  const node = document.querySelector(`#flow-count-${cardId}`);
+  if (node) node.textContent = text;
+}
+
+export function setFlowPill(cardId, text, tone) {
+  const node = document.querySelector(`#flow-pill-${cardId}`);
+  if (!node) return;
+  node.textContent = text;
+  if (tone) node.dataset.tone = tone;
+  else delete node.dataset.tone;
+}
+
+export function filmFlowStats(episode) {
+  const beats = episode.beats || [];
+  const cast = episode.cast || [];
+  const scenes = (episode.scenes || []).filter((scene) => !scene.trashed);
+  return {
+    beats,
+    cast,
+    locations: episode.locations || [],
+    props: episode.props || [],
+    scenes,
+    expandedBeats: beats.filter((beat) => (beat.sceneIds || []).length).length,
+    directedBeats: beats.filter((beat) => beat.director).length,
+    castReady: cast.filter((member) => member.status === "ready").length,
+    castStale: cast.filter((member) => member.styleStale).length,
+    succeeded: scenes.filter((scene) => scene.status === "succeeded").length,
+    pending: scenes.filter((scene) => ["queued", "running"].includes(scene.status)).length,
+    failed: scenes.filter((scene) => ["failed", "expired"].includes(scene.status)).length,
+    selected: scenes.filter((scene) => scene.selected).length,
+  };
+}
+
+export function filmFlowFrontier(episode, stats) {
+  if (!String(episode.chapter || "").trim()) return "chapter";
+  if (!stats.beats.length) return "beats";
+  if (stats.directedBeats < stats.beats.length) return "director";
+  if (!stats.cast.length || stats.castReady < stats.cast.length || stats.castStale) return "cast";
+  if (!stats.scenes.length) return "shots";
+  if (stats.succeeded < stats.scenes.length) return "video";
+  if (!episode.finalVideoUrl) return "final";
+  return "";
+}
+
+export function renderFlowCards(episode) {
+  const stats = filmFlowStats(episode);
+  const chapterText = String(episode.chapter || "");
+  const chapters = episode.chapters || [];
+
+  setFlowCount("chapter", chapterText.length ? `${chapterText.length.toLocaleString("zh-CN")} 字` : "—");
+  setFlowPill("chapter", chapterText.length ? (chapters.length > 1 ? `${chapters.length} 章原稿` : "已存档") : "缺原文", chapterText.length ? "ok" : "bad");
+
+  setFlowCount("beats", `${stats.beats.length} 拍`);
+  if (!stats.beats.length) setFlowPill("beats", "待拆", "");
+  else if (stats.expandedBeats === stats.beats.length) setFlowPill("beats", `${stats.beats.length} 拍已拆`, "ok");
+  else setFlowPill("beats", stats.expandedBeats ? `${stats.expandedBeats}/${stats.beats.length} 已拆` : "待拆镜头", "warn");
+
+  setFlowCount("director", `${stats.directedBeats}/${stats.beats.length}`);
+  if (!stats.beats.length) setFlowPill("director", "等节拍", "");
+  else if (stats.directedBeats === stats.beats.length) setFlowPill("director", `${stats.beats.length} 拍就绪`, "ok");
+  else setFlowPill("director", stats.directedBeats ? `${stats.beats.length - stats.directedBeats} 拍待导演` : "待生成", "warn");
+
+  setFlowCount("cast", `${stats.castReady}/${stats.cast.length}`);
+  if (!stats.cast.length) setFlowPill("cast", "待选角", "");
+  else if (stats.castReady === stats.cast.length && !stats.castStale) setFlowPill("cast", "全部就绪", "ok");
+  else if (stats.castStale) setFlowPill("cast", `${stats.castStale} 个画风待重做`, "warn");
+  else setFlowPill("cast", `${stats.cast.length - stats.castReady} 个待出图`, "warn");
+
+  setFlowCount("world", `${stats.locations.length} 景 · ${stats.props.length} 道`);
+  setFlowPill("world", stats.locations.length ? "已建档" : stats.props.length ? "仅道具" : "待建档", stats.locations.length ? "ok" : "");
+
+  setFlowCount("shots", `${stats.scenes.length} 镜`);
+  setFlowPill("shots", stats.scenes.length ? `${stats.selected} 镜已勾选` : "待拆", stats.scenes.length ? "ok" : "");
+
+  // 声音卡：有声音计划就报计划，没有就报台词量和预估时长（只读，不逼你走这条支线）
+  const voiceSummary = episode.voiceSummary || null;
+  const dialogueLines = (episode.beats || []).reduce(
+    (total, beat) => total + (beat.dialogue || []).filter((line) => line && line.speaker).length,
+    0,
+  );
+  const speechSeconds = Math.round(Number(episode.measuredSpeechSeconds) || 0);
+  if (voiceSummary && voiceSummary.count) {
+    setFlowCount("voice", `${voiceSummary.count} 句 · ${voiceSummary.ready}/${voiceSummary.count} 已配`);
+    if (voiceSummary.ready >= voiceSummary.count) setFlowPill("voice", `已配音 ${Math.round(voiceSummary.duration)}s`, "ok");
+    else if (voiceSummary.ready) setFlowPill("voice", `${voiceSummary.pending ?? voiceSummary.count - voiceSummary.ready} 句待配`, "warn");
+    else setFlowPill("voice", `${voiceSummary.pending ?? voiceSummary.count} 句待配`, "warn");
+  } else if (dialogueLines) {
+    setFlowCount("voice", `${dialogueLines} 句台词${speechSeconds ? ` · 约 ${speechSeconds}s` : ""}`);
+    setFlowPill("voice", "待量台词", "warn");
+  } else {
+    setFlowCount("voice", stats.scenes.length ? "无台词" : "—");
+    setFlowPill("voice", "可选", "");
+  }
+  const voiceSummaryEl = $("#flow-voice-summary");
+  if (voiceSummaryEl) {
+    const flags = [
+      voiceSummary?.placeholder ? `${voiceSummary.placeholder} 句是占位正弦波` : "",
+      voiceSummary?.stale ? `${voiceSummary.stale} 句需重配` : "",
+      voiceSummary?.missing ? `${voiceSummary.missing} 句缺声音` : "",
+      (episode.settings?.audioMode || "native") === "native" && voiceSummary?.ready
+        ? "合成模式是「保留视频原声」，这套配音不会进片"
+        : "",
+    ].filter(Boolean);
+    voiceSummaryEl.textContent = voiceSummary
+      ? `声音计划：${voiceSummary.count} 句 · ${voiceSummary.ready} 句已配 · ${voiceSummary.pending ?? voiceSummary.count - voiceSummary.ready} 句待配`
+        + `${flags.length ? `｜⚠ ${flags.join(" · ")}` : ""}。合成后镜头时长按实测音频回填。`
+      : dialogueLines
+        ? `检测到 ${dialogueLines} 句台词${speechSeconds ? `（约 ${speechSeconds} 秒）` : ""}。先「量台词」把时长定下来，再出视频；也可以跳过本卡直接进视频。`
+        : "这个项目没有台词，可以跳过声音卡，让分镜直接进视频。";
+  }
+
+  setFlowCount("video", `${stats.succeeded}/${stats.scenes.length}`);
+  if (stats.pending) setFlowPill("video", `${stats.pending} 条在生成`, "run");
+  else if (stats.failed) setFlowPill("video", `${stats.failed} 条失败`, "bad");
+  else if (stats.scenes.length && stats.succeeded === stats.scenes.length) setFlowPill("video", "全部完成", "ok");
+  else if (stats.scenes.length) setFlowPill("video", `${stats.scenes.length - stats.succeeded} 条待生成`, "");
+  else setFlowPill("video", "等分镜", "");
+
+  setFlowCount("final", episode.finalVideoUrl ? `约 ${episode.finalDuration || "—"} 秒` : "—");
+  setFlowPill("final", episode.finalVideoUrl ? "已合成" : "未合成", episode.finalVideoUrl ? "ok" : "");
+
+  const branchFlags = flowBranchFlags(episode);
+  for (const id of FLOW_BRANCH_IDS) {
+    const tile = flowTileNode(id);
+    if (!tile) continue;
+    const enabled = branchFlags[id] !== false;
+    tile.classList.toggle("is-branch-off", !enabled);
+    const toggle = tile.querySelector(".flow-branch-toggle");
+    if (toggle) {
+      toggle.textContent = enabled ? "支线开" : "已忽略";
+      toggle.setAttribute("aria-checked", enabled ? "true" : "false");
+    }
+  }
+
+  const frontier = filmFlowFrontier(episode, stats);
+  for (const card of FLOW_CARDS) {
+    const tile = flowTileNode(card.id);
+    if (tile) tile.dataset.next = frontier === card.id ? "true" : "false";
+    updateFlowWindowMeta(card.id);
+  }
+  requestAnimationFrame(drawFlowLinks);
+}
+
+export function renderFilmChapter(episode) {
+  const reader = $("#flow-chapter-preview");
+  const note = $("#flow-chapter-note");
+  if (!reader) return;
+  const text = String(episode.chapter || "");
+  const chapters = episode.chapters || [];
+  if (note) {
+    const range = chapters.length
+      ? ` · ${chapters.length} ${chapters.length > 1 ? "章" : "段"}（${chapters
+          .slice(0, 4)
+          .map((item) => `S${item.startSentence ?? item.index ?? "?"}–S${item.endSentence ?? "?"}`)
+          .join("、")}${chapters.length > 4 ? "…" : ""}）`
+      : "";
+    note.textContent = text.length
+      ? `${text.length.toLocaleString("zh-CN")} 字${range} · 原文存在 vault/chapters，重做节拍不用再拖一次文件。`
+      : "这个项目还没有保存章节原文；重做节拍前先补原文。";
+  }
+  const clipped = text.length > 2600
+    ? `${text.slice(0, 2600)}\n\n… 还有 ${(text.length - 2600).toLocaleString("zh-CN")} 字，点「查看全文」看完整章节。`
+    : text;
+  // 轮询会反复调到这里。内容没变就别重写 DOM —— 重写会把用户正在选中的文字连同选区一起清掉，
+  // 于是「原文不能复制」看起来像样式问题，其实是每刷新一次就把选中打断一次。
+  const next = clipped || "还没有章节原文。";
+  if (reader.tagName === "TEXTAREA") {
+    if (reader.value !== next) reader.value = next;
+  } else if (reader.textContent !== next) {
+    reader.textContent = next;
+  }
+}
+
+export async function copyFilmChapter(episodeId) {
+  const targetId = typeof episodeId === "string" && episodeId ? episodeId : state.film.episode?.id;
+  let text = String(state.film.episode?.chapter || "");
+  if ((!text || targetId !== state.film.episode?.id) && targetId) {
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(targetId)}/chapter`);
+      text = String(data.chapter || "");
+    } catch (error) {
+      toast(error.message, "error", 5000);
+      return;
+    }
+  }
+  if (!text) {
+    toast("这个项目还没有保存章节原文。", "info", 4000);
+    return;
+  }
+  try {
+    await copyText(text);
+    toast(`已复制整章 ${text.length.toLocaleString("zh-CN")} 字。`, "success", 4000);
+  } catch {
+    // 剪贴板被拦时不要只留一句报错：直接打开全文并全选，用户按 Ctrl+C 就行。
+    toast("浏览器拦了剪贴板：已打开全文并全选，按 Ctrl+C 即可。", "info", 6000);
+    viewFilmChapter(targetId);
+  }
+}
+
+export function renderDirectorStylePreview(episode) {
+  const box = $("#film-director-style-preview");
+  if (!box) return;
+  const key = episode?.settings?.directorStyle || "";
+  const item = (state.directorStyles || []).find((style) => style.key === key);
+  if (!item) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = `
+    <div><span>导演计划只注入 / PLAN ONLY</span><p>${escapeHtml(`导演风格：${item.stages?.director || item.core || ""}`)}</p></div>
+    <div><span>关键帧 / 视频才注入 / IMAGE STAGE</span><pre>${escapeHtml(item.stages?.image || "")}</pre></div>`;
+}
+
+export function renderFilmDirector(episode) {
+  const list = $("#film-directors");
+  if (!list) return;
+  renderDirectorStylePreview(episode);
+  const beats = episode.beats || [];
+  if (!beats.length) {
+    list.innerHTML = `<p class="flow-card-empty">还没有节拍。先在「01 拆节拍」卡里把原文拆成节拍，再来定每拍的导演计划。</p>`;
+    return;
+  }
+  const locked = state.film.busy || state.film.polling;
+  list.innerHTML = beats.map((beat) => {
+    const director = beat.director;
+    const coverage = (director && director.coverage) || [];
+    const mustNotDo = (director && director.mustNotDo) || [];
+    const sceneCount = (beat.sceneIds || []).length;
+    const head = `<header class="flow-director-head">
+      <span class="flow-director-seq">B.${pad(beat.index, 2)}</span>
+      <b>${escapeHtml(beat.title || "未命名节拍")}</b>
+      <span class="flow-director-pill${director ? " is-done" : ""}">${director ? `已导演 · ${coverage.length} 镜` : "待导演"}</span>
+      <span class="flow-director-spacer"></span>
+      ${sceneCount ? `<button type="button" class="text-link" data-film-beat-jump="${beat.index}">${sceneCount} 镜 →</button>` : ""}
+      ${director ? `<button type="button" class="text-link" data-film-direct-edit="${beat.index}">编辑 ↗</button>` : ""}
+      <button type="button" class="button button-ghost" data-film-direct-retry="${beat.index}"${locked ? " disabled" : ""}>${director ? "重做这一拍 ↻" : "生成这一拍 ↗"}</button>
+    </header>`;
+    if (!director) {
+      return `<article class="flow-director-row is-empty" data-status="pending">
+        ${head}
+        <p class="flow-director-hint">${beat.error ? escapeHtml(beat.error) : "这一步只调用文本模型：先定空间与信息顺序，再分配镜头功能。"}</p>
+      </article>`;
+    }
+    const meta = [
+      director.purpose ? `<span><b>目的</b>${escapeHtml(director.purpose)}</span>` : "",
+      director.audienceTakeaway ? `<span><b>观众读到</b>${escapeHtml(director.audienceTakeaway)}</span>` : "",
+      director.subtext ? `<span><b>潜台词</b>${escapeHtml(director.subtext)}</span>` : "",
+      director.performanceNotes ? `<span><b>表演</b>${escapeHtml(director.performanceNotes)}</span>` : "",
+      (director.revealOrder || []).length ? `<span><b>信息顺序</b>${director.revealOrder.map((item) => escapeHtml(item)).join(" → ")}</span>` : "",
+    ].filter(Boolean).join("");
+    const coverageBlock = coverage.length
+      ? `<div class="flow-director-coverage">${coverage.map((item) => `<span class="flow-director-cover"><b>${escapeHtml(item.function || "shot")}</b>${escapeHtml(item.content || "")}${item.actionKey ? `<i>${escapeHtml(item.actionKey)}</i>` : ""}</span>`).join("")}</div>`
+      : "";
+    const banBlock = mustNotDo.length
+      ? `<p class="flow-director-ban"><b>禁止提前</b>${mustNotDo.map((item) => escapeHtml(item)).join(" / ")}</p>`
+      : "";
+    return `<article class="flow-director-row" data-status="done">
+      ${head}
+      ${meta ? `<div class="flow-director-meta">${meta}</div>` : ""}
+      ${coverageBlock}
+      ${banBlock}
+    </article>`;
+  }).join("");
+}
+
+export function renderFilmVideoBoard(episode) {
+  const board = $("#film-video-board");
+  if (!board) return;
+  const scenes = (episode.scenes || []).filter((scene) => !scene.trashed);
+  if (!scenes.length) {
+    board.innerHTML = `<p class="flow-card-empty">还没有镜头。先在「05 分镜」卡里按导演计划拆镜头，再来生成视频。</p>`;
+    return;
+  }
+  const takes = episode.takes || [];
+  board.innerHTML = scenes.map((scene) => {
+    const status = scene.status || "draft";
+    const sceneTakes = takes.filter((take) => take.status === "active" && take.sceneId === scene.id);
+    const poster = scene.keyframes?.find((item) => item.role === "first")?.thumbUrl
+      || scene.keyframes?.[0]?.thumbUrl
+      || "";
+    const thumb = scene.videoUrl
+      ? `<button type="button" class="flow-video-thumb" data-film-video-play data-film-video-url="${escapeAttr(scene.videoUrl)}" title="点开预览这一条">
+           ${poster ? `<img src="${escapeAttr(poster)}" alt="">` : `<span class="flow-video-thumb-fallback">▶</span>`}
+           <span class="flow-video-play">▶</span>
+         </button>`
+      : `<div class="flow-video-thumb is-empty">${poster ? `<img src="${escapeAttr(poster)}" alt="">` : `<span>无首帧</span>`}<span class="flow-video-play is-off">▷</span></div>`;
+    const retry = status === "succeeded"
+      ? `<button type="button" class="film-scene-retry" data-film-retry-scene="${escapeAttr(scene.id)}" data-film-force="1">重生成本场 ↗</button>`
+      : `<button type="button" class="film-scene-retry" data-film-retry-scene="${escapeAttr(scene.id)}">${status === "failed" ? "重试本场 ↗" : "生成这一场 ↗"}</button>`;
+    const copyrightBlocked = status === "failed" && /copyright|版权|IP/i.test(scene.error || "");
+    const takeChip = (take) => `<button type="button" class="film-take-chip${String(take.id) === String(scene.primaryTakeId) ? " is-primary" : ""}" data-film-take="${escapeAttr(take.id)}" title="点击设为主成片">${escapeHtml(String(take.id))}${String(take.id) === String(scene.primaryTakeId) ? "<b>主</b>" : ""}</button>`;
+    const takeLine = sceneTakes.length
+      ? `<div class="flow-video-takeline"><span class="flow-video-takes">TAKES ${sceneTakes.length}</span>${sceneTakes.slice(0, 8).map(takeChip).join("")}${sceneTakes.length > 8 ? `<span class="flow-video-takes">+${sceneTakes.length - 8}</span>` : ""}</div>`
+      : "";
+    return `<article class="flow-video-row" data-status="${escapeAttr(status)}">
+      ${thumb}
+      <div class="flow-video-copy">
+        <span class="flow-video-seq">S.${pad(scene.index, 2)}</span>
+        <strong>${escapeHtml(scene.title || "未命名镜头")}</strong>
+        <small title="${escapeAttr(scene.durationReason || "")}">${Number(scene.duration) || 5}s · ${escapeHtml(episode.ratio || "16:9")} · ${(scene.characters || []).map((name) => `@${escapeHtml(name)}`).join(" ") || "无人出镜"}${scene.selected ? "" : " · 未勾选"}</small>
+        ${scene.error ? `<em class="flow-video-error">${escapeHtml(scene.error)}</em>` : ""}
+        ${copyrightBlocked ? `<em class="flow-video-error">内容审核拦截：先改写这一场的动作与特效，再去重试。</em>` : ""}
+        ${takeLine}
+      </div>
+      <div class="flow-video-side">
+        ${filmStatusPill(status)}
+        <span class="flow-video-actions">${retry}<button type="button" class="text-link" data-film-keyframes="${escapeAttr(scene.id)}">关键帧 ${scene.keyframeImageIds?.length || 0} ↗</button></span>
+      </div>
+    </article>`;
+  }).join("");
+}
+
+export function renderFilmQuality(episode) {
+  const node = $("#film-quality-summary");
+  if (!node) return;
+  const stats = filmFlowStats(episode);
+  const selectedScenes = stats.scenes.filter((scene) => scene.selected);
+  const selectedDone = selectedScenes.filter((scene) => scene.status === "succeeded").length;
+  const estimated = selectedScenes.reduce((total, scene) => total + (Number(scene.duration) || 5), 0);
+  const rows = [
+    ["选中镜头", `${selectedDone}/${selectedScenes.length} 已完成`, selectedScenes.length && selectedDone === selectedScenes.length ? "ok" : "warn"],
+    ["预计时长", estimated ? `${estimated} 秒 · ${episode.ratio || "16:9"}` : "—", ""],
+    ["成片", episode.finalVideoUrl ? `已合成 · 约 ${episode.finalDuration || "—"} 秒` : "未合成", episode.finalVideoUrl ? "ok" : "warn"],
+  ];
+  node.innerHTML = rows.map(([label, value, tone]) => `<span class="flow-quality-cell"${tone ? ` data-tone="${tone}"` : ""}><small>${escapeHtml(label)}</small><b>${escapeHtml(value)}</b></span>`).join("");
+}
+
+export function narrationSummary(counts) {
+  const labels = { visual: "画面", dialogue: "台词", graphic: "图形层", text: "画面文字", voiceover: "旁白", cut: "可删" };
+  return Object.entries(labels)
+    .map(([kind, label]) => `${label} ${Number((counts || {})[kind]) || 0}`)
+    .join(" · ");
+}
+
+export function markFilmBusy(label) {
+  if (!label) {
+    state.film.busyKey = "";
+    state.film.busySince = 0;
+    return;
+  }
+  if (state.film.busyKey !== label || !state.film.busySince) {
+    state.film.busyKey = label;
+    state.film.busySince = Date.now();
+  }
+}
+
+export function filmElapsedLabel(since) {
+  const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+setInterval(() => {
+  const node = document.getElementById("film-busy-timer");
+  if (!node) return;
+  const since = Number(state.film.busySince) || 0;
+  node.textContent = since ? ` · 已等 ${filmElapsedLabel(since)}` : "";
+}, 1000);
+
+export function renderFilm() {
+  const episode = state.film.episode;
+  const empty = $("#film-empty");
+  const workspace = $("#film-workspace");
+  const stagebar = $("#film-stagebar");
+  if (!empty || !workspace || !stagebar) return;
+  const badge = $("#film-status-badge");
+  if (!episode) {
+    $("#film-board-title").textContent = "等待一章小说";
+    $("#film-board-summary").textContent = "每一步一张卡：点开卡片能看到这一步的产物，检查、改、重做都在这张卡里。";
+    badge.textContent = "EMPTY";
+    badge.className = "film-status-badge";
+    empty.hidden = false;
+    workspace.hidden = true;
+    stagebar.hidden = true;
+    $("#film-save").disabled = true;
+    $("#film-save").textContent = "保存分镜";
+    const boardChapterEmpty = $("#film-board-chapter");
+    if (boardChapterEmpty) boardChapterEmpty.hidden = true;
+    const toneButtonEmpty = $("#film-tone-btn");
+    if (toneButtonEmpty) toneButtonEmpty.hidden = true;
+    const styleNoticeEmpty = $("#film-style-notice");
+    if (styleNoticeEmpty) styleNoticeEmpty.hidden = true;
+    closeAllFlowWindows();
+    document.querySelector(".film-board-scroll")?.classList.remove("is-desktop");
+    return;
+  }
+  document.querySelector(".film-board-scroll")?.classList.add("is-desktop");
+  const status = FILM_EPISODE_LABELS[episode.status] || episode.status || "分镜草稿";
+  const projectTag = episode.novelTitle
+    ? `《${episode.novelTitle}》${Number(episode.projectNo) ? ` · P${String(Number(episode.projectNo)).padStart(2, "0")}` : ""}${episode.variant ? ` · ${episode.variant}` : ""} · `
+    : "";
+  $("#film-board-title").textContent = `${projectTag}${episode.title || "未命名漫剧"}`;
+  const toneInfo = episode.toneSummary || episode.tone || null;
+  const toneSuffix = toneInfo?.label ? ` · 基调 ${toneInfo.label}` : "";
+  $("#film-board-summary").textContent = episode.summary
+    ? `${episode.summary} · ${episode.cast?.length || 0} 人物 / ${episode.beats?.length || 0} 节拍 / ${episode.scenes?.length || 0} 镜头 / ${episode.ratio || "16:9"}${toneSuffix}`
+    : `${episode.cast?.length || 0} 人物 · ${episode.beats?.length || 0} 节拍 · ${episode.scenes?.length || 0} 镜头 · ${episode.ratio || "16:9"}${toneSuffix}`;
+  const toneButton = $("#film-tone-btn");
+  if (toneButton) {
+    toneButton.hidden = false;
+    toneButton.textContent = toneInfo?.label ? `基调 · ${toneInfo.label}` : "基调";
+  }
+  const voiceButton = $("#film-voice-btn");
+  if (voiceButton) {
+    // 07 视频卡上的配音入口（06 声音卡里还有一个）。带上配音进度，点哪都能开面板。
+    const summary = episode.voiceSummary;
+    voiceButton.hidden = false;
+    voiceButton.textContent = summary
+      ? `配音 / VOICE · ${summary.ready}/${summary.count} ↗`
+      : "配音 / VOICE ↗";
+    voiceButton.title = "逐句 TTS：声音卡、试听、时长适配、响度与 BGM ducking";
+  }
+  badge.textContent = status;
+  badge.className = `film-status-badge${["generating"].includes(episode.status) ? " is-active" : ["cast_ready", "scenes_ready", "composed"].includes(episode.status) ? " is-done" : ""}`;
+  const styleNotice = $("#film-style-notice");
+  if (styleNotice) {
+    const pending = Boolean(
+      (state.film.styleDirty || episode.styleStaleSince)
+        && ((episode.beats || []).length || (episode.cast || []).length),
+    );
+    styleNotice.hidden = !pending;
+    if (pending) {
+      const label = $("#film-style-notice-label");
+      if (label) label.textContent = styleLabel($("#film-style-key")?.value || episode.settings?.styleKey || "");
+    }
+  }
+  empty.hidden = true;
+  workspace.hidden = false;
+  stagebar.hidden = false;
+  $("#film-save").disabled = state.film.busy || state.film.polling;
+  $("#film-save").textContent = state.film.dirty ? "保存分镜 *" : "保存分镜";
+  const boardChapter = $("#film-board-chapter");
+  if (boardChapter) boardChapter.hidden = false;
+  const subtitlesToggle = $("#film-subtitles-toggle");
+  if (subtitlesToggle) subtitlesToggle.checked = episode.subtitles !== false;
+  const directorSelect = $("#film-director-key");
+  if (directorSelect) {
+    const directorKey = episode.settings?.directorStyle || "";
+    directorSelect.value = directorKey && (state.directorStyles || []).some((item) => item.key === directorKey)
+      ? directorKey
+      : "";
+  }
+  renderFilmChapter(episode);
+  renderFilmPlan(episode);
+  renderFilmDirector(episode);
+  renderFilmCast(episode);
+  renderFilmWorld(episode);
+  renderFilmScenes(episode);
+  renderFilmTrash(episode);
+  renderFilmVideoBoard(episode);
+  renderFilmFinal(episode);
+  renderFilmQuality(episode);
+  renderFilmStagebar(episode);
+  renderFlowCards(episode);
+  renderFilmHistory();
+}
+
+export async function loadFilmEpisodes() {
+  try {
+    const data = await api("/api/episodes");
+    state.film.episodes = data.episodes || [];
+    state.film.loaded = true;
+    renderFilmHistory();
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export async function openFilmEpisode(episodeId) {
+  if (state.film.busy) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+  }
+  stopFilmPolling();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}`);
+    state.film.episode = data.episode;
+    state.film.dirty = false;
+    state.film.styleDirty = false;
+    state.film.busyLabel = "";
+    state.film.page = 0;
+    const styleSelect = $("#film-style-key");
+    const storedStyle = data.episode.settings?.styleKey;
+    if (styleSelect && storedStyle) styleSelect.value = storedStyle;
+    const directorSelect = $("#film-director-key");
+    if (directorSelect) directorSelect.value = data.episode.settings?.directorStyle || "";
+    const toneSelect = $("#film-tone-key");
+    if (toneSelect) toneSelect.value = data.episode.settings?.toneKey || "";
+    const gagToggle = $("#film-gag-option");
+    if (gagToggle) gagToggle.checked = Boolean(data.episode.settings?.gagEnabled);
+    state.film.stage = chooseFilmStage(data.episode);
+    const notesInput = $("#film-notes");
+    if (notesInput) notesInput.value = data.episode.adaptationNotes || "";
+    const novelInput = $("#film-novel");
+    if (novelInput && data.episode.novelTitle) novelInput.value = data.episode.novelTitle;
+    closeAllFlowWindows();
+    renderFilm();
+    openFlowWindow(FLOW_CARD_BY_STAGE[state.film.stage] || "chapter");
+    document.querySelector(".film-board-scroll")?.scrollTo({ top: 0 });
+    if (filmPendingScenes().length) scheduleFilmPoll(1200);
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+export let filmLookLayer = null;
+
+export function closeFilmCastLook() {
+  if (filmLookLayer) {
+    filmLookLayer.remove();
+    filmLookLayer = null;
+  }
+}
+
+export async function openFilmCastLook(index) {
+  const episode = state.film.episode;
+  const member = (episode?.cast || [])[index];
+  if (!episode || !member) return;
+  closeFilmCastLook();
+  await saveFilmStoryboard(true).catch(() => false);
+
+  let card = null;
+  if (member.characterId) {
+    try {
+      card = (await api(`/api/characters/${encodeURIComponent(member.characterId)}`)).character;
+    } catch (error) {
+      card = null;
+    }
+  }
+  let others = [];
+  try {
+    const data = await api("/api/characters?limit=80");
+    others = (data.items || []).filter((item) => String(item.id) !== String(member.characterId || ""));
+  } catch (error) {
+    others = [];
+  }
+
+  const images = (card?.images || []).slice();
+  const layer = document.createElement("div");
+  layer.className = "film-look-layer";
+  layer.innerHTML = `
+    <div class="film-look-panel" role="dialog" aria-label="换参考图">
+      <header class="film-look-head">
+        <div><span class="film-look-kicker">CAST / LOOK</span><h3>${escapeHtml(member.name || "未命名")}</h3></div>
+        <button type="button" class="film-look-close" data-film-look-close="1" aria-label="关闭">×</button>
+      </header>
+      <div class="film-look-body">
+        <figure class="film-look-main"><img id="film-look-big" alt=""><figcaption id="film-look-caption"></figcaption></figure>
+        <div class="film-look-side">
+          <section class="film-look-section">
+            <span class="mini-label">这张卡的其他图（点一下就用）</span>
+            <div class="film-look-strip" id="film-look-strip"></div>
+          </section>
+          <section class="film-look-section">
+            <span class="mini-label">换成别的人物卡（点一下即换）</span>
+            <div class="film-look-cards" id="film-look-cards"></div>
+          </section>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(layer);
+  filmLookLayer = layer;
+
+  const bigNode = layer.querySelector("#film-look-big");
+  const captionNode = layer.querySelector("#film-look-caption");
+  const stripNode = layer.querySelector("#film-look-strip");
+  const cardsNode = layer.querySelector("#film-look-cards");
+
+  const currentMember = () => (state.film.episode?.cast || [])[index] || member;
+
+  const paintBig = (image) => {
+    bigNode.src = image?.imageUrl || image?.thumbUrl || "";
+    bigNode.alt = image?.title || "";
+    captionNode.textContent = image
+      ? `${image.title || ""}${image.styleKey ? ` · 画风 ${styleLabel(image.styleKey) || image.styleKey}` : ""}`
+      : "这张卡还没有参考图";
+  };
+
+  const paintStrip = () => {
+    const activeId = currentMember().referenceImageId || "";
+    stripNode.innerHTML = images.length
+      ? images.map((image) => `
+          <button type="button" class="film-look-thumb${image.id === activeId ? " is-active" : ""}" data-look-image="${escapeAttr(image.id)}" title="${escapeAttr(image.title || "")}">
+            <img src="${escapeAttr(image.thumbUrl)}" alt="${escapeAttr(image.title || "")}" loading="lazy">
+            ${image.id === activeId ? `<em>当前</em>` : ""}
+          </button>`).join("")
+      : `<p class="film-look-empty">这张卡还没有其他图。可以先在人物卡里生成，或下面换一张卡。</p>`;
+  };
+
+  const paintCards = () => {
+    cardsNode.innerHTML = others.length
+      ? others.map((item) => `
+          <button type="button" class="film-look-card" data-look-character="${escapeAttr(item.id)}" title="${escapeAttr(item.excerpt || "")}">
+            ${item.coverImage?.thumbUrl ? `<img src="${escapeAttr(item.coverImage.thumbUrl)}" alt="">` : `<span class="film-look-card-fallback">${escapeHtml(Array.from(item.name || "?").slice(0, 1).join(""))}</span>`}
+            <span>${escapeHtml(item.name || "未命名")}</span>
+            <em>${escapeHtml((item.people || []).join(" · ") || "无人群")}</em>
+          </button>`).join("")
+      : `<p class="film-look-empty">没有其他人物卡。</p>`;
+  };
+
+  const applyEpisode = (next) => {
+    state.film.episode = next;
+    renderFilm();
+    const fresh = currentMember();
+    const chosen = images.find((image) => image.id === fresh.referenceImageId) || null;
+    paintBig(chosen || { imageUrl: fresh.referenceImageUrl, thumbUrl: fresh.referenceThumbUrl, title: fresh.name });
+    paintStrip();
+    paintCards();
+  };
+
+  const pickImage = async (imageId) => {
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast/${index}/reference`, {
+        method: "POST",
+        body: { imageId },
+      });
+      applyEpisode(data.episode);
+      const image = images.find((item) => item.id === imageId);
+      paintBig(image || null);
+      toast(`已把 ${member.name || "这一档"} 的参考图换成 ${imageId}。`, "success", 4500);
+    } catch (error) {
+      toast(error.message, "error", 6000);
+    }
+  };
+
+  const pickCard = async (characterId) => {
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/cast/${index}/character`, {
+        method: "POST",
+        body: { characterId },
+      });
+      applyEpisode(data.episode);
+      toast(`已换成人物卡 ${characterId}。`, "success", 4500);
+    } catch (error) {
+      toast(error.message, "error", 6000);
+    }
+  };
+
+  layer.addEventListener("click", (event) => {
+    if (event.target === layer || event.target.closest("[data-film-look-close]")) {
+      closeFilmCastLook();
+      return;
+    }
+    const thumb = event.target.closest("[data-look-image]");
+    if (thumb) {
+      pickImage(thumb.dataset.lookImage);
+      return;
+    }
+    const cardNode = event.target.closest("[data-look-character]");
+    if (cardNode) pickCard(cardNode.dataset.lookCharacter);
+  });
+
+  const initial = images.find((image) => image.id === member.referenceImageId) || images[0] || null;
+  paintBig(initial || { imageUrl: member.referenceImageUrl, thumbUrl: member.referenceThumbUrl, title: member.name });
+  paintStrip();
+  paintCards();
+}

@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, str(Path(r"G:\harness\prompt-darkroom")))
+sys.path.insert(0, str(Path(r"<workspace>\prompt-darkroom")))
 
 from darkroom import speech  # noqa: E402
 from darkroom.pipeline import beat_speech_seconds, effective_beat_budget, shot_cap_for_budget  # noqa: E402

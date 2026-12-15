@@ -74,9 +74,9 @@ class VoiceCardTests(unittest.TestCase):
     def test_voice_settings_roundtrip(self) -> None:
         self.config.save_settings(
             {
-                "voiceRoot": "G:\\harness\\大肥鱼数字形象\\voice",
+                "voiceRoot": r"C:\voice",
                 "voiceEngine": "gpt-sovits",
-                "voicePythons": {"gpt-sovits": "G:\\harness\\大肥鱼数字形象\\voice\\envs\\gptsovits\\Scripts\\python.exe"},
+                "voicePythons": {"gpt-sovits": r"C:\voice\envs\gptsovits\Scripts\python.exe"},
             }
         )
         settings = self.config.load_settings()
@@ -139,6 +139,37 @@ class VoicePlanTests(unittest.TestCase):
         self.assertEqual(rebuilt["status"], "ready")
         self.assertTrue(rebuilt["lines"][0]["wav"])
         self.assertGreater(rebuilt["lines"][0]["duration"], 0)
+
+    def test_whole_episode_ignores_legacy_split_setting_and_only_refines_explicit_line(self) -> None:
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+
+        class ApiEngine(voice.FakeEngine):
+            name = "doubao-api"
+
+        episode = make_episode()
+        episode["scenes"][0]["dialogue"][0]["line"] = "茶凉了。走吗？"
+        plan = voice.build_plan(episode, self.config)
+        line = plan["lines"][0]
+        line["text"] = "茶凉了。走吗？"
+        line["segments"] = [
+            {"text": "茶凉了。", "rate": 0.9},
+            {"text": "走吗？", "rate": 1.1},
+        ]
+        episode["voicePlan"] = plan
+        self.config.save_settings({"voiceSegmentMode": "split"})
+
+        normal = voice.synthesize_plan(episode, self.config, engine=ApiEngine())
+        self.assertEqual(normal["lines"][0]["takes"][0]["segmentMode"], "prompt")
+
+        refined = voice.synthesize_plan(
+            episode,
+            self.config,
+            engine=ApiEngine(),
+            only_missing=False,
+            split_line_ids=[line["id"]],
+        )
+        self.assertEqual(refined["lines"][0]["takes"][0]["segmentMode"], "split")
 
     def test_plan_reads_performance_and_pauses(self) -> None:
         episode = make_episode()

@@ -1,11 +1,11 @@
 import json
 from pathlib import Path
 
-BASE = Path(r"G:\harness\banzhuan-drama-studio\产线")
-OLD_V2 = r"G:\harness\manju_v2"
-NEW_V2 = r"G:\harness\banzhuan-drama-studio\产线\manju_v2"
-OLD_V1 = r"G:\harness\manju"
-NEW_V1 = r"G:\harness\banzhuan-drama-studio\产线\manju"
+BASE = Path(r"产线")
+OLD_V2 = r"<workspace>\manju_v2"
+NEW_V2 = r"产线\manju_v2"
+OLD_V1 = r"<workspace>\manju"
+NEW_V1 = r"产线\manju"
 
 changed = []
 skipped = 0

@@ -18,12 +18,12 @@ VSVersionInfo(
           '080404b0',
           [StringStruct('CompanyName', 'Banzhuan Drama Studio'),
            StringStruct('FileDescription', '板砖漫剧工坊 · 本地提示词与漫剧工作台'),
-           StringStruct('FileVersion', '0.2.0'),
+           StringStruct('FileVersion', '0.3.0'),
            StringStruct('InternalName', 'BanzhuanDramaStudio'),
            StringStruct('LegalCopyright', 'MIT License'),
            StringStruct('OriginalFilename', '板砖漫剧工坊.exe'),
            StringStruct('ProductName', '板砖漫剧工坊'),
-           StringStruct('ProductVersion', '0.2.0')])
+           StringStruct('ProductVersion', '0.3.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

@@ -2,7 +2,8 @@
 
 > 2026-12-11 · 只审 `darkroom/voice.py`、`voice` 路由、`openFilmVoice()` 与设置页声音段。
 > 不改画面 / 分镜 / 视频生成。
-> 现场截图：`docs/screenshots/voice-audit-{lines,cards,settings}-20261211.png`
+> 截图已从 Git 主历史移除（改放 Release Assets / 图床）；结论与行号对应当时的
+> 工作副本，仅作历史参考。
 
 ---
 

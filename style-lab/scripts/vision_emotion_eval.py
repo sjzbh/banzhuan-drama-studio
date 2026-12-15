@@ -18,11 +18,11 @@ from pathlib import Path
 
 from PIL import Image
 
-sys.path.insert(0, r"G:\harness\banzhuan-drama-studio")
+sys.path.insert(0, r"<workspace>\banzhuan-drama-studio")
 from darkroom.config import Config  # noqa: E402
 
-ROOT = Path(r"G:\harness\banzhuan-drama-studio\style-lab\anchors\gag3d\catalog")
-OUT = Path(r"G:\harness\_work\emotion_eval")
+ROOT = Path(r"style-lab\anchors\gag3d\catalog")
+OUT = Path(r"<workspace>\_work\emotion_eval")
 VAULT = Path(os.environ["LOCALAPPDATA"]) / "BanzhuanStudio" / "vault"
 config = Config(VAULT)
 settings = config.load_settings()

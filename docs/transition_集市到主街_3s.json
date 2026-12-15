@@ -1,7 +1,7 @@
 {
-  "image": "G:\\harness\\prompt-darkroom\\docs\\world_master_奥斯尔洛.png",
-  "out": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_3s.mp4",
-  "preview": "G:\\harness\\prompt-darkroom\\docs\\transition_集市到主街_3s_预览.png",
+  "image": "docs/world_master_奥斯尔洛.png",
+  "out": "docs/transition_集市到主街_3s.mp4",
+  "preview": "docs/transition_集市到主街_3s_预览.png",
   "duration": 3.0,
   "fps": 30,
   "size": [

@@ -18,6 +18,11 @@
   备份 = 复制整个 vault 文件夹；换机器 = 整个文件夹拷走。
   不要把 vault 或截图发到公开网站（Key 在里面）。
 
+ffmpeg 与许可证
+  包里带了一份 GPLv3 构建的 ffmpeg.exe。同目录的 FFMPEG-NOTICE.txt 写明来源与
+  源码获取方式，FFMPEG-GPLv3.txt 是 GPLv3 全文，ffmpeg-version.txt 记录构建版本。
+  再次分发本便携包时请把这三个文件一起带上。
+
 人物素材包
   「资产库 → 人物素材」里放的是压缩成 WebP 的成套三视图（vault\packs\*.zip）。
   磁盘上只有几个 zip，界面上照样一张张点开看：后端按偏移直接读包里的那一张，

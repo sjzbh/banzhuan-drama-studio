@@ -43,7 +43,7 @@
 
 ```json
 {
-  "voiceRoot": "G:\\harness\\大肥鱼数字形象\\voice",
+  "voiceRoot": "<VOICE_ROOT>",
   "voiceEngine": "index-tts",
   "voicePythons": {
     "index-tts": "...\\envs\\indextts\\Scripts\\python.exe",
@@ -102,12 +102,14 @@
 
 ### 3.4 句内语速：两种落地方式
 
-`voiceSegmentMode`（设置页「句内语速」）：
+整集配音固定走常规模式（`prompt` 提示词路线，1 句 1 次请求）；`split` 不再作为
+全局设置，而是 06 视频/配音面板里单句的「精修」按钮（`voice/preview` 的
+`split: true`）。旧字段 `voiceSegmentMode` 只为兼容旧 `settings.json` 保留。
 
 | 值 | 做法 | 代价 | 实测 |
 |---|---|---|---|
-| `prompt`（默认） | 把分段倍率写进 Seed-Audio 的表演提示 | 每句 1 次请求 | 对「分句放慢」基本无效：第一段占比 28.0%→28.0% |
-| `split` | 每段单独合成，再按倍率 atempo，按气口拼接 | 每句 = 段数 次请求 | 段时长可控；段间连读会弱一点 |
+| `prompt`（整集默认） | 把分段倍率写进 Seed-Audio 的表演提示 | 每句 1 次请求 | 对「分句放慢」基本无效：第一段占比 28.0%→28.0% |
+| `split`（仅单句精修） | 每段单独合成，再按倍率 atempo，按气口拼接 | 单句 = 段数 次请求 | 段时长可控；段间连读会弱一点 |
 
 `speech_rate` 参数实测不单调（0.75/1.0/1.25× → 3.24/3.00/3.40s），只能当弱偏置。
 完整实验与波形：`docs/VOICE-RATE-EXPERIMENT.md`、`docs/screenshots/voice-rate-waveforms-20261211.png`。

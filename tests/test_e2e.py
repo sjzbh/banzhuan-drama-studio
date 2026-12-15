@@ -226,7 +226,7 @@ class FakeArkHandler(BaseHTTPRequestHandler):
             global LAST_CHAT_REQUEST
             LAST_CHAT_REQUEST = body
             text = json.dumps(body.get("messages", []), ensure_ascii=False)
-            if "NARRATION_V1" in text:
+            if "NARRATION_V" in text:
                 # 分诊按原文句子编号回；把 prompt 里的 S12 这类编号抠出来
                 indexes = sorted({int(match) for match in re.findall(r"S(\d+):", text)})
                 payload = {
@@ -316,6 +316,8 @@ class TestBanzhuanStudio(unittest.TestCase):
         env["DEEPSEEK_API_KEY"] = SAMPLE_KEY
         env["PYTHONIOENCODING"] = "utf-8"
         env["BANZHUAN_VAULT"] = str(cls.vault)
+        # API tests poll explicitly; the persistent worker has its own tests.
+        env["BANZHUAN_JOB_WORKER"] = "0"
         cls.proc = subprocess.Popen(
             [sys.executable, "server.py", "--no-browser", "--port", str(cls.port)],
             cwd=str(ROOT),
@@ -779,7 +781,8 @@ class TestBanzhuanStudio(unittest.TestCase):
         scene_ids = [scene["id"] for scene in expanded["scenes"]]
         response = requests.post(
             f"{self.base}/api/episodes/{episode['id']}/scenes/generate",
-            json={"sceneIds": scene_ids},
+            # 主线已改为「首帧未锁就拦」；这个用例专门验证参考图直出，显式跳过首帧闸门。
+            json={"sceneIds": scene_ids, "allowMissingFrames": True},
             timeout=60,
         )
         self.assertEqual(response.status_code, 200, response.text)
@@ -883,7 +886,7 @@ class TestBanzhuanStudio(unittest.TestCase):
         narration = updated["narration"]
         self.assertTrue(narration["lines"], "分诊应该落到 beat.narration")
         self.assertEqual(sum(narration["counts"].values()), len(narration["lines"]))
-        self.assertIn(narration["lines"][0]["kind"], {"visual", "dialogue", "text", "voiceover", "cut"})
+        self.assertIn(narration["lines"][0]["kind"], {"visual", "dialogue", "text", "graphic", "voiceover", "cut"})
 
     def test_11_scriptify_preserves_visual_prompt(self):
         episodes = requests.get(f"{self.base}/api/episodes", timeout=10).json()["episodes"]

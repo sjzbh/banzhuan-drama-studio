@@ -98,7 +98,7 @@ class LookParseTests(unittest.TestCase):
         self.assertEqual(result["body"], "")
         self.assertEqual(result["outfitTop"], "藏青校服")
         self.assertNotIn("unknown", result)
-        self.assertEqual(len(result), 8)
+        self.assertEqual(len(result), 9)
 
     def test_describe_look_uses_vision_json(self):
         import tempfile
@@ -115,7 +115,7 @@ class LookParseTests(unittest.TestCase):
         self.assertEqual(look["face"], "清秀")
         self.assertEqual(look["hair"], "黑发")
         self.assertNotIn("unknown", look)
-        self.assertEqual(len(look), 8)
+        self.assertEqual(len(look), 9)
 
 
 class ExpressionTests(unittest.TestCase):

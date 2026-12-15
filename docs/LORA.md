@@ -167,7 +167,7 @@ LoRA强度: 0.80
 ## 九、测试
 
 ```powershell
-cd G:\harness\prompt-darkroom
+cd <workspace>\prompt-darkroom
 python -c "from darkroom.lora import LoraService; ..."   # 见提交说明
 ```
 

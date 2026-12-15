@@ -189,6 +189,7 @@ class ShortVideoApiTest(unittest.TestCase):
         env["DEEPSEEK_API_KEY"] = SAMPLE_KEY
         env["PYTHONIOENCODING"] = "utf-8"
         env["BANZHUAN_VAULT"] = str(cls.vault)
+        env["BANZHUAN_JOB_WORKER"] = "0"
         cls.proc = subprocess.Popen(
             [sys.executable, "server.py", "--no-browser", "--no-seed", "--port", str(cls.port)],
             cwd=str(ROOT),

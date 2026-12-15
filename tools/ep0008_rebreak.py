@@ -27,7 +27,7 @@ from pathlib import Path
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-PROJECT = Path(r"G:\harness\prompt-darkroom")
+PROJECT = Path(r"<workspace>\prompt-darkroom")
 VAULT = Path(r"C:\Users\30244\AppData\Local\BanzhuanStudio\vault")
 EPISODE = "ep0008"
 

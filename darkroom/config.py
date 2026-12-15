@@ -76,7 +76,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "lora_comfy_dir": "",
     # 本地 ComfyUI：姿势出图走它（SDXL + ControlNet），而不是云端。
     "comfy_host": "http://127.0.0.1:8188",
-    "comfy_input_dir": r"G:\ComfyUI\ComfyUI\input",
+    "comfy_input_dir": os.environ.get("COMFYUI_INPUT_DIR", ""),
     "comfy_ckpt": "sd_xl_base_1.0.safetensors",
     "comfy_controlnet": "controlnet-openpose-sdxl.safetensors",
     # 角色参考图走 IP-Adapter：装了之后人物卡的参考图才会真的进入生成。
@@ -91,14 +91,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 本地通道没起来时要不要自动拉起。脚本别换成 run_amd_gpu_enable_dynamic_vram.bat：
     # 那台机器上 Dynamic VRAM 会静默产出损坏画面，启动ComfyUI.bat 里已经写成注释了。
     "comfy_autostart": True,
-    "comfy_launch_bat": r"G:\ComfyUI\启动ComfyUI.bat",
+    "comfy_launch_bat": os.environ.get("COMFYUI_LAUNCH_BAT", ""),
     # 拉起后等多久算就绪（秒）。模型加载慢，别调太小。
     "comfy_launch_timeout": 120,
     # 出图通道：ark = 云端 Seedream（认中文、按张计费）；comfy = 本机 SDXL（只认英文、免费但慢）。
     # 默认 ark，所以不配置时行为和以前完全一致。
     "image_provider": "ark",
+    # 主备路由：主通道失败（额度/鉴权/超时/审核）时自动换到这里；空 = 不启用。
+    "image_fallback_provider": "",
     # 出视频通道：目前只有 ark。comfy 的 LTX 通道接口留好了，工作流还没做。
     "video_provider": "ark",
+    # 文本主备：text_provider 失败后自动换到这里；空 = 不启用。
+    "text_fallback_provider": "",
+    # Provider 层重试策略：仅重试超时/上游 5xx，配额/鉴权/内容审核快速失败。
+    "retry_max_attempts": 3,
+    "retry_base_delay": 0.8,
     "request_timeout": 300,
     "chapter_source_dir": "",
     # 空 = 每个上游请求都直连。Windows 上 Python 的 urllib 会读 IE/系统代理，
@@ -109,6 +116,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # lean = 只留这一镜真正需要的东西。T1 实测（docs/T1_AB_RESULT.md）：
     # 同一首帧下 lean 的身份分数不输 full，字数少 73%，所以默认走 lean。
     "prompt_mode": "lean",
+    # 同一拍的多个镜头是否自动按「连续拍」处理：上一镜末帧自动接下一镜首帧；
+    # 换拍（新地点/新场次）自动重起新链。默认关，避免替作者决定剪辑方式。
+    "continuityAutoChain": False,
     # 关键帧候选生成后自动按等级选一张设为首帧；人工在 UI 里点选后不再覆盖。
     "auto_pick_keyframe": True,
     # 自动选帧时是否再用视觉模型审一遍（人数/朝向/对坐）。需要 DeepSeek Key。
@@ -117,8 +127,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_retry_keyframe": True,
     # 自动重试轮数，1 轮约等于多花 2 张图；上限 2。
     "auto_retry_rounds": 1,
-    # 配音层已迁出到 G:\harness\大肥鱼数字形象\voice（2026-11-29）。
-    # 以下字段仅为历史数据/旧接口兼容保留，不再维护。
+    # 配音层已接回流水线；voiceRoot 指向可选的本地 TTS 引擎/venv 目录。
+    # 留空时用 doubao-api（Seed-Audio）或自动探测。
     "voiceRoot": "",
     "voiceWorkersDir": "",
     "voiceModelRoot": "",
@@ -126,8 +136,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceEngine": "fake",
     "voicePythons": {},
     "voiceTakes": 1,
-    # 句内语速落地方式：prompt=把分段倍率写进提示词（1 次请求，模型不一定听）
-    # split=每段单独合成后按倍率 atempo 再拼接（N 次请求，时长可控）
+    # 旧字段：曾用于整集配音切换 prompt/split。现已收敛为「整集只走常规模式，
+    # split 仅由单句精修按钮显式触发」，保留字段只为兼容旧 settings.json。
     "voiceSegmentMode": "prompt",
     # 生成计划/定稿前，缺性别/缺声线的角色自动交给文本模型推断一次（不再人工查）。
     "autoVoiceCasting": True,
@@ -268,6 +278,7 @@ class Config:
         settings["prompt_mode"] = (
             "lean" if str(settings.get("prompt_mode") or "").strip().lower() == "lean" else "full"
         )
+        settings["continuityAutoChain"] = bool(settings.get("continuityAutoChain", False))
         settings["image_provider"] = (
             "comfy"
             if str(settings.get("image_provider") or "").strip().lower() == "comfy"
@@ -278,6 +289,26 @@ class Config:
             if str(settings.get("video_provider") or "").strip().lower() == "comfy"
             else "ark"
         )
+        image_fallback = str(settings.get("image_fallback_provider") or "").strip().lower()
+        settings["image_fallback_provider"] = (
+            image_fallback
+            if image_fallback in {"ark", "comfy"} and image_fallback != settings["image_provider"]
+            else ""
+        )
+        text_fallback = str(settings.get("text_fallback_provider") or "").strip().lower()
+        settings["text_fallback_provider"] = (
+            text_fallback
+            if text_fallback in {"ark", "deepseek"} and text_fallback != settings["text_provider"]
+            else ""
+        )
+        try:
+            settings["retry_max_attempts"] = max(1, min(6, int(settings.get("retry_max_attempts", 3))))
+        except (TypeError, ValueError):
+            settings["retry_max_attempts"] = 3
+        try:
+            settings["retry_base_delay"] = max(0.0, min(10.0, float(settings.get("retry_base_delay", 0.8))))
+        except (TypeError, ValueError):
+            settings["retry_base_delay"] = 0.8
         settings["comfy_autostart"] = bool(settings.get("comfy_autostart", True))
         settings["comfy_launch_bat"] = str(settings.get("comfy_launch_bat") or "").strip()
         settings["comfy_ipadapter"] = str(
@@ -363,6 +394,7 @@ class Config:
         current["prompt_mode"] = (
             "lean" if str(current.get("prompt_mode") or "").strip().lower() == "lean" else "full"
         )
+        current["continuityAutoChain"] = bool(current.get("continuityAutoChain", False))
         current["image_provider"] = (
             "comfy"
             if str(current.get("image_provider") or "").strip().lower() == "comfy"
@@ -373,6 +405,26 @@ class Config:
             if str(current.get("video_provider") or "").strip().lower() == "comfy"
             else "ark"
         )
+        image_fallback = str(current.get("image_fallback_provider") or "").strip().lower()
+        current["image_fallback_provider"] = (
+            image_fallback
+            if image_fallback in {"ark", "comfy"} and image_fallback != current["image_provider"]
+            else ""
+        )
+        text_fallback = str(current.get("text_fallback_provider") or "").strip().lower()
+        current["text_fallback_provider"] = (
+            text_fallback
+            if text_fallback in {"ark", "deepseek"} and text_fallback != current["text_provider"]
+            else ""
+        )
+        try:
+            current["retry_max_attempts"] = max(1, min(6, int(current.get("retry_max_attempts", 3))))
+        except (TypeError, ValueError):
+            current["retry_max_attempts"] = 3
+        try:
+            current["retry_base_delay"] = max(0.0, min(10.0, float(current.get("retry_base_delay", 0.8))))
+        except (TypeError, ValueError):
+            current["retry_base_delay"] = 0.8
         current["comfy_autostart"] = bool(current.get("comfy_autostart", True))
         current["comfy_launch_bat"] = str(current.get("comfy_launch_bat") or "").strip()
         current["comfy_ipadapter"] = str(current.get("comfy_ipadapter") or "").strip()
@@ -547,7 +599,12 @@ class Config:
             "defaultVideoResolution": settings["default_video_resolution"],
             "defaultVideoDuration": settings["default_video_duration"],
             "imageProvider": settings["image_provider"],
+            "imageFallbackProvider": settings.get("image_fallback_provider") or "",
             "videoProvider": settings["video_provider"],
+            "textFallbackProvider": settings.get("text_fallback_provider") or "",
+            "retryMaxAttempts": settings.get("retry_max_attempts", 3),
+            "retryBaseDelay": settings.get("retry_base_delay", 0.8),
+            "continuityAutoChain": bool(settings.get("continuityAutoChain", False)),
             "comfyHost": str(settings.get("comfy_host") or ""),
             "comfyCkpt": str(settings.get("comfy_ckpt") or ""),
             "comfyControlnet": str(settings.get("comfy_controlnet") or ""),

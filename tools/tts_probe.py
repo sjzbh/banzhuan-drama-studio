@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
-PROJECT = Path(r"G:\harness\prompt-darkroom")
+PROJECT = Path(r"<workspace>\prompt-darkroom")
 VAULT = Path(r"C:\Users\30244\AppData\Local\BanzhuanStudio\vault")
 FFMPEG = Path(r"G:\板砖漫剧工坊\_internal\bin\ffmpeg.exe")
 sys.path.insert(0, str(PROJECT))

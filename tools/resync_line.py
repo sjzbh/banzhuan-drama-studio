@@ -14,8 +14,8 @@ import wave
 from pathlib import Path
 
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.path.insert(0, r"G:\harness\prompt-darkroom")
-sys.path.insert(0, r"G:\harness\prompt-darkroom\tools")
+sys.path.insert(0, r"<workspace>\prompt-darkroom")
+sys.path.insert(0, r"tools")
 
 from darkroom import voice_style  # noqa: E402
 from darkroom.config import Config  # noqa: E402

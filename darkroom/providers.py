@@ -11,6 +11,7 @@ import http.client
 import json
 import logging
 import mimetypes
+import random
 import re
 import threading
 import time
@@ -22,7 +23,15 @@ from typing import Any
 
 from .comfy import ComfyClient
 from .config import Config
-from .errors import ProviderError
+from .errors import (
+    AuthError,
+    ContentBlocked,
+    ProviderError,
+    ProviderTimeout,
+    QuotaExhausted,
+    UpstreamUnavailable,
+    classify_provider_error,
+)
 from .reroll import run_gate
 from .store import Library
 from .utils import clip_text, now_iso, split_list
@@ -67,8 +76,60 @@ def _urlopen(
 # ProviderError 现在住在 errors.py（comfy.py 也要用它），这里只做再导出，
 # 所以 `from .providers import ProviderError` 的老写法继续有效。
 __all__ = ["ArkClient", "DeepSeekClient", "ImageGenerationService",
-           "ProviderError", "VideoTaskService", "build_image_provider",
-           "provider_kind"]
+           "ProviderError", "AuthError", "QuotaExhausted", "ContentBlocked",
+           "ProviderTimeout", "UpstreamUnavailable", "VideoTaskService",
+           "build_image_provider", "build_text_provider", "provider_kind"]
+
+
+def _retry_policy(settings: dict[str, Any] | None) -> tuple[int, float]:
+    """Read retry policy from settings. Tests can set base delay to 0."""
+    settings = settings or {}
+    try:
+        attempts = int(settings.get("retry_max_attempts", 3))
+    except (TypeError, ValueError):
+        attempts = 3
+    try:
+        base_delay = float(settings.get("retry_base_delay", 0.8))
+    except (TypeError, ValueError):
+        base_delay = 0.8
+    return max(1, min(6, attempts)), max(0.0, min(10.0, base_delay))
+
+
+def with_backoff(
+    fn,
+    *,
+    settings: dict[str, Any] | None = None,
+    attempts: int | None = None,
+):
+    """Call ``fn``; retry retryable ProviderError with jittered exponential backoff.
+
+    Only errors explicitly marked retryable (timeout / upstream unavailable)
+    are retried. Quota, content block and auth errors fail fast so the caller
+    can switch channel or tell the user to fix something.
+    """
+    policy_attempts, base_delay = _retry_policy(settings)
+    total = max(1, min(6, int(attempts or policy_attempts)))
+    last: ProviderError | None = None
+    for index in range(total):
+        try:
+            return fn()
+        except ProviderError as exc:
+            last = exc
+            if not exc.retryable or index + 1 >= total:
+                raise
+            delay = min(30.0, base_delay * (2 ** index))
+            delay *= random.uniform(0.5, 1.5)
+            LOGGER.warning(
+                "上游可重试错误（%s），%.1fs 后第 %d/%d 次重试",
+                exc.code,
+                delay,
+                index + 2,
+                total,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    assert last is not None
+    raise last
 
 
 def provider_kind(config: Config, slot: str = "image") -> str:
@@ -79,11 +140,125 @@ def provider_kind(config: Config, slot: str = "image") -> str:
     return value if value in {"ark", "comfy"} else "ark"
 
 
+def _should_failover(exc: ProviderError) -> bool:
+    """A backup channel is useful for transport/quota/auth/content failures.
+
+    A malformed request (400) will fail on every provider, so keep it local.
+    """
+    return exc.code != "invalid_request"
+
+
+class ImageProviderRouter:
+    """Primary/backup image channel with automatic failover."""
+
+    def __init__(self, primary: Any, backup: Any) -> None:
+        self.primary = primary
+        self.backup = backup
+        self.name = str(getattr(primary, "name", "seedream") or "seedream")
+        self.last_provider = self.name
+
+    def generate_image(self, prompt: str, **kwargs: Any) -> list[dict[str, Any]]:
+        try:
+            result = self.primary.generate_image(prompt, **kwargs)
+            self.last_provider = str(getattr(self.primary, "name", self.name))
+            return result
+        except ProviderError as exc:
+            if not _should_failover(exc):
+                raise
+            LOGGER.warning(
+                "生图主通道 %s 失败（%s），自动切换备通道：%s",
+                self.name,
+                exc.code,
+                exc.message,
+            )
+            result = self.backup.generate_image(prompt, **kwargs)
+            self.last_provider = str(getattr(self.backup, "name", "backup"))
+            return result
+
+
+class TextProviderRouter:
+    """Primary/backup text channel with automatic failover."""
+
+    name = "text-router"
+
+    def __init__(self, routes: list[tuple[str, Any, str]]) -> None:
+        self.routes = routes
+        self.last_provider = routes[0][0] if routes else ""
+
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str = "",
+        temperature: float = 0.3,
+        max_tokens: int = 5000,
+    ) -> dict[str, Any]:
+        last_error: ProviderError | None = None
+        for index, (provider, client, default_model) in enumerate(self.routes):
+            selected_model = model if (index == 0 and model) else default_model
+            try:
+                result = client.chat_json(
+                    messages,
+                    model=selected_model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                self.last_provider = provider
+                return result
+            except ProviderError as exc:
+                last_error = exc
+                is_last = index == len(self.routes) - 1
+                if is_last or not _should_failover(exc):
+                    raise
+                LOGGER.warning(
+                    "文本主通道 %s 失败（%s），自动切换备通道 %s：%s",
+                    provider,
+                    exc.code,
+                    self.routes[index + 1][0],
+                    exc.message,
+                )
+        assert last_error is not None
+        raise last_error
+
+
+def _text_route(config: Config, settings: dict[str, Any], provider: str) -> tuple[Any, str]:
+    if provider == "ark":
+        return ArkClient(config), str(settings.get("text_model") or "")
+    return DeepSeekClient(config), str(settings.get("deepseek_model") or "")
+
+
+def build_text_provider(
+    config: Config, settings: dict[str, Any] | None = None
+) -> tuple[Any, str, str]:
+    """Return (client, model, provider-label) and enable configured failover."""
+    settings = settings if isinstance(settings, dict) else config.load_settings()
+    primary = str(settings.get("text_provider") or "deepseek").strip().lower()
+    primary = "ark" if primary == "ark" else "deepseek"
+    backup = str(settings.get("text_fallback_provider") or "").strip().lower()
+    backup = backup if backup in {"ark", "deepseek"} and backup != primary else ""
+    primary_client, primary_model = _text_route(config, settings, primary)
+    if not backup:
+        return primary_client, primary_model, primary
+    backup_client, backup_model = _text_route(config, settings, backup)
+    router = TextProviderRouter(
+        [
+            (primary, primary_client, primary_model),
+            (backup, backup_client, backup_model),
+        ]
+    )
+    return router, primary_model, primary
+
+
 def build_image_provider(config: Config) -> Any:
     """按设置返回出图通道。默认 ark，所以不配就是不改变现有行为。"""
-    if provider_kind(config, "image") == "comfy":
-        return ComfyClient(config)
-    return ArkClient(config)
+    settings = config.load_settings()
+    primary = provider_kind(config, "image")
+    primary_client: Any = ComfyClient(config) if primary == "comfy" else ArkClient(config)
+    backup = str(settings.get("image_fallback_provider") or "").strip().lower()
+    if backup not in {"ark", "comfy"} or backup == primary:
+        return primary_client
+    backup_client: Any = ComfyClient(config) if backup == "comfy" else ArkClient(config)
+    return ImageProviderRouter(primary_client, backup_client)
 
 
 class ArkClient:
@@ -144,24 +319,26 @@ class ArkClient:
             message, code = _upstream_error(raw)
             human = _human_http_error(exc.code, message)
             fallback = channel == "plan" and _plan_fallback_error(exc.code, message, code)
-            raise ProviderError(
+            upstream_detail = f"HTTP {exc.code}{(' · ' + code) if code else ''}"
+            raise classify_provider_error(
+                exc.code,
                 human,
-                status=502,
-                detail=f"HTTP {exc.code}{(' · ' + code) if code else ''}",
+                detail=f"{upstream_detail} {message}".strip(),
                 fallback=fallback,
+                upstream_code=code,
             ) from exc
         except urllib.error.URLError as exc:
             reason = str(getattr(exc, "reason", exc))
             proxy_note = ""
             if "10061" in reason or "refused" in reason.lower():
                 proxy_note = "（本机代理或端口拒绝连接；方舟是直连接口，可在设置里把网络代理留空）"
-            raise ProviderError(
+            raise classify_provider_error(
+                504 if "timed out" in reason.lower() else 503,
                 f"无法连接火山方舟接口，请检查网络或接口地址。{proxy_note}",
-                status=502,
                 detail=reason[:500],
             ) from exc
         except TimeoutError as exc:
-            raise ProviderError("上游请求超时，请稍后重试。", status=504) from exc
+            raise ProviderTimeout("上游请求超时，已自动重试。", status=504, detail=str(exc)) from exc
         try:
             parsed = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -205,18 +382,21 @@ class ArkClient:
                 body = dict(payload)
                 body["model"] = plan_model
             try:
-                response = self._request(
-                    method,
-                    path,
-                    body,
-                    timeout=timeout,
-                    base_url=base_url,
-                    api_key=key,
-                    channel=channel,
+                response = with_backoff(
+                    lambda: self._request(
+                        method,
+                        path,
+                        body,
+                        timeout=timeout,
+                        base_url=base_url,
+                        api_key=key,
+                        channel=channel,
+                    ),
+                    settings=self.settings,
                 )
                 return response, channel
             except ProviderError as exc:
-                if channel == "plan" and exc.fallback:
+                if channel == "plan" and (exc.fallback or exc.retryable):
                     LOGGER.warning(
                         "Agent Plan 请求失败，自动回退普通方舟 Key：%s",
                         exc.message,
@@ -379,13 +559,6 @@ class ArkClient:
         encoded = base64.b64encode(path.read_bytes()).decode("ascii")
         return f"data:{mime};base64,{encoded}"
 
-    def _video_data_url(self, path: Path) -> str:
-        mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
-        if not mime.startswith("video/"):
-            mime = "video/mp4"
-        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-        return f"data:{mime};base64,{encoded}"
-
     def create_video_task(
         self,
         prompt: str,
@@ -394,8 +567,6 @@ class ArkClient:
         image_path: Path | None = None,
         last_frame_path: Path | None = None,
         reference_image_paths: list[Path] | None = None,
-        reference_video_paths: list[Path] | None = None,
-        reference_video_urls: list[str] | None = None,
         duration: int = 5,
         resolution: str = "720p",
         ratio: str = "adaptive",
@@ -431,10 +602,8 @@ class ArkClient:
         # Seedance 2.5：首帧/尾帧 与 参考图 不能在同一请求里混用
         # （first/last frame content cannot be mixed with reference media content）。
         # 首帧本身就是拿参考图生成的，身份已锁在图上；这里强制只发帧。
-        video_references = [path for path in (reference_video_paths or []) if path.exists()]
         if image_path is not None or last_frame_path is not None:
             references = []
-            video_references = []
         # Reference images describe identity/wardrobe and do not lock the opening frame.
         for path in references[:8]:
             content.append(
@@ -442,19 +611,6 @@ class ArkClient:
                     "type": "image_url",
                     "image_url": {"url": self._image_data_url(path)},
                     "role": "reference_image",
-                }
-            )
-        video_urls = [str(u).strip() for u in (reference_video_urls or []) if str(u).strip()]
-        if image_path is not None or last_frame_path is not None:
-            video_urls = []
-        for path in video_references[:10]:
-            video_urls.append(self._video_data_url(path))
-        for url in video_urls[:10]:
-            content.append(
-                {
-                    "type": "video_url",
-                    "video_url": {"url": url},
-                    "role": "reference_video",
                 }
             )
         if len(content) == 1:
@@ -629,8 +785,11 @@ class DeepSeekClient:
     ) -> dict[str, Any]:
         for attempt in range(2):
             try:
-                return self._chat_json_attempt(
-                    messages, model=model, temperature=temperature, max_tokens=max_tokens
+                return with_backoff(
+                    lambda: self._chat_json_attempt(
+                        messages, model=model, temperature=temperature, max_tokens=max_tokens
+                    ),
+                    settings=self.settings,
                 )
             except ProviderError as exc:
                 if attempt or not any(word in str(exc) for word in self.RETRYABLE_OUTPUT_ERRORS):
@@ -683,9 +842,15 @@ class DeepSeekClient:
             except Exception:
                 upstream = ""
             message, _ = _upstream_error(upstream.encode("utf-8") if upstream else b"")
-            raise ProviderError(_human_deepseek_error(exc.code, message), status=502) from exc
+            raise classify_provider_error(
+                exc.code,
+                _human_deepseek_error(exc.code, message),
+                detail=upstream[:400],
+            ) from exc
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
-            raise ProviderError(f"连接 DeepSeek 失败：{exc}", status=502) from exc
+            reason = str(getattr(exc, "reason", exc))
+            status = 504 if "timed out" in reason.lower() or "timeout" in reason.lower() else 503
+            raise classify_provider_error(status, f"连接 DeepSeek 失败：{reason}", detail=reason) from exc
         if finish_reason == "length":
             raise ProviderError("DeepSeek 输出被截断：推理或 JSON 超出了 max_tokens。请重试，或缩短章节后再分析。", status=502)
         if not content.strip():
@@ -1136,6 +1301,7 @@ class VideoTaskService:
             "video": None,
         }
         self.library.save_task(task)
+        self._enqueue_job(task)
         return self.public(task)
 
     def create_character_reference(
@@ -1210,7 +1376,21 @@ class VideoTaskService:
             "video": None,
         }
         self.library.save_task(task)
+        self._enqueue_job(task)
         return self.public(task)
+
+    def _enqueue_job(self, task: dict[str, Any]) -> None:
+        jobs = getattr(self, "jobs", None)
+        task_id = str(task.get("id") or "")
+        provider_task_id = str(task.get("providerTaskId") or "")
+        if jobs is None or not (task_id and provider_task_id):
+            return
+        jobs.enqueue(
+            "library_video",
+            {"taskId": task_id, "providerTaskId": provider_task_id},
+            idempotency_key=f"library:{task_id}:{provider_task_id}",
+            provider_task_id=provider_task_id,
+        )
 
     def refresh(self, task_id: str) -> dict[str, Any]:
         lock = self._lock_for(task_id)

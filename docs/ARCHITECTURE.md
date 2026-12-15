@@ -1,0 +1,122 @@
+# 架构（v0.3.0 整改后）
+
+## 1. 目录与职责
+
+```text
+server.py
+  └─ darkroom/http_api.py        HTTP 传输、静态文件、_handle_api 只做分发
+       └─ darkroom/routes/       由 routes/__init__.py 的 ROUTE_TABLE 统一注册
+            core.py               health / bootstrap / jobs / settings / taxonomy
+            shorts.py             短视频项目
+            publish.py            B 站 / 抖音发布通道
+            assets.py             提示词、素材、人物卡、LoRA、姿态、图片、任务
+            drama.py              漫剧项目、导演/拆镜、场景、配音、合成、门禁
+            voice.py              /api/voices*、/api/voice/local-engines*
+darkroom/pipeline.py              EpisodeService 组合入口 + 核心存取/公共方法
+darkroom/drama/
+  common.py                       从旧 pipeline 抽出的常量、提示词与纯函数
+  ingest.py                       analyze / replan / split / source scan / triage
+  director.py                     direct / critique / audit
+  storyboard.py                   breakdown / scriptify / 关键帧 / 首尾帧
+  casting.py                      选角、定妆、参考图
+  render.py                       场景视频、配音、合成、图形层、换画风
+  qa.py                           validate / check / frame_consistency
+darkroom/jobs.py                  JobStore + JobWorker（registry.sqlite / WAL）
+darkroom/providers.py             统一请求、错误分类、退避、主备路由
+darkroom/routes/manifest.py       自动生成的路由清单（不要手改）
+darkroom/mcp_server.py            stdio MCP Server
+```
+
+`EpisodeService` 通过混入继承所有阶段方法，调用方仍然只 `from darkroom.pipeline import EpisodeService`；
+每个阶段也可以被外部 Agent 通过 MCP 资源/工具间接访问。
+
+## 2. 路由与文档的一致性
+
+- 所有路由都从 `_handle_api` 迁出；新路由只能加到 `darkroom/routes/<domain>.py`。
+- `tools/check_api_docs.py` 用 AST 读取路由函数中的 `route` / `method` 约束，
+  生成 `darkroom/routes/manifest.py`，并同步 `docs/API.md` 的索引表。
+- CI 的 `python tools/check_api_docs.py` 同时校验：
+  1. 代码里声明的路由 == manifest；
+  2. manifest == `docs/API.md` 的索引表。
+  改路由后运行 `python tools/check_api_docs.py --write`，忘了更新文档会直接红。
+- `GET /api` 返回的 `API_INDEX` 也直接取自同一份 manifest。
+
+## 3. 持久任务队列
+
+`registry.sqlite` 使用 WAL；`jobs` 表包含：
+
+| 列 | 用途 |
+| --- | --- |
+| `job_id` | 本地稳定 id |
+| `kind` | `library_video` / `episode_scene` / `short_video` |
+| `idempotency_key` | 防止页面轮询、重启恢复重复入队 |
+| `status` | `queued/running/succeeded/failed/cancelled` |
+| `provider_task_id` | Seedance 任务号，重启后续接的锚点 |
+| `retry_count` / `max_retries` | 错误重试计数与上限 |
+| `poll_count` | 未完成任务被查询的次数 |
+| `payload` / `result` | 只存本地 ID 和摘要，不存 Key/媒体 |
+| `error_code` / `error` | 与 Provider 错误分类同口径 |
+| `next_run_at` | 下一次可领取时间（抖动退避/轮询间隔） |
+
+Worker 是 `server.py` 启动的独立线程：
+
+1. 启动时把上次进程遗留的 `running` 改回 `queued`；
+2. 扫描 `vault/tasks/*.json`、`vault/episodes/*.json`、`vault/shorts/*.json` 中
+   未完成的 Seedance 任务，按幂等键补齐 jobs；
+3. 每轮领取 `queued` 且到时间的任务，调用对应服务的刷新/收片逻辑；
+4. 未完成就 `defer` 延迟再查；超时/上游 5xx 走带抖动退避；配额、内容审核、鉴权
+   直接给出错误码，不再无限重试。
+
+前端不再依赖“页面还在轮询”才能收片：`GET /api/jobs`、`GET /api/jobs/{id}` 可随时
+查询；关闭页面或重启后 Worker 自动续接。`BANZHUAN_JOB_WORKER=0` 只用于让 API
+测试显式控制轮询时序。
+
+## 4. Provider 错误与主备
+
+`darkroom/errors.py` 定义 `quota_exhausted / content_blocked / timeout /
+auth_error / upstream_unavailable / invalid_request / provider_error`，并带
+`retryable` 标记。`providers.with_backoff()` 只重试可重试错误：
+指数退避 × 随机抖动。设置项：
+
+- `retry_max_attempts`（1–6）
+- `retry_base_delay`（秒）
+- `text_provider` / `text_fallback_provider`
+- `image_provider` / `image_fallback_provider`
+
+Agent Plan 的额度/鉴权失败仍会先回退普通方舟 Key；超时与上游 5xx 在重试耗尽后
+也可回退，普通图片/文本通道则通过主备 Router 切换。主备同名会被设置归一化丢弃。
+
+## 5. 前端模块
+
+`web/index.html` 只用 `<script type="module" src="/assets/app.js">`；`app.js` 只是入口：
+
+```text
+modules/utils.js       纯工具
+modules/store.js       api() + 全局 state/常量
+modules/ui.js          toast/modal/bootstrap/chrome
+modules/library.js     素材库、人物卡、提示词、设置、分类、素材包
+modules/film.js        漫剧流水线、首尾帧/图形层、工作台衔接
+modules/voice.js       配音台
+modules/events.js      事件绑定
+modules/workbench.js   LoRA / 姿态 / 工作台
+modules/boot.js        init()
+modules/shorts-*.js    短视频台
+```
+
+模块依赖由脚本从旧单文件的顶层声明自动生成 import/export；重复的旧顶层函数
+（后者覆盖前者）只保留最终生效版本。CI 用
+`node --experimental-vm-modules tools/check_frontend_modules.mjs` 链接并求值整张
+模块依赖图（无浏览器），再配合 `node --check`。
+
+## 6. MCP
+
+`python -m darkroom.mcp_server --vault <vault>` 用 stdio JSON-RPC 提供：
+
+- 工具：`list_prompts/get_prompt`、`list_characters/get_character`、
+  `list_episodes/get_episode`、`analyze_chapter`、`update_episode`、
+  `run_quality_gate`、`list_jobs`、`get_vault_summary`；
+- 资源：`banzhuan://vault/summary`、`banzhuan://episodes`、`banzhuan://jobs`、
+  `banzhuan://episodes/{id}`、`banzhuan://prompts/{id}`、`banzhuan://characters/{id}`。
+
+它复用本地 `Config/Library/EpisodeService/QualityGateService/JobStore`，不启动 HTTP
+服务，也不需要额外依赖。

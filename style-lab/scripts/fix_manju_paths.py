@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 
-p = Path(r"G:\harness\banzhuan-drama-studio\产线\manju_v2\config.json")
-new_root = r"G:\harness\banzhuan-drama-studio\产线\manju_v2"
+p = Path(r"产线\manju_v2\config.json")
+new_root = r"产线\manju_v2"
 
 j = json.loads(p.read_text(encoding="utf-8"))
 old = dict(j.get("paths") or {})

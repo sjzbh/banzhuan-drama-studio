@@ -23,7 +23,7 @@ from .config import Config
 from . import tone as tone_layer
 from .looks import compose_look
 from .pipeline import EpisodeService
-from .providers import DeepSeekClient, ProviderError
+from .providers import DeepSeekClient, ProviderError, build_text_provider
 from .store import Library
 from .styles import normalize_style_key, resolve_style, style_visual
 from .utils import atomic_write_json, atomic_write_text, clip_text, now_iso, read_json
@@ -363,8 +363,8 @@ class SeasonService:
 
     def _client(self, season: dict[str, Any]) -> tuple[DeepSeekClient, str]:
         settings = self.config.load_settings()
-        client = DeepSeekClient(self.config)
-        model = str(season.get("model") or settings.get("scan_model") or "deepseek-chat")
+        client, default_model, _provider = build_text_provider(self.config, settings)
+        model = str(season.get("model") or settings.get("scan_model") or default_model)
         return client, model
 
     def _scan_chapter(self, season: dict[str, Any], meta: dict[str, Any], text: str) -> dict[str, Any]:
@@ -684,5 +684,4 @@ class SeasonService:
                 import shutil
 
                 shutil.rmtree(folder, ignore_errors=True)
-
 

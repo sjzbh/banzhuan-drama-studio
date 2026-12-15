@@ -4,49 +4,216 @@
 
 ## 索引
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET | `/api` | 本文件与接口目录的机器可读索引 |
-| GET | `/api/health` | 服务健康检查 |
-| GET | `/api/bootstrap` | 应用信息、统计、分类、脱敏设置、最近任务 |
-| GET | `/api/stats` | 提示词/影像/视频数量、解析错误 |
-| POST | `/api/documents/extract` | 从拖入的 TXT/DOCX/ODT/RTF/HTML/PDF 抽取正文 |
-| GET | `/api/tones` | 基调预设列表（12 个） |
-| POST | `/api/episodes/analyze` | 用文本模型生成人物与可确认的节拍表 |
-| POST | `/api/episodes/{id}/split` | 把一章的节拍切成分集项目（一章多集） |
-| GET | `/api/episodes` | 漫剧项目列表 |
-| GET/PUT | `/api/episodes/{id}` | 读取 / 保存分镜编辑 |
-| POST | `/api/episodes/{id}/scan-sources` | 把已切好的句子回填到现有节拍的原文段落 |
-| PUT | `/api/episodes/{id}/beats/{index}` | 编辑节拍原文、场景设定与镜头预估 |
-| POST | `/api/episodes/{id}/beats/{index}/direct` | 生成导演 coverage（purpose/信息顺序/禁止动作） |
-| POST | `/api/episodes/{id}/beats/{index}/breakdown` | 按导演 coverage 拆镜头并做 Critic 回修 |
-| POST | `/api/episodes/{id}/cast/{index}/prepare` | 创建/复用人物卡并准备身份参考图 |
-| POST | `/api/episodes/{id}/scriptify` | 用文本模型生成剧本 + 视频提示词 |
-| POST | `/api/episodes/{id}/scenes/reorder` | 重排镜头顺序 |
-| POST | `/api/episodes/{id}/scenes/{scene}/trash` | 镜头及其成片移入回收站 |
-| POST | `/api/episodes/{id}/scenes/{scene}/restore` | 还原镜头及其成片 |
-| POST | `/api/episodes/{id}/takes/{take}/map` | 把成片映射到另一个镜头 |
-| POST | `/api/episodes/{id}/takes/{take}/primary` | 设为主成片 |
-| POST | `/api/episodes/{id}/takes/{take}/trash` | 成片移入废片回收站 |
-| POST | `/api/episodes/{id}/takes/{take}/restore` | 还原成片 |
-| POST | `/api/episodes/{id}/scenes/generate` | 为选中分镜创建 Seedance 任务 |
-| POST | `/api/episodes/{id}/scenes/poll` | 查询并下载分镜视频 |
-| POST | `/api/episodes/{id}/compose` | 用本机 ffmpeg 合成最终漫剧 |
-| GET/POST | `/api/shorts` | 短视频项目列表 / 新建 |
-| GET | `/api/shorts/meta` | 短视频类型、画幅、画风、平台与默认值 |
-| GET/PUT/DELETE | `/api/shorts/{id}` | 读取 / 保存 / 删除短视频项目 |
-| POST | `/api/shorts/{id}/script` | 生成短视频脚本与镜头 |
-| POST | `/api/shorts/{id}/shots/{shotId}/image` | 生成这一镜首帧 |
-| POST | `/api/shorts/{id}/shots/{shotId}/video` | 创建这一镜 Seedance 任务 |
-| POST | `/api/shorts/{id}/poll` | 刷新短视频任务状态 |
-| POST | `/api/shorts/{id}/compose` | 本机 ffmpeg 合成短片 |
-| POST | `/api/shorts/{id}/publish/prepare` | 生成发布包（视频/封面/文案） |
-| POST | `/api/shorts/{id}/publish/bilibili` | 投稿到 B 站（需 `confirm: true`） |
-| POST | `/api/shorts/{id}/publish/douyin` | 抖音开放平台发布（需 `confirm: true`） |
-| GET | `/api/publish/status` | B 站/抖音发布通道状态（不含密钥） |
-| POST | `/api/publish/bilibili/login/start` | 生成 B 站扫码登录二维码 |
-| POST | `/api/publish/bilibili/login/poll` | 轮询扫码结果 |
-| PUT | `/api/publish/douyin` | 保存抖音开放平台凭证 |
+> 此表由 `python tools/check_api_docs.py --write` 生成；CI 会检查与路由声明一致。
+
+<!-- ROUTES:START -->
+| 方法 | 路径 |
+| --- | --- |
+| GET | `/api` |
+| GET/POST | `/api/assets` |
+| GET/PUT/DELETE | `/api/assets/{id}` |
+| POST | `/api/assets/{id}/generate` |
+| POST | `/api/automation/run` |
+| GET | `/api/bootstrap` |
+| GET/POST | `/api/calibration` |
+| GET/POST | `/api/characters` |
+| GET/PUT/DELETE | `/api/characters/{id}` |
+| GET | `/api/characters/{id}/bible` |
+| POST | `/api/characters/{id}/bible/canonical` |
+| POST | `/api/characters/{id}/bible/export` |
+| POST | `/api/characters/{id}/bible/generate` |
+| POST | `/api/characters/{id}/clean-style-words` |
+| POST | `/api/characters/{id}/looks` |
+| POST | `/api/characters/{id}/looks/design` |
+| POST/PUT/DELETE | `/api/characters/{id}/lora` |
+| POST | `/api/characters/{id}/lora/dataset` |
+| POST | `/api/characters/{id}/lora/train` |
+| GET | `/api/comfy/health` |
+| POST | `/api/comfy/launch` |
+| GET | `/api/costs` |
+| GET | `/api/director-kb` |
+| GET | `/api/director-styles` |
+| POST | `/api/documents/extract` |
+| GET | `/api/episodes` |
+| POST | `/api/episodes/analyze` |
+| GET/PUT | `/api/episodes/{id}` |
+| GET | `/api/episodes/{id}/assets` |
+| PUT | `/api/episodes/{id}/beats/{index}` |
+| GET | `/api/episodes/{id}/beats/{index}/action-plan` |
+| POST | `/api/episodes/{id}/beats/{index}/breakdown` |
+| POST | `/api/episodes/{id}/beats/{index}/direct` |
+| POST | `/api/episodes/{id}/beats/{index}/triage` |
+| POST | `/api/episodes/{id}/cast` |
+| DELETE | `/api/episodes/{id}/cast/{index}` |
+| POST | `/api/episodes/{id}/cast/{index}/character` |
+| POST | `/api/episodes/{id}/cast/{index}/prepare` |
+| POST | `/api/episodes/{id}/cast/{index}/reference` |
+| POST | `/api/episodes/{id}/chains/{chainId}/generate` |
+| GET | `/api/episodes/{id}/chapter` |
+| POST | `/api/episodes/{id}/compose` |
+| POST | `/api/episodes/{id}/delivery` |
+| GET | `/api/episodes/{id}/keyframes` |
+| POST | `/api/episodes/{id}/keyframes/generate` |
+| PUT/DELETE | `/api/episodes/{id}/keyframes/{keyframeId}` |
+| POST | `/api/episodes/{id}/keyframes/{keyframeId}/generate` |
+| POST | `/api/episodes/{id}/locations/{index}/scene-image` |
+| POST | `/api/episodes/{id}/narrative-apply` |
+| POST | `/api/episodes/{id}/narrative-auto` |
+| POST | `/api/episodes/{id}/narrative-plan` |
+| GET/POST | `/api/episodes/{id}/quality` |
+| POST | `/api/episodes/{id}/replan` |
+| POST | `/api/episodes/{id}/replan-in-place` |
+| POST | `/api/episodes/{id}/restyle` |
+| GET | `/api/episodes/{id}/restyle-impact` |
+| POST | `/api/episodes/{id}/scan-sources` |
+| POST | `/api/episodes/{id}/scenes/generate` |
+| POST | `/api/episodes/{id}/scenes/poll` |
+| POST | `/api/episodes/{id}/scenes/reorder` |
+| POST | `/api/episodes/{id}/scenes/validate` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/first-frame/from-prev-last` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/frame-candidates/clear` |
+| DELETE | `/api/episodes/{id}/scenes/{sceneId}/frame-candidates/{role}/{imageId}` |
+| GET | `/api/episodes/{id}/scenes/{sceneId}/frame-consistency` |
+| GET/POST/DELETE | `/api/episodes/{id}/scenes/{sceneId}/graphic` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/keyframe` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/keyframes` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/keyframes/reorder` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/pose` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/restore` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/trash` |
+| POST | `/api/episodes/{id}/scriptify` |
+| POST | `/api/episodes/{id}/split` |
+| POST | `/api/episodes/{id}/stems` |
+| POST | `/api/episodes/{id}/takes/{takeId}/map` |
+| POST | `/api/episodes/{id}/takes/{takeId}/primary` |
+| POST | `/api/episodes/{id}/takes/{takeId}/restore` |
+| POST | `/api/episodes/{id}/takes/{takeId}/trash` |
+| GET | `/api/episodes/{id}/voice/audio` |
+| POST | `/api/episodes/{id}/voice/cast` |
+| POST | `/api/episodes/{id}/voice/design` |
+| POST | `/api/episodes/{id}/voice/fit` |
+| POST | `/api/episodes/{id}/voice/infer` |
+| POST | `/api/episodes/{id}/voice/lock` |
+| POST | `/api/episodes/{id}/voice/mode` |
+| POST | `/api/episodes/{id}/voice/pacing` |
+| POST | `/api/episodes/{id}/voice/performance` |
+| POST | `/api/episodes/{id}/voice/plan` |
+| POST | `/api/episodes/{id}/voice/preset` |
+| POST | `/api/episodes/{id}/voice/preview` |
+| GET | `/api/episodes/{id}/voice/status` |
+| POST | `/api/episodes/{id}/voice/stop` |
+| POST | `/api/episodes/{id}/voice/synthesize` |
+| POST | `/api/feedback` |
+| GET | `/api/gallery/search` |
+| GET | `/api/gallery/stats` |
+| POST | `/api/generate/character-video` |
+| POST | `/api/generate/image` |
+| POST | `/api/generate/video` |
+| GET | `/api/health` |
+| GET | `/api/images` |
+| POST | `/api/images/best` |
+| POST | `/api/images/upload` |
+| GET/PUT/PATCH/DELETE | `/api/images/{id}` |
+| POST | `/api/images/{id}/describe-look` |
+| POST | `/api/images/{id}/regenerate` |
+| POST | `/api/images/{id}/vary` |
+| GET | `/api/jobs` |
+| GET | `/api/jobs/{id}` |
+| POST | `/api/jobs/{id}/cancel` |
+| POST | `/api/lab/generate` |
+| GET | `/api/lab/parameters` |
+| POST | `/api/lab/preview` |
+| GET | `/api/library-search` |
+| GET | `/api/loras` |
+| POST | `/api/loras/import` |
+| GET | `/api/loras/jobs` |
+| POST | `/api/loras/scan` |
+| GET/POST/PUT | `/api/loras/settings` |
+| GET/PUT/PATCH/DELETE | `/api/loras/{id}` |
+| GET | `/api/narrative-kb` |
+| GET/POST | `/api/onboarding` |
+| GET | `/api/packs` |
+| GET | `/api/packs/{id}` |
+| GET | `/api/packs/{id}/items` |
+| GET/POST | `/api/poses` |
+| POST | `/api/poses/generate` |
+| POST | `/api/poses/generate2stage` |
+| GET | `/api/poses/models` |
+| POST | `/api/poses/score` |
+| GET | `/api/poses/status` |
+| GET/DELETE | `/api/poses/{id}` |
+| GET | `/api/profile` |
+| GET/POST | `/api/prompts` |
+| GET/PUT/DELETE | `/api/prompts/{id}` |
+| GET | `/api/prompts/{id}/related` |
+| POST | `/api/publish/bilibili/login/poll` |
+| POST | `/api/publish/bilibili/login/start` |
+| POST | `/api/publish/bilibili/logout` |
+| PUT | `/api/publish/douyin` |
+| POST | `/api/publish/douyin/logout` |
+| POST | `/api/publish/open-page` |
+| GET | `/api/publish/status` |
+| GET | `/api/rag` |
+| GET | `/api/registry/assets` |
+| GET | `/api/registry/assets/{id}` |
+| GET | `/api/registry/export` |
+| POST | `/api/registry/import` |
+| GET | `/api/registry/stats` |
+| POST | `/api/reindex` |
+| GET/POST | `/api/seasons` |
+| GET/PUT/PATCH/DELETE | `/api/seasons/{id}` |
+| POST | `/api/seasons/{id}/build` |
+| POST | `/api/seasons/{id}/cancel` |
+| GET | `/api/seasons/{id}/chapters/{chapterId}` |
+| GET/PUT | `/api/settings` |
+| GET/POST | `/api/shorts` |
+| GET | `/api/shorts/meta` |
+| GET | `/api/shorts/music` |
+| GET/PUT/DELETE | `/api/shorts/{id}` |
+| POST | `/api/shorts/{id}/cast` |
+| DELETE | `/api/shorts/{id}/cast/{castId}` |
+| POST | `/api/shorts/{id}/cast/{castId}/candidates` |
+| POST | `/api/shorts/{id}/cast/{castId}/references` |
+| POST | `/api/shorts/{id}/cast/{castId}/select` |
+| POST | `/api/shorts/{id}/check` |
+| POST | `/api/shorts/{id}/compose` |
+| GET | `/api/shorts/{id}/costs` |
+| POST | `/api/shorts/{id}/poll` |
+| POST | `/api/shorts/{id}/publish/bilibili` |
+| POST | `/api/shorts/{id}/publish/douyin` |
+| POST | `/api/shorts/{id}/publish/open-folder` |
+| POST | `/api/shorts/{id}/publish/prepare` |
+| POST | `/api/shorts/{id}/script` |
+| POST | `/api/shorts/{id}/shots/{shotId}/image` |
+| POST | `/api/shorts/{id}/shots/{shotId}/review` |
+| POST | `/api/shorts/{id}/shots/{shotId}/review/approve` |
+| POST | `/api/shorts/{id}/shots/{shotId}/select-image` |
+| POST | `/api/shorts/{id}/shots/{shotId}/takes/{action}` |
+| POST | `/api/shorts/{id}/shots/{shotId}/video` |
+| GET | `/api/sources` |
+| POST | `/api/sources/import` |
+| GET | `/api/stats` |
+| GET/PUT | `/api/style-bible` |
+| POST | `/api/style-bible/upload-lut` |
+| GET | `/api/tasks` |
+| GET/POST | `/api/taste` |
+| GET | `/api/taxonomy` |
+| POST | `/api/taxonomy/dimensions` |
+| POST | `/api/taxonomy/values` |
+| GET | `/api/tones` |
+| GET | `/api/video/tasks/{id}` |
+| GET | `/api/videos` |
+| GET | `/api/voice-presets` |
+| GET | `/api/voice/local-engines` |
+| POST | `/api/voice/local-engines/{engineId}/install` |
+| GET | `/api/voice/local-engines/{engineId}/job` |
+| GET/POST | `/api/voice/local-engines/{engineId}/probe` |
+| GET | `/api/voices` |
+| GET/POST/PUT/PATCH | `/api/voices/{id}` |
+| GET | `/api/voices/{id}/ref` |
+| GET | `/api/wardrobe/scenes` |
+| GET | `/api/workbench` |
+<!-- ROUTES:END -->
 
 ## 提示词
 
@@ -929,9 +1096,15 @@ GET /api/episodes/{id}/assets
 - 画风快照与当前剧集画风不一致时直接报 `style_asset_mismatch`。
 - 镜头提示词会附加“镜头资产快照：…，只允许这些资产出现”，避免模型自行加人/加道具。
 
-## 配音（VOICE）已迁出
+## 配音（VOICE）
 
-2026-11-29 起，TTS / 声音卡 / 数字人声线迁到 `G:\harness\大肥鱼数字形象\voice`，漫剧工坊前端入口已关闭。旧接口 `GET /api/voices`、`POST /api/episodes/{id}/voice/*` 只为历史数据兼容保留，不再维护。新项目说明见 [大肥鱼数字形象](../../大肥鱼数字形象/README.md)。
+配音已接回漫剧流水线，入口在 06 视频卡的「配音 / VOICE ↗」。完整接口见上方自动
+索引：`POST /api/episodes/{id}/voice/{plan,pacing,lock,infer,cast,preset,design,fit,mode,performance,synthesize,stop,preview}`
+与 `GET /api/episodes/{id}/voice/{status,audio}`，以及 `GET|POST|PUT|PATCH|DELETE /api/voices*`。
+
+产品边界：整集配音固定走常规模式（一句一条 take）；`POST .../voice/preview` 的
+`{"lineId": "...", "split": true}` 才是单句分段精修。配音保证逐字可控与音色一致，
+不承诺口型同步，详见 [LIPSYNC.md](LIPSYNC.md)。
 
 ## 基调（TONE）
 
@@ -1748,5 +1921,4 @@ GET /shorts-media/{projectId}/{filename}
 | 504 | 上游超时 |
 
 API Key 永不通过任何接口返回。
-
 

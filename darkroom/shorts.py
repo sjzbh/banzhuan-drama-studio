@@ -23,7 +23,7 @@ from .config import Config
 from .cost import CostService
 from .errors import ProviderError
 from .looks import look_text
-from .providers import ArkClient, DeepSeekClient, ImageGenerationService, VideoTaskService
+from .providers import ArkClient, DeepSeekClient, ImageGenerationService, VideoTaskService, build_text_provider
 from .speech import line_seconds
 from .store import Library
 from .styles import (
@@ -796,9 +796,8 @@ class ShortVideoService:
     # 1. script
     # ------------------------------------------------------------------
     def _text_client(self, settings: dict[str, Any], model: str = "") -> tuple[Any, str, str]:
-        if str(settings.get("text_provider") or "deepseek") == "ark":
-            return ArkClient(self.config), model or str(settings["text_model"]), "ark"
-        return DeepSeekClient(self.config), model or str(settings["deepseek_model"]), "deepseek"
+        client, default_model, provider = build_text_provider(self.config, settings)
+        return client, model or default_model, provider
 
     def generate_script(self, project_id: str, model: str = "", force: bool = False) -> dict[str, Any]:
         with self.lock:
@@ -1486,6 +1485,15 @@ class ShortVideoService:
                 label="短视频镜头",
                 metadata={"seconds": int(shot["duration"])},
             )
+            jobs = getattr(self, "jobs", None)
+            task_id = str(result.get("id") or "")
+            if jobs is not None and task_id:
+                jobs.enqueue(
+                    "short_video",
+                    {"projectId": project_id, "taskId": task_id},
+                    idempotency_key=f"shorts:{project_id}:{task_id}",
+                    provider_task_id=task_id,
+                )
             return self._public(self._load(project_id))
 
     def poll(self, project_id: str) -> dict[str, Any]:

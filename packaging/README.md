@@ -26,7 +26,9 @@ python -m PyInstaller --noconfirm --distpath out --workpath work packaging\windo
 # 3) 补说明并打包
 Copy-Item packaging\windows\使用说明.txt out\板砖漫剧工坊\
 Copy-Item LICENSE out\板砖漫剧工坊\LICENSE.txt
-Compress-Archive -Path out\板砖漫剧工坊 -DestinationPath banzhuan-studio-0.2.0-Windows-x64.zip
+Copy-Item packaging\FFMPEG-NOTICE.txt out\板砖漫剧工坊\FFMPEG-NOTICE.txt
+Copy-Item packaging\FFMPEG-GPLv3.txt out\板砖漫剧工坊\FFMPEG-GPLv3.txt
+Compress-Archive -Path out\板砖漫剧工坊 -DestinationPath banzhuan-studio-0.3.0-Windows-x64.zip
 ```
 
 **macOS**（必须在 macOS 上，PyInstaller 不能交叉编译）：
@@ -37,7 +39,7 @@ python3 -m PyInstaller --noconfirm --distpath out --workpath work packaging/maco
 cp packaging/macos/使用说明.txt "out/板砖漫剧工坊-macOS/使用说明.txt"
 cp LICENSE "out/板砖漫剧工坊-macOS/LICENSE.txt"
 chmod +x "out/板砖漫剧工坊-macOS/BanzhuanStudio"
-ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" banzhuan-studio-0.2.0-macOS-arm64.zip
+ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" banzhuan-studio-0.3.0-macOS-arm64.zip
 ```
 
 **走 GitHub Actions**（推荐，两个平台一次出）：
@@ -48,6 +50,8 @@ ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" banzhuan
 
 - **没有代码签名**：Windows 首次运行会有 SmartScreen「未知发布者」，macOS 会被 Gatekeeper 拦一次（右键→打开，或 `xattr -dr com.apple.quarantine`）。说明文件里都写了。
 - **ffmpeg 是 GPL 构建**（BtbN），只放在 Windows 包里；README/使用说明里注明了来源。
+- 发布包必须带上 `FFMPEG-NOTICE.txt` 与 `FFMPEG-GPLv3.txt`；CI 还会把
+  `ffmpeg -version` 写进包里的 `ffmpeg-version.txt`，便于核对对应源码版本。
 - **数据目录**：Windows 便携版在 exe 旁边的 `vault\`；macOS 在程序旁边的 `vault/`。
 
 ## 为什么没有 Android

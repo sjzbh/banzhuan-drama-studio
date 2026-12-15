@@ -129,7 +129,7 @@ def main() -> int:
     if not backup.exists():
         print("备份失败，中止")
         return 2
-    sys.path.insert(0, r"G:\harness\prompt-darkroom")
+    sys.path.insert(0, r"<workspace>\prompt-darkroom")
     from darkroom.utils import atomic_write_json
 
     atomic_write_json(EP, data)

@@ -82,23 +82,26 @@ KIND_WORDS = {
     "prop": "prop study",
 }
 
-# 本机上可能存在的 kohya / sd-scripts 安装位置
+# 本机可能存在的 kohya / sd-scripts 安装位置（用户目录 + 环境变量，不写死盘符）
 TRAINER_CANDIDATES = [
-    Path(r"G:\kohya_ss"),
-    Path(r"D:\kohya_ss"),
-    Path(r"G:\sd-scripts"),
-    Path(r"D:\sd-scripts"),
     Path.home() / "kohya_ss",
     Path.home() / "sd-scripts",
-    Path(r"G:\harness\sd-scripts"),
+] + [
+    Path(value)
+    for value in (
+        os.environ.get("KOHYA_SS_DIR"),
+        os.environ.get("SD_SCRIPTS_DIR"),
+    )
+    if value
 ]
 
 TRAIN_SCRIPT_NAMES = ("sdxl_train_network.py", "train_network.py", "sd3_train_network.py")
 
 # 本机 ComfyUI 的 loras 目录（拷进去才能在 ComfyUI 里选到）
 COMFY_LORA_CANDIDATES = [
-    Path(r"G:\ComfyUI\ComfyUI\models\loras"),
-    Path(r"G:\comfyui\ComfyUI\models\loras"),
+    Path(value)
+    for value in (os.environ.get("COMFYUI_LORAS_DIR"),)
+    if value
 ]
 
 
@@ -660,7 +663,7 @@ class LoraService:
         repeats: int,
         base_model: str,
     ) -> str:
-        model = base_model or _fwd(Path(r"G:\ComfyUI\ComfyUI\models\checkpoints\sd_xl_base_1.0.safetensors"))
+        model = base_model or str(self.config.load_settings().get("lora_base_model") or "")
         return "\n".join(
             [
                 "# kohya_ss / sd-scripts 训练配置（SDXL LoRA）",
