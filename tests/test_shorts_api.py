@@ -235,6 +235,24 @@ class ShortVideoApiTest(unittest.TestCase):
         cls.server.server_close()
         cls.tmp.cleanup()
 
+    def _approve_shot(self, project_id: str, shot_id: str) -> None:
+        review = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/{shot_id}/review",
+            json={},
+            timeout=60,
+        )
+        self.assertTrue(review.ok, review.text)
+        approved = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/{shot_id}/review/approve",
+            json={},
+            timeout=10,
+        )
+        self.assertTrue(approved.ok, approved.text)
+        shot = next(
+            item for item in approved.json()["project"]["shots"] if item["id"] == shot_id
+        )
+        self.assertEqual(shot["reviewStatus"], "approved")
+
     def test_short_video_flow(self) -> None:
         page = requests.get(f"{self.base}/shorts", timeout=10)
         self.assertTrue(page.ok)
@@ -306,6 +324,7 @@ class ShortVideoApiTest(unittest.TestCase):
             )
             self.assertTrue(image.ok, image.text)
             self.assertTrue(image.json()["project"]["shots"][int(shot_id[1:]) - 1]["imageId"])
+            self._approve_shot(project_id, shot_id)
             video = requests.post(
                 f"{self.base}/api/shorts/{project_id}/shots/{shot_id}/video", json={}, timeout=60
             )
@@ -420,6 +439,7 @@ class ShortVideoApiTest(unittest.TestCase):
         self.assertTrue(selected.ok, selected.text)
         self.assertEqual(selected.json()["project"]["shots"][0]["imageId"], other["imageId"])
 
+        self._approve_shot(project_id, "s01")
         created_video = requests.post(
             f"{self.base}/api/shorts/{project_id}/shots/s01/video", json={}, timeout=30
         )
