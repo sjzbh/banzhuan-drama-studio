@@ -1796,3 +1796,363 @@
     aspect-ratio: 9 / 16;
   }
 }
+
+/* --------------------------------------------------------------------------
+   preflight / candidates / takes / audio  (port from the drama pipeline)
+   -------------------------------------------------------------------------- */
+.shorts-work-meta .is-warn,
+.shorts-hint.is-warn {
+  color: var(--danger);
+}
+
+.shorts-check-inline {
+  margin: 9px 0 0;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.6;
+  letter-spacing: 0.01em;
+  color: var(--gold);
+}
+
+.shorts-check-inline.is-error {
+  color: var(--danger);
+}
+
+.shorts-check-banner-wrap {
+  margin-top: 10px;
+}
+
+.shorts-check-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: rgba(24, 21, 17, 0.5);
+}
+
+.shorts-check-banner p {
+  flex: 1;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.shorts-check-banner.is-error {
+  border-color: rgba(207, 91, 71, 0.45);
+}
+
+.shorts-check-banner.is-warn {
+  border-color: rgba(181, 141, 91, 0.45);
+}
+
+.shorts-check-banner.is-ok {
+  border-color: rgba(143, 174, 125, 0.4);
+}
+
+.shorts-check-pill {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.shorts-check-pill.is-error {
+  color: var(--danger);
+  border-color: rgba(207, 91, 71, 0.5);
+  background: rgba(207, 91, 71, 0.1);
+}
+
+.shorts-check-pill.is-warn {
+  color: var(--gold);
+  border-color: rgba(181, 141, 91, 0.45);
+}
+
+.shorts-check-pill.is-ok {
+  color: #9fbf8c;
+  border-color: rgba(143, 174, 125, 0.45);
+}
+
+.shorts-shot-issue {
+  font-family: var(--mono);
+  font-size: 9px;
+  padding: 2px 5px;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.shorts-shot-issue.is-error {
+  color: var(--danger);
+  border-color: rgba(207, 91, 71, 0.5);
+  background: rgba(207, 91, 71, 0.12);
+}
+
+.shorts-shot-issue.is-warn {
+  color: var(--gold);
+  border-color: rgba(181, 141, 91, 0.45);
+}
+
+.shorts-shot-budget {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted-dim);
+  white-space: nowrap;
+}
+
+.shorts-shot-budget.is-warn {
+  color: var(--danger);
+}
+
+.shorts-frame-candidates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -2px 0 2px;
+}
+
+.shorts-frame-candidate {
+  position: relative;
+  width: 54px;
+  height: 72px;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: #0a0907;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.shorts-frame-candidate img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.82;
+}
+
+.shorts-frame-candidate:hover img {
+  opacity: 1;
+}
+
+.shorts-frame-candidate.is-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.shorts-frame-candidate span {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  padding: 0 3px;
+  font-family: var(--mono);
+  font-size: 8px;
+  color: var(--paper-bright);
+  background: rgba(0, 0, 0, 0.66);
+}
+
+.shorts-takes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted);
+}
+
+.shorts-takes-label {
+  letter-spacing: 0.12em;
+  color: var(--muted-dim);
+}
+
+.shorts-take {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 5px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.shorts-take.is-trashed {
+  opacity: 0.48;
+}
+
+.shorts-take b {
+  font-weight: 400;
+  color: var(--paper-dim);
+}
+
+.shorts-take a,
+.shorts-take button {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: var(--gold);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.shorts-take a:hover,
+.shorts-take button:hover {
+  color: var(--accent-bright);
+}
+
+.shorts-check-card .shorts-actions {
+  margin-top: 8px;
+}
+
+.shorts-check-empty {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.shorts-checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shorts-checklist li {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 6px 7px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.16);
+}
+
+.shorts-checklist li > span {
+  font-family: var(--mono);
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  padding-top: 2px;
+  color: var(--muted);
+}
+
+.shorts-checklist li > p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--paper-dim);
+}
+
+.shorts-checklist li > em {
+  font-family: var(--mono);
+  font-style: normal;
+  font-size: 8px;
+  color: var(--muted-dim);
+}
+
+.shorts-checklist li.is-error {
+  border-color: rgba(207, 91, 71, 0.42);
+}
+
+.shorts-checklist li.is-error > span {
+  color: var(--danger);
+}
+
+.shorts-checklist li.is-warning > span {
+  color: var(--gold);
+}
+
+.shorts-checklist li.is-info {
+  opacity: 0.86;
+}
+
+.shorts-check-group + .shorts-check-group {
+  margin-top: 12px;
+}
+
+.shorts-check-group h4 {
+  margin: 0 0 6px;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+.shorts-check-group.is-error h4 {
+  color: var(--danger);
+}
+
+.shorts-check-modal .shorts-check-banner {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+
+.shorts-audio-card .shorts-checkline {
+  margin-top: 6px;
+}
+
+.shorts-audio-card input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.shorts-final-audio {
+  margin-top: 12px;
+}
+
+/* 首帧审查（短视频） */
+.shorts-review-badge {
+  font-family: var(--mono);
+  font-size: 9px;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  color: var(--muted-dim);
+  white-space: nowrap;
+}
+.shorts-review-badge.is-pass,
+.shorts-review-badge.is-approved {
+  color: #a9c6b2;
+  border-color: rgba(126, 165, 139, 0.45);
+}
+.shorts-review-badge.is-pending,
+.shorts-review-badge.is-reviewing {
+  color: var(--gold);
+  border-color: rgba(181, 141, 91, 0.45);
+}
+.shorts-review-badge.is-warn {
+  color: var(--gold);
+  border-color: rgba(181, 141, 91, 0.45);
+}
+.shorts-review-badge.is-fail {
+  color: var(--danger);
+  border-color: rgba(207, 91, 71, 0.5);
+  background: rgba(207, 91, 71, 0.1);
+}
+.shorts-review-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.shorts-review-issues p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--paper-dim);
+  border-left: 2px solid var(--line);
+  padding-left: 7px;
+}
+.shorts-review-issues p.is-error {
+  color: #e09b8a;
+  border-left-color: var(--danger);
+}
+.shorts-review-issues p.is-warning {
+  color: var(--gold);
+  border-left-color: rgba(181, 141, 91, 0.55);
+}

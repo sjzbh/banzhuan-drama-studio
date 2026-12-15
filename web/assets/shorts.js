@@ -31,6 +31,10 @@ const state = {
   tab: "script",
   publishStatus: null,
   package: null,
+  costs: null,
+  music: [],
+  preflight: null,
+  preflightLoading: "",
   busy: false,
   dirty: false,
   editVersion: 0,
@@ -44,6 +48,7 @@ const state = {
 };
 
 const PENDING_STATUS = new Set(["queued", "running"]);
+const STAGE_BY_TAB = { script: "script", shots: "generation", final: "delivery", publish: "delivery" };
 
 /* --------------------------------------------------------------------------
    small helpers
@@ -157,12 +162,14 @@ function projectById(id) {
 async function boot() {
   bindEvents();
   try {
-    const [meta, list] = await Promise.all([
+    const [meta, list, music] = await Promise.all([
       api("/api/shorts/meta"),
       api("/api/shorts"),
+      api("/api/shorts/music").catch(() => ({ items: [] })),
     ]);
     state.meta = meta;
     state.projects = Array.isArray(list.items) ? list.items : [];
+    state.music = Array.isArray(music.items) ? music.items : [];
     fillNewForm();
     renderProjectList();
     renderChannelChip();
@@ -273,6 +280,8 @@ function showEmpty() {
   clearTimeout(state.pollTimer);
   state.pollTimer = null;
   state.project = null;
+  state.costs = null;
+  invalidatePreflight();
   if (location.search.includes("id=")) {
     history.replaceState(null, "", location.pathname);
   }
@@ -293,6 +302,8 @@ async function openProject(id, options = {}) {
     const data = await api(`/api/shorts/${encodeURIComponent(id)}`);
     state.project = data.project;
     state.package = null;
+    state.costs = null;
+    invalidatePreflight();
     state.dirty = false;
     state.tab = pickTab(state.project);
     const empty = $("#empty-state");
@@ -301,6 +312,7 @@ async function openProject(id, options = {}) {
     if (body) body.hidden = false;
     renderWork();
     renderProjectList();
+    refreshCosts(true);
     const url = new URL(location.href);
     url.searchParams.set("id", state.project.id);
     history.replaceState(null, "", `${url.pathname}${url.search}`);
@@ -330,6 +342,10 @@ function renderWork() {
   const pending = shots.some((shot) => PENDING_STATUS.has(shot.status));
   const statusLabel = projectStatusLabel(project.status);
   const statusTone = pending ? "is-live" : project.finalUrl ? "is-ok" : "";
+  const budget = project.budget || {};
+  const targetSeconds = Number(budget.targetSeconds || project.targetDuration || 0);
+  const speechSeconds = Number(budget.speechSeconds || 0);
+  const costCount = state.costs ? Number(state.costs.events || 0) : 0;
   const steps = [
     ["script", "01", "选题与脚本"],
     ["shots", "02", `分镜与生成${shots.length ? ` · ${shots.length}` : ""}`],
@@ -340,12 +356,14 @@ function renderWork() {
     <header class="shorts-work-head">
       <div class="shorts-work-title">
         <p class="eyebrow">${escapeHtml(project.kindLabel || "")} <span class="eyebrow-slash">/</span> ${escapeHtml(project.ratioLabel || "")} <span class="eyebrow-slash">/</span> 目标 ${project.targetDuration || 0}s</p>
-        <input class="shorts-title-input" id="project-title" data-project-field="title" maxlength="60" value="${escapeAttr(project.title || "")}" placeholder="给这条短片一个名字">
+        <input class="shorts-title-input" id="project-title" data-project-field="title" maxlength="80" value="${escapeAttr(project.title || "")}" placeholder="给这条短片一个名字">
         <div class="shorts-work-meta">
           <span>${escapeHtml(project.styleLabel || "")}</span>
           <span>${escapeHtml((project.platformLabels || []).join(" · "))}</span>
-          <span>${shots.length} 镜 / 计划 ${planned}s</span>
+          <span>${shots.length} 镜 / 计划 ${planned}s${targetSeconds ? ` / 目标 ${targetSeconds}s` : ""}</span>
+          <span>旁白 ${speechSeconds.toFixed(1)}s${budget.overBudget ? ' <b class="is-warn">超预算</b>' : ""}</span>
           <span>已出视频 <b>${doneVideos}/${shots.length || 0}</b></span>
+          <span>调用 <b>${costCount}</b> 次</span>
           <span>更新 ${fmtTime(project.updated)}</span>
         </div>
       </div>
@@ -362,6 +380,7 @@ function renderWork() {
       ${renderTabContent()}
     </section>
   `;
+  schedulePreflight();
 }
 
 function renderTabContent() {
@@ -369,6 +388,121 @@ function renderTabContent() {
   if (state.tab === "final") return renderFinalPanel();
   if (state.tab === "publish") return renderPublishPanel();
   return renderScriptPanel();
+}
+
+/* --------------------------------------------------------------------------
+   preflight / cost
+   -------------------------------------------------------------------------- */
+function stageForTab(tab) {
+  return STAGE_BY_TAB[tab] || "script";
+}
+
+function currentPreflight(stage) {
+  const report = state.preflight;
+  if (!report || !state.project) return null;
+  if (String(report.projectId || "") !== String(state.project.id)) return null;
+  if (String(report.stage || "") !== String(stage)) return null;
+  return report;
+}
+
+function preflightCounts(report) {
+  if (!report) return { errors: 0, warnings: 0, infos: 0 };
+  const counts = report.counts || {};
+  return {
+    errors: Number(counts.errors || 0),
+    warnings: Number(counts.warnings || 0),
+    infos: Number(counts.infos || 0),
+  };
+}
+
+function preflightPill(report) {
+  if (!report) return '<span class="shorts-check-pill">待体检</span>';
+  const counts = preflightCounts(report);
+  if (counts.errors) return `<span class="shorts-check-pill is-error">${counts.errors} 个阻断</span>`;
+  if (counts.warnings) return `<span class="shorts-check-pill is-warn">${counts.warnings} 个提醒</span>`;
+  return '<span class="shorts-check-pill is-ok">体检通过</span>';
+}
+
+function schedulePreflight() {
+  if (!state.project || state.busy) return;
+  const stage = stageForTab(state.tab);
+  if (!stage) return;
+  const key = `${state.project.id}:${stage}`;
+  if (state.preflightLoading === key || currentPreflight(stage)) return;
+  setTimeout(() => loadPreflight(stage, true), 60);
+}
+
+async function loadPreflight(stage, silent = true) {
+  if (!state.project) return null;
+  const projectId = state.project.id;
+  const key = `${projectId}:${stage}`;
+  if (state.preflightLoading === key) return null;
+  if (currentPreflight(stage)) return state.preflight;
+  state.preflightLoading = key;
+  try {
+    const data = await api(`/api/shorts/${encodeURIComponent(projectId)}/check`, {
+      method: "POST",
+      body: { stage },
+    });
+    if (!state.project || state.project.id !== projectId) return null;
+    state.preflight = { ...data, projectId };
+    if (stageForTab(state.tab) === stage) renderWork();
+    return state.preflight;
+  } catch (error) {
+    if (!silent) toast(`体检失败：${error.message}`, "error");
+    return null;
+  } finally {
+    state.preflightLoading = "";
+  }
+}
+
+function invalidatePreflight() {
+  state.preflight = null;
+  state.preflightLoading = "";
+}
+
+async function refreshCosts(render = false) {
+  if (!state.project) return null;
+  const projectId = state.project.id;
+  try {
+    const data = await api(`/api/shorts/${encodeURIComponent(projectId)}/costs`);
+    if (!state.project || state.project.id !== projectId) return null;
+    state.costs = data;
+    if (render && (state.tab === "final" || state.tab === "script")) renderWork();
+    return data;
+  } catch (error) {
+    return null;
+  }
+}
+
+function checkIssues(report, shotId = "") {
+  const issues = (report && report.issues) || [];
+  if (!shotId) return issues;
+  return issues.filter((item) => String(item.shotId || "") === String(shotId));
+}
+
+function renderIssueList(issues, emptyText = "没有发现问题。") {
+  if (!issues.length) return `<p class="shorts-check-empty">${escapeHtml(emptyText)}</p>`;
+  return `<ul class="shorts-checklist">${issues
+    .map((item) => {
+      const level = ["error", "warning", "info"].includes(item.level) ? item.level : "info";
+      const label = level === "error" ? "阻断" : level === "warning" ? "提醒" : "说明";
+      return `<li class="is-${level}"><span>${label}</span><p>${escapeHtml(item.message || "")}</p>${item.shotId ? `<em>${escapeHtml(String(item.shotId).toUpperCase())}</em>` : ""}</li>`;
+    })
+    .join("")}</ul>`;
+}
+
+function renderCheckBanner(stage) {
+  const report = currentPreflight(stage);
+  const counts = preflightCounts(report);
+  if (!report) {
+    return `<div class="shorts-check-banner"><span>${preflightPill(null)}</span><p>正在按${stage === "delivery" ? "交付" : "脚本"}标准体检…</p><button class="button button-ghost" type="button" data-action="open-check">查看</button></div>`;
+  }
+  return `<div class="shorts-check-banner${counts.errors ? " is-error" : counts.warnings ? " is-warn" : " is-ok"}">
+    <span>${preflightPill(report)}</span>
+    <p>${counts.errors ? "有阻断项，生成/发布前先处理。" : counts.warnings ? "可以通过，但有值得看一眼的提醒。" : "这一阶段的检查都过了。"}</p>
+    <button class="button button-ghost" type="button" data-action="open-check">看体检单</button>
+  </div>`;
 }
 
 /* --------------------------------------------------------------------------
@@ -384,13 +518,22 @@ function renderScriptPanel() {
   const hasAssets = shots.some((shot) => shot.imageId || shot.videoId);
   const rhythm = shots.length
     ? shots
-        .map(
-          (shot) => `<div class="shorts-rhythm-row">
+        .map((shot) => {
+          const duration = Number(shot.duration || 5);
+          const speech = Number(shot.speechSeconds || 0);
+          const floor = Number(shot.floorSeconds || 0);
+          const fits = shot.durationFits !== false;
+          const note = fits
+            ? speech
+              ? `旁白 ${speech.toFixed(1)}s`
+              : "无旁白"
+            : `需要 ${floor}s`;
+          return `<div class="shorts-rhythm-row">
             <b>${escapeHtml(shot.id.toUpperCase())}</b>
-            <span>${shot.duration || 5}s</span>
+            <span class="${fits ? "" : "is-warn"}">${duration}s · ${note}</span>
             <p>${escapeHtml(shot.onScreenText || shot.narration || shot.imagePrompt || "—")}</p>
-          </div>`,
-        )
+          </div>`;
+        })
         .join("")
     : '<p class="shorts-hint">生成脚本后，这里会出现镜头节奏。</p>';
   return `<div class="shorts-script-grid">
@@ -442,7 +585,7 @@ function renderScriptPanel() {
         </label>
         <label class="shorts-field">
           <span>CAPTION / 发布文案</span>
-          <textarea rows="3" maxlength="600" data-project-field="caption" placeholder="发布时用的文案，口语一点。">${escapeHtml(project.caption || "")}</textarea>
+          <textarea rows="3" maxlength="1000" data-project-field="caption" placeholder="发布时用的文案，口语一点。">${escapeHtml(project.caption || "")}</textarea>
         </label>
         <label class="shorts-field">
           <span>HASHTAGS / 标签 <b>逗号分隔</b></span>
@@ -468,8 +611,13 @@ function renderScriptPanel() {
       <div class="shorts-stat-grid">
         <div class="shorts-stat"><span>SHOTS</span><b>${shots.length}</b></div>
         <div class="shorts-stat"><span>PLANNED</span><b>${project.stats ? project.stats.plannedSeconds : 0}s</b></div>
+        <div class="shorts-stat"><span>SPEECH</span><b>${Number(project.budget?.speechSeconds || 0).toFixed(1)}s</b></div>
         <div class="shorts-stat"><span>FRAMES</span><b>${project.stats ? project.stats.images : 0}</b></div>
         <div class="shorts-stat"><span>VIDEOS</span><b>${project.stats ? project.stats.videos : 0}</b></div>
+      </div>
+      ${project.budget?.overBudget ? `<p class="shorts-check-inline is-error">按台词/运镜的下限算，全片至少需要 ${project.budget.floorSeconds}s，超过目标 ${project.budget.targetSeconds}s；删句或减镜头。</p>` : ""}
+      ${project.budget?.underBudget ? `<p class="shorts-check-inline">计划 ${project.budget.plannedSeconds}s，比目标 ${project.budget.targetSeconds}s 少；加镜头比把每镜拖长更好。</p>` : ""}
+      <div class="shorts-check-banner-wrap">${renderCheckBanner("script")}</div>
       </div>
       ${shots.length ? '<div class="shorts-actions"><button class="button button-outline" type="button" data-action="tab" data-tab="shots">去做分镜 →</button></div>' : ""}
     </div>
@@ -555,6 +703,7 @@ function renderShotsPanel() {
   }
   const wide = project.ratio === "16:9";
   const cast = project.cast || [];
+  const report = currentPreflight("generation");
   const cards = shots
     .map((shot) => {
       const castChecks = cast.length
@@ -566,7 +715,54 @@ function renderShotsPanel() {
           ? `<img src="${escapeAttr(shot.thumbUrl)}" alt="${escapeAttr(shot.id)} 首帧" loading="lazy">`
           : `<div class="shorts-placeholder"><b>${escapeHtml(shot.id.toUpperCase())}</b><span>NO FRAME</span></div>`;
       const badge = `<span class="shorts-shot-badge ${statusClass(shot.status)}">${escapeHtml(shotStatusLabel(shot.status))}</span>`;
+      const reviewStatus = String(shot.reviewStatus || "");
+      const reviewLabels = { pending: "待审图", pass: "审查通过", warn: "审查提醒", fail: "审查不通过", approved: "已人工通过" };
+      const reviewLabel = reviewLabels[reviewStatus] || (shot.imageId ? "未审图" : "");
+      const reviewBadge = shot.imageId
+        ? `<span class="shorts-review-badge is-${escapeAttr(reviewStatus || "none")}">${escapeHtml(reviewLabel)}</span>`
+        : "";
+      const canVideo = Boolean(shot.imageId) && (!reviewStatus || reviewStatus === "approved");
+      const reviewIssues = Array.isArray(shot.reviewIssues) ? shot.reviewIssues : [];
+      const reviewIssueList = reviewIssues.length
+        ? `<div class="shorts-review-issues">${reviewIssues
+            .slice(0, 4)
+            .map((item) => `<p class="is-${escapeAttr(item.level || "warning")}">${escapeHtml(item.message || "")}</p>`)
+            .join("")}</div>`
+        : "";
+      const reviewSummary = shot.reviewSummary
+        ? `<p class="shorts-hint">审图：${escapeHtml(shot.reviewSummary)}</p>`
+        : "";
       const videoActionLabel = shot.videoId ? "重生成视频 ↻" : "生成视频 →";
+      const shotIssues = checkIssues(report, shot.id);
+      const hasError = shotIssues.some((item) => item.level === "error");
+      const issueBadge = shotIssues.length
+        ? `<span class="shorts-shot-issue ${hasError ? "is-error" : "is-warn"}" title="${escapeAttr(shotIssues.map((item) => item.message).join("\n"))}">! ${shotIssues.length}</span>`
+        : "";
+      const candidates = shot.imageCandidates || [];
+      const candidateRow = candidates.length > 1
+        ? `<div class="shorts-frame-candidates">${candidates
+            .map(
+              (entry) => `<button class="shorts-frame-candidate${entry.selected ? " is-selected" : ""}" type="button" data-action="select-shot-image" data-shot="${escapeAttr(shot.id)}" data-image="${escapeAttr(entry.imageId)}" title="${escapeAttr(entry.scoreNote || "")}">
+                <img src="${escapeAttr(entry.thumbUrl)}" alt="${escapeAttr(shot.id)} 候选" loading="lazy">
+                <span>${Number(entry.score || 0).toFixed(2)}</span>
+              </button>`,
+            )
+            .join("")}</div>`
+        : "";
+      const takes = (shot.takes || []).filter((take) => take && take.id);
+      const takeRow = takes.length
+        ? `<div class="shorts-takes"><span class="shorts-takes-label">TAKE</span>${takes
+            .map(
+              (take) => `<span class="shorts-take${take.trashed ? " is-trashed" : ""}">
+                <b>${escapeHtml(take.id)}</b>
+                ${take.videoUrl ? `<a href="${escapeAttr(take.videoUrl)}" target="_blank" rel="noopener">看</a>` : ""}
+                ${take.trashed
+                  ? `<button type="button" data-action="take-restore" data-shot="${escapeAttr(shot.id)}" data-take="${escapeAttr(take.id)}">还原</button>`
+                  : `<button type="button" data-action="take-primary" data-shot="${escapeAttr(shot.id)}" data-take="${escapeAttr(take.id)}">设为主片</button><button type="button" data-action="take-trash" data-shot="${escapeAttr(shot.id)}" data-take="${escapeAttr(take.id)}">回收</button>`}
+              </span>`,
+            )
+            .join("")}</div>`
+        : "";
       return `<article class="shorts-shot${wide ? " is-wide" : ""}${PENDING_STATUS.has(shot.status) ? " is-running" : ""}" data-shot-card="${escapeAttr(shot.id)}">
         <div class="shorts-shot-media">${media}${badge}</div>
         <div class="shorts-shot-main">
@@ -576,6 +772,9 @@ function renderShotsPanel() {
             <select class="shorts-duration" data-shot="${escapeAttr(shot.id)}" data-shot-field="duration" aria-label="${escapeAttr(shot.id)} 时长">
               ${[4, 5, 6, 7, 8, 9, 10, 11, 12].map((value) => `<option value="${value}"${Number(shot.duration) === value ? " selected" : ""}>${value}s</option>`).join("")}
             </select>
+            <span class="shorts-shot-budget${shot.durationFits === false ? " is-warn" : ""}">${escapeHtml(shot.durationNote || "")}</span>
+            ${issueBadge}
+            ${reviewBadge}
           </div>
           <div class="shorts-shot-fields">
             <label class="shorts-field">
@@ -591,6 +790,7 @@ function renderShotsPanel() {
               ${castChecks}
             </div>
           </div>
+          ${candidateRow}
           <details${!shot.imageId ? " open" : ""}>
             <summary>画面提示词 / IMAGE PROMPT</summary>
             <label class="shorts-field">
@@ -604,26 +804,39 @@ function renderShotsPanel() {
             </label>
           </details>
           <div class="shorts-shot-actions">
-            <button class="button button-ghost" type="button" data-action="generate-image" data-shot="${escapeAttr(shot.id)}">${shot.imageId ? "重出首帧 ↻" : "生成首帧"} <span class="shorts-cost-note">¥</span></button>
-            <button class="button button-accent" type="button" data-action="generate-video" data-shot="${escapeAttr(shot.id)}"${shot.imageId ? "" : " disabled"}>${videoActionLabel} <span class="shorts-cost-note">¥</span></button>
+            <button class="button button-ghost" type="button" data-action="image-options" data-shot="${escapeAttr(shot.id)}">${shot.imageId ? "重出首帧 ↻" : "生成首帧"} <span class="shorts-cost-note">¥</span></button>
+            ${shot.imageId ? `<button class="button button-ghost" type="button" data-action="review-image" data-shot="${escapeAttr(shot.id)}">${reviewStatus === "pass" || reviewStatus === "warn" ? "重新审图" : "审图"}</button>` : ""}
+            ${shot.imageId && (reviewStatus === "pass" || reviewStatus === "warn") ? `<button class="button button-primary" type="button" data-action="approve-review" data-shot="${escapeAttr(shot.id)}">通过</button>` : ""}
+            <button class="button button-accent" type="button" data-action="generate-video" data-shot="${escapeAttr(shot.id)}"${canVideo ? "" : " disabled"} title="${canVideo ? "" : "先审图并人工通过，才能生成视频"}">${videoActionLabel} <span class="shorts-cost-note">¥</span></button>
             ${shot.videoUrl ? `<a class="shorts-mini-link" href="${escapeAttr(shot.videoUrl)}" target="_blank" rel="noopener">看片段 ↗</a>` : ""}
             ${shot.thumbUrl ? `<a class="shorts-mini-link" href="${escapeAttr(shot.imageUrl)}" target="_blank" rel="noopener">看首帧 ↗</a>` : ""}
             <span class="spacer"></span>
             ${shot.taskId ? `<span class="shorts-hint">TASK ${escapeHtml(shot.taskId)}</span>` : ""}
           </div>
+          ${reviewIssueList}
+          ${reviewSummary}
+          ${takeRow}
           ${shot.error ? `<p class="shorts-shot-error">${escapeHtml(shot.error)}</p>` : ""}
         </div>
       </article>`;
     })
     .join("");
   const pendingCount = shots.filter((shot) => PENDING_STATUS.has(shot.status)).length;
+  const counts = preflightCounts(report);
+  const checkLabel = counts.errors
+    ? `体检 · ${counts.errors} 阻断`
+    : counts.warnings
+      ? `体检 · ${counts.warnings} 提醒`
+      : "体检 · ✓";
   return `<div class="shorts-shot-toolbar">
     <button class="button button-outline" type="button" data-action="gen-all-images">未出首帧的全部生成</button>
     <button class="button button-outline" type="button" data-action="gen-all-videos">未出视频的全部生成</button>
     <button class="button button-ghost" type="button" data-action="poll-now">刷新状态 ↻</button>
+    <button class="button button-ghost" type="button" data-action="open-check">${checkLabel}</button>
     <button class="button button-accent" type="button" data-action="compose">合成短片 →</button>
     <span class="shorts-batch-status" id="batch-status">${pendingCount ? `${pendingCount} 镜正在生成` : "每一镜都可以单独重做"}</span>
   </div>
+  ${renderCheckBanner("generation")}
   <div class="shorts-shot-list">${cards}</div>
   <p class="shorts-hint" style="margin-top:12px">Seedream 每张首帧、Seedance 每秒视频都会产生真实费用。先试 2–3 镜，确认风格再批量。</p>`;
 }
@@ -646,6 +859,7 @@ function renderFinalPanel() {
         <button class="button button-outline" type="button" data-action="tab" data-tab="shots">去检查分镜</button>
       </div>
       ${project.subtitleError ? `<p class="shorts-error-box" style="margin-top:12px">上次字幕烧录：${escapeHtml(project.subtitleError)}</p>` : ""}
+      <div class="shorts-final-audio">${renderAudioCard(project)}</div>
     </div>`;
   }
   const files = [
@@ -669,12 +883,13 @@ function renderFinalPanel() {
     </div>
     <div class="shorts-final-side">
       <div class="shorts-card">
-        <div class="shorts-card-head"><div><h3>成片信息</h3><p>${project.subtitled ? "字幕已烧进画面" : "成片没有烧字幕"}${project.finalHasAudio ? " · 带音频" : " · 无音轨"}</p></div></div>
+        <div class="shorts-card-head"><div><h3>成片信息</h3><p>${project.subtitled ? "字幕已烧进画面" : "成片没有烧字幕"}${project.finalHasAudio ? " · 带音频" : " · 无音轨"}${project.musicApplied ? " · 已混 BGM" : ""}</p></div></div>
         <div class="shorts-stat-grid" style="margin-top:0">
           <div class="shorts-stat"><span>DURATION</span><b>${Number(project.finalDuration || 0).toFixed(1)}s</b></div>
           <div class="shorts-stat"><span>SHOTS</span><b>${stats.shots || 0}</b></div>
           <div class="shorts-stat"><span>RATIO</span><b>${escapeHtml(project.ratio)}</b></div>
-          <div class="shorts-stat"><span>COST</span><b>已产生</b></div>
+          <div class="shorts-stat"><span>CALLS</span><b>${state.costs ? Number(state.costs.events || 0) : "—"}</b></div>
+          <div class="shorts-stat"><span>VIDEO</span><b>${state.costs ? `${Number(state.costs.videoSeconds || 0).toFixed(0)}s` : "—"}</b></div>
         </div>
         ${project.subtitleError ? `<p class="shorts-error-box" style="margin-top:12px">字幕没有烧进去：${escapeHtml(project.subtitleError)}</p>` : ""}
         <div class="shorts-actions">
@@ -682,8 +897,61 @@ function renderFinalPanel() {
           <button class="button button-ghost" type="button" data-action="compose">重新合成 ↻</button>
         </div>
       </div>
+      ${renderDeliveryCard("delivery")}
+      ${renderAudioCard(project)}
       <div class="shorts-file-list">${files}</div>
       ${project.packageReady ? `<div class="shorts-package-box"><b>发布包已生成</b><br>${escapeHtml(project.packagePath)}</div>` : '<p class="shorts-hint">发布前先生成发布包：视频、封面、标题、文案、标签会放进同一个文件夹。</p>'}
+    </div>
+  </div>`;
+}
+
+function renderAudioCard(project) {
+  const audio = project.audio || {};
+  const music = state.music || [];
+  const current = String(audio.musicFile || "");
+  const gain = Number(audio.musicGainDb == null ? -18 : audio.musicGainDb);
+  const known = music.some((item) => String(item.file) === current);
+  const options = [
+    '<option value="">不用 BGM</option>',
+    ...music.map(
+      (item) => `<option value="${escapeAttr(item.file)}"${String(item.file) === current ? " selected" : ""}>${escapeHtml(item.name)}</option>`,
+    ),
+    current && !known ? `<option value="${escapeAttr(current)}" selected>${escapeHtml(current)}（文件缺失）</option>` : "",
+  ].join("");
+  return `<div class="shorts-card shorts-audio-card">
+    <div class="shorts-card-head">
+      <div><h3>声音 / AUDIO</h3><p>${project.musicApplied ? "BGM 已混进成片；改完重新合成生效。" : "BGM 在合成时混入，对白会自动压低它。"}</p></div>
+      <span class="shorts-status-pill">${audio.loudness === false ? "不做响度归一" : "-16 LUFS"}</span>
+    </div>
+    <label class="shorts-field">
+      <span>BGM / 背景音乐 <b>vault/music/</b></span>
+      <select data-audio-field="musicFile">${options}</select>
+    </label>
+    ${music.length ? "" : '<p class="shorts-hint">把 mp3/wav 放进 vault/music/，刷新页面就能在这里选。</p>'}
+    <label class="shorts-field">
+      <span>BGM 音量 <b id="audio-gain-label">${gain.toFixed(0)} dB</b></span>
+      <input type="range" min="-40" max="0" step="1" value="${gain}" data-audio-field="musicGainDb">
+    </label>
+    <label class="shorts-checkline"><input type="checkbox" data-audio-field="musicDucking"${audio.musicDucking !== false ? " checked" : ""}> 对白压 BGM（sidechain ducking）</label>
+    <label class="shorts-checkline"><input type="checkbox" data-audio-field="loudness"${audio.loudness !== false ? " checked" : ""}> 响度标准化（-16 LUFS / -1.5 dBTP）</label>
+  </div>`;
+}
+
+function renderDeliveryCard(stage) {
+  const report = currentPreflight(stage);
+  const counts = preflightCounts(report);
+  const issues = report ? report.issues || [] : [];
+  const preview = issues.filter((item) => item.level !== "info").slice(0, 4);
+  return `<div class="shorts-card shorts-check-card">
+    <div class="shorts-card-head">
+      <div><h3>发布前体检</h3><p>成片、字幕、封面、标题、文案、标签、发布包。</p></div>
+      ${preflightPill(report)}
+    </div>
+    ${report ? renderIssueList(preview, "交付门都过了。") : '<p class="shorts-hint">正在按交付标准检查…</p>'}
+    ${report && issues.length > preview.length ? `<p class="shorts-hint">还有 ${issues.length - preview.length} 条说明/提醒，点下面看全部。</p>` : ""}
+    <div class="shorts-actions">
+      <button class="button button-ghost" type="button" data-action="open-check">${issues.length ? `看全部 ${issues.length} 条` : "重新体检"}</button>
+      ${counts.errors ? '<span class="shorts-hint is-warn">有阻断项，发布前先处理。</span>' : ""}
     </div>
   </div>`;
 }
@@ -708,7 +976,7 @@ function renderPublishPanel() {
   const douyinAccount = douyin.configured
     ? `<div class="shorts-account"><span class="shorts-account-dot is-ok"></span><div class="shorts-account-main"><b>开放平台已配置</b><span>OPEN ID …${escapeHtml(douyin.openId || "")}</span></div><div class="shorts-account-actions"><button class="button button-ghost" type="button" data-action="douyin-clear-token">清除</button></div></div>`
     : `<div class="shorts-account"><span class="shorts-account-dot"></span><div class="shorts-account-main"><b>个人号 · 发布包</b><span>官方 API 只对机构开放；最后一步在创作者中心完成</span></div></div>`;
-  return `<div class="shorts-publish-grid">
+  return `${renderCheckBanner("delivery")}<div class="shorts-publish-grid">
     <section class="shorts-platform">
       <div class="shorts-platform-head"><h3>B 站</h3><span class="shorts-status-pill ${bili.loggedIn ? "is-ok" : ""}">${bili.loggedIn ? "已登录" : "未登录"}</span></div>
       <p class="shorts-platform-sub">扫码登录后，本机会直接调用 B 站创作中心的投稿接口。上传期间保持这个页面开着。</p>
@@ -822,6 +1090,22 @@ function onFieldInput(event) {
     markDirty();
     return;
   }
+  if (target.dataset.audioField) {
+    const field = target.dataset.audioField;
+    if (!state.project.audio) state.project.audio = {};
+    if (field === "musicGainDb") {
+      const value = Number(target.value);
+      state.project.audio.musicGainDb = Number.isFinite(value) ? value : -18;
+      const label = $("#audio-gain-label");
+      if (label) label.textContent = `${Math.round(state.project.audio.musicGainDb)} dB`;
+    } else if (field === "musicDucking" || field === "loudness") {
+      state.project.audio[field] = !!target.checked;
+    } else {
+      state.project.audio[field] = target.value;
+    }
+    markDirty();
+    return;
+  }
   if (target.dataset.shotCast) {
     const shot = (state.project.shots || []).find((item) => String(item.id) === String(target.dataset.shot));
     if (!shot) return;
@@ -931,7 +1215,46 @@ async function handleAction(action, element, event) {
     return;
   }
   if (action === "generate-image") {
-    await generateShotImage(element.dataset.shot);
+    await generateShotImage(element.dataset.shot, 1);
+    return;
+  }
+  if (action === "image-options") {
+    openImageOptions(element.dataset.shot);
+    return;
+  }
+  if (action === "gen-image-count") {
+    closeModal();
+    await generateShotImage(element.dataset.shot, Number(element.dataset.count) || 1);
+    return;
+  }
+  if (action === "select-shot-image") {
+    await selectShotImage(element.dataset.shot, element.dataset.image);
+    return;
+  }
+  if (action === "review-image") {
+    await reviewShotImage(element.dataset.shot);
+    return;
+  }
+  if (action === "approve-review") {
+    await approveShotReview(element.dataset.shot);
+    return;
+  }
+  if (action === "take-primary" || action === "take-trash" || action === "take-restore") {
+    await changeTake(action, element.dataset.shot, element.dataset.take);
+    return;
+  }
+  if (action === "open-check") {
+    await openCheckModal();
+    return;
+  }
+  if (action === "refresh-check") {
+    invalidatePreflight();
+    const stage = stageForTab(state.tab);
+    const report = await loadPreflight(stage, false);
+    if (report) {
+      closeModal();
+      await openCheckModal();
+    }
     return;
   }
   if (action === "generate-video") {
@@ -1090,6 +1413,7 @@ function projectPayload() {
     hook: project.hook,
     caption: project.caption,
     hashtags: project.hashtags,
+    audio: project.audio || {},
     shots: (project.shots || []).map((shot) => ({
       id: shot.id,
       duration: shot.duration,
@@ -1105,6 +1429,7 @@ function projectPayload() {
 function markDirty() {
   state.dirty = true;
   state.editVersion += 1;
+  invalidatePreflight();
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => saveProject(true), 950);
 }
@@ -1184,6 +1509,8 @@ async function generateScript() {
     state.project = data.project;
     state.dirty = false;
     state.tab = "shots";
+    invalidatePreflight();
+    refreshCosts();
     renderWork();
     await refreshProjects();
     toast(`脚本完成：${state.project.shots.length} 个镜头`, "success");
@@ -1403,7 +1730,7 @@ async function deleteCast(castId) {
   }
 }
 
-async function generateShotImage(shotId) {
+async function generateShotImage(shotId, count = 1) {
   if (!state.project || !shotId || state.busy) return;
   await flushSave();
   if (!state.project) return;
@@ -1412,15 +1739,152 @@ async function generateShotImage(shotId) {
   try {
     const data = await api(
       `/api/shorts/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/image`,
+      { method: "POST", body: { count } },
+    );
+    if (!state.project || state.project.id !== projectId) return;
+    state.project = data.project;
+    invalidatePreflight();
+    refreshCosts();
+    renderWork();
+    toast(`${shotId.toUpperCase()} 首帧已生成${count > 1 ? `（${count} 张候选）` : ""}`, "success");
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function reviewShotImage(shotId) {
+  if (!state.project || !shotId || state.busy) return;
+  await flushSave();
+  if (!state.project) return;
+  const projectId = state.project.id;
+  setBusy(true);
+  try {
+    const data = await api(
+      `/api/shorts/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/review`,
+      { method: "POST", body: {} },
+    );
+    if (!state.project || state.project.id !== projectId) return;
+    state.project = data.project;
+    const shot = (state.project.shots || []).find((item) => String(item.id) === String(shotId));
+    const status = shot?.reviewStatus || "";
+    renderWork();
+    toast(`${shotId.toUpperCase()} 审图：${status === "pass" ? "通过" : status === "warn" ? "有提醒" : status === "fail" ? "不通过" : "待确认"}`, status === "fail" ? "error" : "success");
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function approveShotReview(shotId) {
+  if (!state.project || !shotId || state.busy) return;
+  const projectId = state.project.id;
+  setBusy(true);
+  try {
+    const data = await api(
+      `/api/shorts/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/review/approve`,
       { method: "POST", body: {} },
     );
     if (!state.project || state.project.id !== projectId) return;
     state.project = data.project;
     renderWork();
-    toast(`${shotId.toUpperCase()} 首帧已生成`, "success");
+    toast(`${shotId.toUpperCase()} 已人工通过，可以生成视频`, "success");
   } finally {
     setBusy(false);
   }
+}
+
+function openImageOptions(shotId) {
+  if (!state.project || !shotId) return;
+  const shot = (state.project.shots || []).find((item) => String(item.id) === String(shotId));
+  if (!shot) return;
+  const hasFrame = Boolean(shot.imageId);
+  openModal({
+    kicker: "KEYFRAME / 首帧",
+    title: `${shotId.toUpperCase()} · 出几张？`,
+    body: `<div class="shorts-check-modal">
+      <p class="shorts-hint">${hasFrame ? "重出首帧会把当前首帧留在候选里，随时可以切回。" : "这一镜还没有首帧。"}每张都会调用 Seedream 并计费。</p>
+      <ul class="shorts-checklist">
+        <li class="is-info"><span>1 张</span><p>直接替换当前首帧，适合小改。</p></li>
+        <li class="is-info"><span>2–4 张</span><p>按项目画风的色板打分，默认选分最高的一张，其余留在候选条里。</p></li>
+      </ul>
+    </div>`,
+    foot: `<span class="spacer"></span>
+      <button class="button button-ghost" type="button" data-close-modal="1">取消</button>
+      <button class="button button-ghost" type="button" data-action="gen-image-count" data-shot="${escapeAttr(shotId)}" data-count="1">1 张</button>
+      <button class="button button-ghost" type="button" data-action="gen-image-count" data-shot="${escapeAttr(shotId)}" data-count="2">2 张</button>
+      <button class="button button-accent" type="button" data-action="gen-image-count" data-shot="${escapeAttr(shotId)}" data-count="4">4 张</button>`,
+  });
+}
+
+async function selectShotImage(shotId, imageId) {
+  if (!state.project || !shotId || !imageId || state.busy) return;
+  const projectId = state.project.id;
+  try {
+    const data = await api(
+      `/api/shorts/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/select-image`,
+      { method: "POST", body: { imageId } },
+    );
+    if (!state.project || state.project.id !== projectId) return;
+    state.project = data.project;
+    invalidatePreflight();
+    renderWork();
+    toast(`${shotId.toUpperCase()} 已换首帧`, "success");
+  } catch (error) {
+    toast(`换首帧失败：${error.message}`, "error");
+  }
+}
+
+async function changeTake(action, shotId, takeId) {
+  if (!state.project || !shotId || !takeId || state.busy) return;
+  const endpoint = { "take-primary": "primary", "take-trash": "trash", "take-restore": "restore" }[action];
+  if (!endpoint) return;
+  if (endpoint === "trash" && !window.confirm("把这条 Take 放进回收站？影像仍在影像库里，可以还原。")) return;
+  const projectId = state.project.id;
+  try {
+    const data = await api(
+      `/api/shorts/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/takes/${endpoint}`,
+      { method: "POST", body: { takeId } },
+    );
+    if (!state.project || state.project.id !== projectId) return;
+    state.project = data.project;
+    invalidatePreflight();
+    renderWork();
+    toast(endpoint === "primary" ? "已设为主片，重新合成后生效" : endpoint === "trash" ? "已放进回收站" : "已还原", "success");
+  } catch (error) {
+    toast(`Take 操作失败：${error.message}`, "error");
+  }
+}
+
+async function openCheckModal() {
+  await flushSave();
+  const stage = stageForTab(state.tab);
+  let report = currentPreflight(stage);
+  if (!report) report = await loadPreflight(stage, false);
+  if (!report) {
+    toast("体检还没回来，稍后再试", "error");
+    return;
+  }
+  const stageLabel = stage === "script" ? "脚本" : stage === "generation" ? "生成前" : "发布前";
+  const groups = [
+    ["error", "阻断"],
+    ["warning", "提醒"],
+    ["info", "说明"],
+  ];
+  const sections = groups
+    .map(([level, label]) => {
+      const items = (report.issues || []).filter((item) => item.level === level);
+      if (!items.length) return "";
+      return `<section class="shorts-check-group is-${level}"><h4>${label} · ${items.length}</h4>${renderIssueList(items)}</section>`;
+    })
+    .join("");
+  openModal({
+    kicker: "PREFLIGHT / 体检",
+    title: `${stageLabel}体检单`,
+    body: `<div class="shorts-check-modal">
+      <div class="shorts-check-banner${report.ok ? " is-ok" : " is-error"}"><span>${preflightPill(report)}</span><p>${report.ok ? "这一阶段没有阻断项。" : "阻断项处理完再往下走，能省掉一次废片。"}</p></div>
+      ${sections || '<p class="shorts-hint">没有需要处理的条目。</p>'}
+    </div>`,
+    foot: `<span class="spacer"></span><button class="button button-ghost" type="button" data-close-modal="1">关闭</button><button class="button button-ghost" type="button" data-action="refresh-check">重新体检 ↻</button>`,
+  });
 }
 
 async function generateShotVideo(shotId) {
@@ -1436,6 +1900,8 @@ async function generateShotVideo(shotId) {
     );
     if (!state.project || state.project.id !== projectId) return;
     state.project = data.project;
+    invalidatePreflight();
+    refreshCosts();
     renderWork();
     schedulePoll(1800);
     toast(`${shotId.toUpperCase()} 已创建视频任务`, "success");
@@ -1461,12 +1927,14 @@ async function generateAllImages() {
       setBatchStatus(`生成首帧 ${index + 1}/${pending.length} · ${shot.id.toUpperCase()}`);
       const data = await api(
         `/api/shorts/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shot.id)}/image`,
-        { method: "POST", body: {} },
+        { method: "POST", body: { count: 1 } },
       );
       if (!state.project || state.project.id !== projectId) return;
       state.project = data.project;
+      invalidatePreflight();
       renderWork();
     }
+    await refreshCosts();
     toast(`${pending.length} 张首帧完成`, "success");
   } catch (error) {
     toast(`批量出图中断：${error.message}`, "error");
@@ -1503,6 +1971,8 @@ async function generateAllVideos() {
       renderWork();
     }
     schedulePoll(1600);
+    invalidatePreflight();
+    await refreshCosts();
     toast("视频任务已排队；页面会自动刷新状态", "success");
   } catch (error) {
     toast(`批量生成中断：${error.message}`, "error");
@@ -1520,6 +1990,7 @@ function setBatchStatus(message) {
 async function pollNow(manual = false) {
   if (!state.project) return;
   const projectId = state.project.id;
+  const pendingBefore = (state.project.shots || []).filter((shot) => PENDING_STATUS.has(shot.status)).length;
   try {
     const data = await api(`/api/shorts/${encodeURIComponent(projectId)}/poll`, { method: "POST", body: {} });
     if (!state.project || state.project.id !== projectId) return;
@@ -1531,7 +2002,7 @@ async function pollNow(manual = false) {
       for (const shot of state.project.shots || []) {
         const fresh = incoming.get(String(shot.id));
         if (!fresh) continue;
-        for (const key of ["status", "taskId", "imageId", "imageUrl", "thumbUrl", "videoId", "videoUrl", "videoFile", "error"]) {
+        for (const key of ["status", "taskId", "imageId", "imageUrl", "thumbUrl", "videoId", "videoUrl", "videoFile", "error", "takes", "imageCandidates", "durationNote", "durationFits", "speechSeconds", "floorSeconds"]) {
           shot[key] = fresh[key];
         }
       }
@@ -1540,6 +2011,8 @@ async function pollNow(manual = false) {
     } else {
       state.project = data.project;
     }
+    const pendingAfter = (data.project.shots || []).filter((shot) => PENDING_STATUS.has(shot.status)).length;
+    if (pendingAfter !== pendingBefore) invalidatePreflight();
     if (!typing && state.tab === "shots") renderWork();
     if (manual) toast("状态已刷新", "success");
   } catch (error) {
@@ -1580,6 +2053,8 @@ async function composeProject() {
     if (!state.project || state.project.id !== projectId) return;
     state.project = data.project;
     state.tab = "final";
+    invalidatePreflight();
+    refreshCosts();
     renderWork();
     await refreshProjects();
     toast("成片合成完成", "success");
@@ -1600,11 +2075,19 @@ async function preparePackage(showToast = false) {
       body: {},
     });
     if (!state.project || state.project.id !== projectId) return null;
-    state.project = data.project;
+    // `/publish/prepare` 返回的是项目平铺对象 + package，不是 {project, package}。
+    state.project = data.project || data;
     state.package = data.package || null;
+    if (data.preflight) {
+      state.preflight = { ...data.preflight, projectId };
+    }
     if (state.tab === "publish" || state.tab === "final") renderWork();
     await refreshProjects();
-    if (showToast) toast("发布包已生成：视频、封面、文案都在文件夹里", "success");
+    if (showToast) {
+      const counts = preflightCounts(data.preflight);
+      if (counts.errors) toast(`发布包已生成，但体检有 ${counts.errors} 个阻断项`, "error");
+      else toast("发布包已生成：视频、封面、文案都在文件夹里", "success");
+    }
     return data;
   } finally {
     setBusy(false);
@@ -1716,6 +2199,12 @@ async function publishBilibili() {
   await flushSave();
   if (!state.project) return;
   const projectId = state.project.id;
+  const report = await loadPreflight("delivery", false);
+  if (report && !report.ok) {
+    await openCheckModal();
+    toast("发布前体检有阻断项，先处理再投", "error");
+    return;
+  }
   setBusy(true);
   showWorkingModal("正在投稿到 B 站", "先上传视频，再写稿件信息。几十秒到几分钟，取决于视频大小；请不要关闭页面。");
   try {

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 from PIL import Image
@@ -292,6 +293,138 @@ class ShortVideoTestCase(unittest.TestCase):
         project = self._project(2)
         with self.assertRaises(ValueError):
             self.service.compose(project["id"])
+
+    # ------------------------------------------------------------------
+    # 从漫剧流水线复刻的成熟环节
+    # ------------------------------------------------------------------
+    def test_script_budget_lifts_long_narration(self) -> None:
+        project = self.service.create(
+            {"topic": "便利店社恐", "kind": "story", "ratio": "9:16", "targetDuration": 30}
+        )
+        long_line = "他在门口站了十分钟，手里的零钱被汗浸湿，还是没有推开门，最后转身走了。"
+        fake = FakeTextClient(
+            {
+                "title": "社恐的第一次开口",
+                "hook": "他练习了 37 次「你好」。",
+                "caption": "今晚他终于说出口。",
+                "hashtags": ["社恐", "AI短片", "反转"],
+                "shots": [
+                    {
+                        "narration": long_line,
+                        "onScreenText": "第 37 次练习",
+                        "imagePrompt": "便利店门口的少年，攥着零钱",
+                        "videoPrompt": "镜头从背后缓慢推近",
+                        "duration": 4,
+                    },
+                    {
+                        "narration": "店员说：没关系，慢慢来。",
+                        "onScreenText": "原来不难",
+                        "imagePrompt": "收银台后的店员抬头微笑",
+                        "videoPrompt": "两人对视，镜头轻轻停住",
+                        "duration": 5,
+                    },
+                ],
+            }
+        )
+        self.service._text_client = lambda settings, model="": (fake, "fake-text", "test")  # type: ignore[method-assign]
+        result = self.service.generate_script(project["id"])
+        first = result["shots"][0]
+        self.assertGreaterEqual(first["duration"], first["floorSeconds"])
+        self.assertGreater(first["duration"], 4)
+        self.assertGreater(result["budget"]["speechSeconds"], 0)
+        report = self.service.check(project["id"], "script")
+        self.assertTrue(report["ok"], report["issues"])
+        codes = {item["code"] for item in report["issues"]}
+        self.assertNotIn("too_short_for_content", codes)
+
+    def test_image_candidates_score_and_select(self) -> None:
+        project = self._project(2)
+        project_id = project["id"]
+        shot_id = project["shots"][0]["id"]
+        project = self.service.generate_shot_image(project_id, shot_id, count=2)
+        shot = project["shots"][0]
+        self.assertEqual(len(shot["imageCandidates"]), 2)
+        selected = [item for item in shot["imageCandidates"] if item["selected"]]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["imageId"], shot["imageId"])
+        other = next(item for item in shot["imageCandidates"] if not item["selected"])
+        project = self.service.select_shot_image(project_id, shot_id, other["imageId"])
+        shot = project["shots"][0]
+        self.assertEqual(shot["imageId"], other["imageId"])
+        self.assertTrue(any(item["selected"] and item["imageId"] == other["imageId"] for item in shot["imageCandidates"]))
+        with self.assertRaises(ValueError):
+            self.service.select_shot_image(project_id, shot_id, "i9999")
+
+    def test_video_takes_and_recycle_bin(self) -> None:
+        project = self._project(2)
+        project_id = project["id"]
+        shot_id = project["shots"][0]["id"]
+        project = self.service.generate_shot_image(project_id, shot_id)
+        project = self.service.start_shot_video(project_id, shot_id)
+        project = self.service.poll(project_id)
+        first_video = project["shots"][0]["videoId"]
+        self.assertTrue(first_video)
+
+        project = self.service.start_shot_video(project_id, shot_id)
+        project = self.service.poll(project_id)
+        shot = project["shots"][0]
+        self.assertEqual(len(shot["takes"]), 1)
+        self.assertEqual(shot["takes"][0]["videoId"], first_video)
+        self.assertNotEqual(shot["videoId"], first_video)
+        second_video = shot["videoId"]
+        take_id = shot["takes"][0]["id"]
+
+        project = self.service.set_primary_take(project_id, shot_id, take_id)
+        shot = project["shots"][0]
+        self.assertEqual(shot["videoId"], first_video)
+        self.assertEqual(shot["takes"][0]["videoId"], second_video)
+
+        project = self.service.trash_take(project_id, shot_id, take_id)
+        self.assertTrue(project["shots"][0]["takes"][0]["trashed"])
+        project = self.service.restore_take(project_id, shot_id, take_id)
+        self.assertFalse(project["shots"][0]["takes"][0]["trashed"])
+
+    def test_compose_with_music_and_split_subtitles(self) -> None:
+        project = self._project(2)
+        project_id = project["id"]
+        for shot in project["shots"]:
+            project = self.service.generate_shot_image(project_id, shot["id"])
+            project = self.service.start_shot_video(project_id, shot["id"])
+            project = self.service.poll(project_id)
+        music_dir = self.config.vault_dir / "music"
+        music_dir.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(music_dir / "bed.wav"), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(22050)
+            handle.writeframes(b"\x00\x00" * 44100)
+        project = self.service.update(
+            project_id,
+            {"audio": {"musicFile": "music/bed.wav", "musicGainDb": -22, "musicDucking": True, "loudness": True}},
+        )
+        self.assertEqual(project["audio"]["musicFile"], "music/bed.wav")
+        project = self.service.compose(project_id, subtitles=True)
+        self.assertTrue(project["finalHasAudio"])
+        self.assertTrue(project["musicApplied"])
+        media = self.config.shorts_dir / project_id
+        self.assertTrue((media / "subtitles.srt").is_file())
+        report = self.service.check(project_id, "delivery")
+        self.assertEqual(report["stage"], "delivery")
+        codes = {item["code"] for item in report["issues"]}
+        self.assertNotIn("no_final", codes)
+
+    def test_cost_ledger_counts_calls(self) -> None:
+        project = self._project(2)
+        project_id = project["id"]
+        for shot in project["shots"]:
+            project = self.service.generate_shot_image(project_id, shot["id"])
+            project = self.service.start_shot_video(project_id, shot["id"])
+            project = self.service.poll(project_id)
+        summary = self.service.cost_summary(project_id)
+        self.assertGreaterEqual(summary["events"], 4)
+        self.assertEqual(summary["totals"].get("image"), 2)
+        self.assertEqual(summary["totals"].get("video"), 2)
+        self.assertEqual(summary["videoSeconds"], 10.0)
 
 
 if __name__ == "__main__":

@@ -170,6 +170,38 @@ def line_seconds(line: Any, delivery: Any = "", segments: Any = None) -> float:
     return round(_segment_seconds(text, cps_for(delivery), scale, LEAD_IN), 2)
 
 
+def segment_durations(line: Any, delivery: Any = "", segments: Any = None) -> list[dict[str, Any]]:
+    """每一段需要多少秒（含段间气口），给配音面板和定稿总表用。"""
+    segs = [
+        item for item in (segments or [])
+        if isinstance(item, dict) and str(item.get("text") or "").strip()
+    ]
+    if not segs:
+        text = str(line or "").strip()
+        if not text:
+            return []
+        return [{
+            "text": text,
+            "rate": 1.0,
+            "cps": round(cps_for(delivery), 2),
+            "seconds": line_seconds(text, delivery),
+        }]
+    scale = pause_scale_for(delivery)
+    rows: list[dict[str, Any]] = []
+    for index, seg in enumerate(segs):
+        text = str(seg.get("text") or "").strip()
+        try:
+            rate = float(seg.get("rate") or 1.0)
+        except (TypeError, ValueError):
+            rate = 1.0
+        cps = _segment_cps(delivery, rate)
+        seconds = _segment_seconds(text, cps, scale, LEAD_IN if index == 0 else 0.0)
+        if index:
+            seconds += SEGMENT_GAP
+        rows.append({"text": text, "rate": round(rate, 3), "cps": round(cps, 2), "seconds": round(seconds, 3)})
+    return rows
+
+
 def lines_seconds(lines: Iterable[Any], pad: float = 0.0) -> float:
     """一组台词（同一镜头里连着说）需要多少秒。"""
     total = 0.0

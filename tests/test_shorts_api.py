@@ -339,6 +339,7 @@ class ShortVideoApiTest(unittest.TestCase):
             f"{self.base}/api/shorts/{project_id}/publish/prepare", json={}, timeout=30
         )
         self.assertTrue(prepared.ok, prepared.text)
+        self.assertEqual(prepared.json()["id"], project_id)
         package = prepared.json()["package"]
         self.assertTrue(Path(package["video"]).is_file())
         metadata = json.loads(Path(package["metadata"]).read_text(encoding="utf-8"))
@@ -356,6 +357,136 @@ class ShortVideoApiTest(unittest.TestCase):
         self.assertTrue(drained.ok, drained.text)
         follow_up = session.get(f"{self.base}/api/health", timeout=10)
         self.assertTrue(follow_up.ok, follow_up.text)
+
+    def test_short_video_preflight_candidates_takes(self) -> None:
+        created = requests.post(
+            f"{self.base}/api/shorts",
+            json={
+                "topic": "便利店社恐的第二条",
+                "kind": "drama",
+                "ratio": "9:16",
+                "targetDuration": 20,
+                "styleKey": "semi",
+            },
+            timeout=10,
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        project_id = created.json()["project"]["id"]
+        shots = [
+            {
+                "id": "s01",
+                "duration": 5,
+                "narration": "他在门口站了十分钟。",
+                "onScreenText": "第 37 次",
+                "imagePrompt": "便利店门口的少年",
+                "videoPrompt": "镜头从背后缓慢推近",
+            },
+            {
+                "id": "s02",
+                "duration": 5,
+                "narration": "店员说：没关系。",
+                "onScreenText": "原来不难",
+                "imagePrompt": "收银台后的店员抬头",
+                "videoPrompt": "两人对视",
+            },
+        ]
+        saved = requests.put(
+            f"{self.base}/api/shorts/{project_id}", json={"shots": shots}, timeout=10
+        )
+        self.assertTrue(saved.ok, saved.text)
+
+        checked = requests.post(
+            f"{self.base}/api/shorts/{project_id}/check", json={"stage": "script"}, timeout=10
+        )
+        self.assertTrue(checked.ok, checked.text)
+        self.assertEqual(checked.json()["stage"], "script")
+        self.assertIn("issues", checked.json())
+
+        image = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/image",
+            json={"count": 2},
+            timeout=60,
+        )
+        self.assertTrue(image.ok, image.text)
+        shot = image.json()["project"]["shots"][0]
+        self.assertEqual(len(shot["imageCandidates"]), 2)
+        first_image = shot["imageId"]
+        other = next(item for item in shot["imageCandidates"] if item["imageId"] != first_image)
+        selected = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/select-image",
+            json={"imageId": other["imageId"]},
+            timeout=10,
+        )
+        self.assertTrue(selected.ok, selected.text)
+        self.assertEqual(selected.json()["project"]["shots"][0]["imageId"], other["imageId"])
+
+        created_video = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/video", json={}, timeout=30
+        )
+        self.assertTrue(created_video.ok, created_video.text)
+        for _ in range(5):
+            polled = requests.post(
+                f"{self.base}/api/shorts/{project_id}/poll", json={}, timeout=60
+            )
+            project = polled.json()["project"]
+            if project["shots"][0]["status"] == "succeeded":
+                break
+        shot = project["shots"][0]
+        self.assertEqual(shot["status"], "succeeded")
+        first_video = shot["videoId"]
+
+        again = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/video", json={}, timeout=30
+        )
+        self.assertTrue(again.ok, again.text)
+        for _ in range(5):
+            polled = requests.post(
+                f"{self.base}/api/shorts/{project_id}/poll", json={}, timeout=60
+            )
+            project = polled.json()["project"]
+            if project["shots"][0]["status"] == "succeeded" and project["shots"][0]["videoId"] != first_video:
+                break
+        shot = project["shots"][0]
+        self.assertEqual(len(shot["takes"]), 1)
+        take_id = shot["takes"][0]["id"]
+        self.assertEqual(shot["takes"][0]["videoId"], first_video)
+        second_video = shot["videoId"]
+
+        primary = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/takes/primary",
+            json={"takeId": take_id},
+            timeout=10,
+        )
+        self.assertTrue(primary.ok, primary.text)
+        shot = primary.json()["project"]["shots"][0]
+        self.assertEqual(shot["videoId"], first_video)
+        self.assertEqual(shot["takes"][0]["videoId"], second_video)
+
+        trashed = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/takes/trash",
+            json={"takeId": take_id},
+            timeout=10,
+        )
+        self.assertTrue(trashed.ok, trashed.text)
+        self.assertTrue(trashed.json()["project"]["shots"][0]["takes"][0]["trashed"])
+        restored = requests.post(
+            f"{self.base}/api/shorts/{project_id}/shots/s01/takes/restore",
+            json={"takeId": take_id},
+            timeout=10,
+        )
+        self.assertTrue(restored.ok, restored.text)
+        self.assertFalse(restored.json()["project"]["shots"][0]["takes"][0]["trashed"])
+
+        music = requests.get(f"{self.base}/api/shorts/music", timeout=10)
+        self.assertTrue(music.ok, music.text)
+        self.assertIsInstance(music.json()["items"], list)
+
+        costs = requests.get(f"{self.base}/api/shorts/{project_id}/costs", timeout=10)
+        self.assertTrue(costs.ok, costs.text)
+        summary = costs.json()
+        self.assertGreaterEqual(summary["totals"].get("image", 0), 2)
+        self.assertGreaterEqual(summary["totals"].get("video", 0), 2)
+        self.assertGreater(summary["videoSeconds"], 0)
 
 
 if __name__ == "__main__":

@@ -484,6 +484,7 @@ async function refreshBootstrap() {
   state.styles = data.styles || [];
   state.directorStyles = data.directorStyles || [];
   state.tones = data.tones || [];
+  state.voiceEngines = data.voiceEngines || [];
   state.settings = data.settings || {};
   const profileBadge = $("#profile-badge");
   if (profileBadge && data.profile) {
@@ -6447,6 +6448,11 @@ function renderFilmPlan(episode) {
     button.textContent = "按导演计划拆镜头";
     if (scanButton) scanButton.hidden = true;
     if (splitButton) splitButton.hidden = true;
+    const rebreakEmpty = $("#film-rebreak-all");
+    if (rebreakEmpty) {
+      rebreakEmpty.hidden = true;
+      rebreakEmpty.disabled = true;
+    }
     const emptyNote = $("#film-plan-note");
     if (emptyNote) emptyNote.textContent = "这一步只调用文本模型；确认节拍后再拆镜头。";
     return;
@@ -6499,6 +6505,13 @@ function renderFilmPlan(episode) {
     : missingDirectors > 0
       ? "先生成导演计划"
       : `按导演计划拆镜头（${beats.length - expanded}）↗`;
+  const rebreakAll = $("#film-rebreak-all");
+  if (rebreakAll) {
+    const withScenes = beats.filter((beat) => (beat.sceneIds || []).length || beat.status === "expanded").length;
+    rebreakAll.hidden = withScenes === 0;
+    rebreakAll.disabled = unavailable || withScenes === 0 || missingDirectors > 0;
+    rebreakAll.textContent = `全部重拆（${withScenes}）↻`;
+  }
   container.innerHTML = beats.map((beat) => {
     const sceneCount = (beat.sceneIds || []).length;
     const actualForBeat = scenesByBeat.get(beat.id) || 0;
@@ -6601,6 +6614,12 @@ function renderFilmWorld(episode) {
   const props = episode.props || [];
   const count = $("#film-world-count");
   if (count) count.textContent = `${locations.length} 场景 · ${props.length} 道具`;
+  const batchButton = $("#film-world-batch");
+  if (batchButton) {
+    const missing = locations.filter((item) => !(item.imageId || item.thumbUrl)).length;
+    batchButton.disabled = Boolean(state.film.busy) || missing === 0;
+    batchButton.textContent = missing ? `一键生成场景图（${missing}）` : "场景图都齐了";
+  }
   if (!(locations.length || props.length)) {
     $("#film-locations").innerHTML = `<p class="flow-card-empty">还没有场景卡。原文里出现地点后，重新分析或用「补原文段落」会一起扫出来。</p>`;
     $("#film-props").innerHTML = "";
@@ -6694,6 +6713,69 @@ async function generateLocationScene(index) {
     state.film.locSceneBusy = null;
     state.film.busyLabel = "";
     renderFilm();
+  }
+}
+
+async function generateMissingWorldAssets() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const locations = episode.locations || [];
+  const missing = locations
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => !(item.imageId || item.thumbUrl));
+  if (!missing.length) {
+    toast("所有场景都已有图了。", "info", 4000);
+    return;
+  }
+  const names = missing.slice(0, 8).map(({ item }) => item.name || "未命名场景");
+  const ok = await confirmDialog({
+    kicker: "WORLD / BATCH",
+    title: `一次性生成 ${missing.length} 张场景图`,
+    message: `依次生成：${names.join("、")}${missing.length > 8 ? ` 等 ${missing.length} 个` : ""}。每张约 30–90 秒，共消耗 ${missing.length} 次 Seedream 图片额度；失败的会跳过并记在对应场景卡上。跑的时候请留在这页。`,
+    confirmLabel: "开始生成",
+  });
+  if (!ok) return;
+  state.film.busy = true;
+  const failed = [];
+  let done = 0;
+  for (const { item, index } of missing) {
+    state.film.locSceneBusy = index;
+    state.film.busyLabel = `场景图 ${done + 1}/${missing.length}「${item.name || "未命名"}」· 约 30–90 秒`;
+    renderFilm();
+    try {
+      const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/locations/${index}/scene-image`, {
+        method: "POST",
+        body: { force: true },
+      });
+      if (data.episode) state.film.episode = data.episode;
+      if (!(data.images || []).length) {
+        failed.push(`${item.name || "未命名"}：${data.skipped || "没有返回图片"}`);
+      }
+    } catch (error) {
+      failed.push(`${item.name || "未命名"}：${error.message}`);
+      const live = state.film.episode?.locations?.[index];
+      if (live) live.imageError = String(error.message || "生成失败");
+    }
+    done += 1;
+    renderFilm();
+  }
+  state.film.busy = false;
+  state.film.locSceneBusy = null;
+  state.film.busyLabel = "";
+  try {
+    await Promise.all([loadFilmEpisodes(), refreshStats()]);
+  } catch {
+    // 列表刷新失败不影响已生成的图
+  }
+  renderFilm();
+  if (failed.length) {
+    toast(
+      `场景图完成 ${done - failed.length}/${missing.length}；失败 ${failed.length} 个：${failed.slice(0, 3).join("；")}`,
+      "error",
+      14000,
+    );
+  } else {
+    toast(`已完成 ${done} 张场景图，可在资产库「场景卡」里筛到。`, "success", 7000);
   }
 }
 
@@ -6913,6 +6995,9 @@ function renderFilmScenes(episode) {
       ? `<button type="button" class="film-scene-staging is-graphic" data-film-graphic-off="${escapeAttr(scene.id)}" title="${escapeAttr(`图形层 · ${graphicLayer.type || "layer"} · ${graphicLayer.imageId || ""} · 合成时自动叠加；点击摘下`)}">图形 ${escapeHtml(String(graphicLayer.type || "layer"))}</button>`
       : "";
     const keyframe = `<button type="button" class="film-scene-inspect" data-film-keyframes="${escapeAttr(scene.id)}">关键帧 ${scene.keyframeImageIds?.length || 0} ↗</button>`;
+    const styleChip = scene.styleStale
+      ? `<span class="mini-tag is-stale" title="这组关键帧是按旧画风出的；重出关键帧就会换成新画风">旧画风</span>`
+      : "";
     const sceneKeyframes = Array.isArray(scene.keyframes)
       ? scene.keyframes.slice().sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
       : [];
@@ -6965,6 +7050,7 @@ function renderFilmScenes(episode) {
         ${filmStatusPill(status)}
         ${stagingBadge}
         ${graphicBadge}
+        ${styleChip}
       </div>
       <div class="film-scene-characters">${(scene.characters || []).map((name) => `<span>@${escapeHtml(name)}</span>`).join("")}${hasScript ? `<span class="film-script-badge">SCRIPT</span>` : ""}</div>
       ${(() => {
@@ -7335,8 +7421,9 @@ const FLOW_CARDS = [
   { id: "cast", stage: "cast", name: "角色资产", sub: "CAST · 身份码与定妆参考图", seq: "03" },
   { id: "world", stage: "world", name: "世界资产", sub: "WORLD · 场景卡 / 道具卡 / 空镜底图", seq: "04" },
   { id: "shots", stage: "shots", name: "分镜", sub: "SHOTS · 镜头语言、提示词与关键帧", seq: "05" },
-  { id: "video", stage: "video", name: "视频", sub: "VIDEO · Seedance 生成与成片条", seq: "06" },
-  { id: "final", stage: "final", name: "成片", sub: "FINAL · 本地合成与质量门禁", seq: "07" },
+  { id: "voice", stage: "voice", name: "声音", sub: "VOICE · 台词时长 / TTS 预演", seq: "06" },
+  { id: "video", stage: "video", name: "视频", sub: "VIDEO · Seedance 生成与成片条", seq: "07" },
+  { id: "final", stage: "final", name: "成片", sub: "FINAL · 本地合成与质量门禁", seq: "08" },
 ];
 
 const FLOW_CARD_BY_STAGE = FLOW_CARDS.reduce((map, card) => {
@@ -7344,7 +7431,7 @@ const FLOW_CARD_BY_STAGE = FLOW_CARDS.reduce((map, card) => {
   return map;
 }, {});
 
-const FLOW_STAGES = ["chapter", "plan", "director", "cast", "world", "shots", "video", "final"];
+const FLOW_STAGES = ["chapter", "plan", "director", "cast", "world", "shots", "voice", "video", "final"];
 
 /* 「桌面」上的吸附布局：右侧三档就是用户要的 右半 / 右上 / 右下，左边与全屏顺手给上。 */
 const FLOW_SNAP_LAYOUTS = {
@@ -7722,7 +7809,32 @@ function onFlowWindowDragEnd(event) {
   }
 }
 
-/* ── 卡片之间的单向箭头 ───────────────────────────────────── */
+/* ── 卡片之间的箭头：主线实线 + 支线虚线 ───────────────────── */
+
+function flowEdgePath(a, b, offsetX = 0) {
+  const acx = a.x + a.w * (0.5 + offsetX);
+  const bcx = b.x + b.w / 2;
+  const sameRow = Math.abs(a.y - b.y) < a.h * 0.5;
+  if (sameRow) {
+    const leftToRight = b.x > a.x;
+    const x1 = leftToRight ? a.x + a.w + 6 : a.x - 6;
+    const x2 = leftToRight ? b.x - 9 : b.x + b.w + 9;
+    const y = a.y + a.h / 2;
+    return `M ${x1} ${y} L ${x2} ${y}`;
+  }
+  const sameCol = Math.abs(acx - bcx) < Math.max(a.w, b.w) * 0.4;
+  if (sameCol) {
+    const up = b.y < a.y;
+    const y1 = up ? a.y - 4 : a.y + a.h + 4;
+    const y2 = up ? b.y + b.h + 7 : b.y - 7;
+    return `M ${acx} ${y1} L ${acx} ${y2}`;
+  }
+  const up = b.y < a.y;
+  const midY = up ? (b.y + b.h + a.y) / 2 : (a.y + a.h + b.y) / 2;
+  const y1 = up ? a.y - 4 : a.y + a.h + 4;
+  const y2 = up ? b.y + b.h + 7 : b.y - 7;
+  return `M ${acx} ${y1} L ${acx} ${midY} L ${bcx} ${midY} L ${bcx} ${y2}`;
+}
 
 function drawFlowLinks() {
   const inner = $("#film-tiles-inner");
@@ -7740,33 +7852,321 @@ function drawFlowLinks() {
     svg.innerHTML = "";
     return;
   }
-  const rects = tiles.map((tile) => {
+  const rects = {};
+  tiles.forEach((tile) => {
     const box = tile.getBoundingClientRect();
-    return { x: box.left - base.left, y: box.top - base.top, w: box.width, h: box.height };
+    rects[String(tile.dataset.flowCard || "")] = {
+      x: box.left - base.left,
+      y: box.top - base.top,
+      w: box.width,
+      h: box.height,
+    };
   });
   const paths = [];
-  for (let index = 0; index < rects.length - 1; index += 1) {
-    const a = rects[index];
-    const b = rects[index + 1];
-    const sameRow = Math.abs(b.y - a.y) < a.h * 0.5;
-    if (sameRow) {
-      const y = a.y + a.h / 2;
-      paths.push(`M ${a.x + a.w + 6} ${y} L ${b.x - 10} ${y}`);
-    } else {
-      const midY = a.y + a.h + Math.max(10, (b.y - (a.y + a.h)) / 2);
-      const x1 = a.x + a.w / 2;
-      const x2 = b.x + b.w / 2;
-      const r = 7;
-      const dir = x2 >= x1 ? 1 : -1;
-      paths.push(
-        `M ${x1} ${a.y + a.h + 5} L ${x1} ${midY - r} Q ${x1} ${midY} ${x1 + dir * r} ${midY} ` +
-        `L ${x2 - dir * r} ${midY} Q ${x2} ${midY} ${x2} ${midY - r} L ${x2} ${b.y - 9}`
+  const flags = flowBranchFlags(state.film.episode);
+  const branchOff = (id) => flags[id] === false;
+  for (const edge of FLOW_EDGES) {
+    const a = rects[edge.from];
+    const b = rects[edge.to];
+    if (!a || !b) continue;
+    let kind = edge.kind;
+    if (kind !== "main" && (branchOff(edge.from) || branchOff(edge.to))) kind = "off";
+    paths.push({ d: flowEdgePath(a, b, edge.aDx || 0), kind });
+  }
+  const solid = paths.filter((path) => path.kind === "main");
+  const dashed = paths.filter((path) => path.kind === "branch" || path.kind === "branch-arrow");
+  const off = paths.filter((path) => path.kind === "off");
+  svg.innerHTML = `<defs>
+    <marker id="flow-arrow-main" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" fill="rgba(226,83,47,0.9)" /></marker>
+    <marker id="flow-arrow-branch" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" fill="rgba(181,141,91,0.85)" /></marker>
+  </defs>${solid
+    .map((path) => `<path d="${path.d}" marker-end="url(#flow-arrow-main)" style="stroke:rgba(226,83,47,0.5);stroke-width:1.8;" />`)
+    .join("")}${dashed
+    .map(
+      (path) =>
+        `<path d="${path.d}" style="stroke:rgba(181,141,91,0.42);stroke-width:1.2;stroke-dasharray:4 6;"${
+          path.kind === "branch-arrow" ? ` marker-end="url(#flow-arrow-branch)"` : ""
+        } />`,
+    )
+    .join("")}${off
+    .map(
+      (path) =>
+        `<path d="${path.d}" style="stroke:rgba(120,110,95,0.16);stroke-width:1;stroke-dasharray:3 8;" />`,
+    )
+    .join("")}`;
+}
+/* ── 流程卡布局：主线 + 增强支线（拖动可换位，位置存 localStorage） ───────── */
+
+const FLOW_SLOT_KEY = "flowTileSlots.v2";
+const FLOW_MAIN_IDS = ["chapter", "beats", "shots", "video", "final"];
+const FLOW_BRANCH_IDS = ["director", "cast", "world", "voice"];
+
+// 默认摆位：上排支线、中排主线、下排声音
+const FLOW_DEFAULT_SLOTS = {
+  director: { row: 1, col: 2 },
+  cast: { row: 1, col: 3 },
+  world: { row: 1, col: 4 },
+  chapter: { row: 2, col: 1 },
+  beats: { row: 2, col: 2 },
+  shots: { row: 2, col: 3 },
+  video: { row: 2, col: 4 },
+  final: { row: 2, col: 5 },
+  voice: { row: 3, col: 3 },
+};
+
+// 箭头：主线实线；支线挂载虚线；声音 → 视频 带箭头（定时长）
+const FLOW_EDGES = [
+  { from: "chapter", to: "beats", kind: "main" },
+  { from: "beats", to: "shots", kind: "main" },
+  { from: "shots", to: "video", kind: "main" },
+  { from: "video", to: "final", kind: "main" },
+  { from: "beats", to: "director", kind: "branch" },
+  { from: "shots", to: "cast", kind: "branch" },
+  { from: "shots", to: "world", kind: "branch", aDx: 0.3 },
+  { from: "shots", to: "voice", kind: "branch" },
+  { from: "voice", to: "video", kind: "branch-arrow" },
+];
+
+let flowTileDrag = null;
+let suppressFlowTileClickUntil = 0;
+
+function flowTileNode(cardId) {
+  return document.querySelector(`#film-tiles-inner .flow-tile[data-flow-card="${cardId}"]`);
+}
+
+function flowSlotMap() {
+  const map = {};
+  for (const [id, slot] of Object.entries(FLOW_DEFAULT_SLOTS)) map[id] = { ...slot };
+  try {
+    const raw = localStorage.getItem(FLOW_SLOT_KEY);
+    const saved = raw ? JSON.parse(raw) : null;
+    if (saved && typeof saved === "object") {
+      for (const [id, slot] of Object.entries(saved)) {
+        if (map[id] && slot && Number(slot.row) && Number(slot.col)) {
+          map[id] = { row: Number(slot.row), col: Number(slot.col) };
+        }
+      }
+    }
+  } catch {
+    // 坏数据回默认
+  }
+  return map;
+}
+
+function applyFlowSlots(map) {
+  for (const [id, slot] of Object.entries(map || {})) {
+    const tile = flowTileNode(id);
+    if (!tile) continue;
+    tile.style.gridRow = String(slot.row);
+    tile.style.gridColumn = String(slot.col);
+  }
+  requestAnimationFrame(drawFlowLinks);
+}
+
+function saveFlowSlots(map) {
+  try {
+    localStorage.setItem(FLOW_SLOT_KEY, JSON.stringify(map));
+  } catch {
+    // localStorage 不可用只是记不住
+  }
+}
+
+function restoreFlowSlots() {
+  applyFlowSlots(flowSlotMap());
+}
+
+function currentSlots() {
+  const map = {};
+  for (const id of Object.keys(FLOW_DEFAULT_SLOTS)) {
+    const tile = flowTileNode(id);
+    if (!tile) continue;
+    map[id] = {
+      row: Number(tile.style.gridRow) || FLOW_DEFAULT_SLOTS[id].row,
+      col: Number(tile.style.gridColumn) || FLOW_DEFAULT_SLOTS[id].col,
+    };
+  }
+  return map;
+}
+
+function swapFlowSlots(aId, bId) {
+  const map = currentSlots();
+  if (!map[aId] || !map[bId]) return;
+  const a = map[aId];
+  map[aId] = map[bId];
+  map[bId] = a;
+  applyFlowSlots(map);
+  saveFlowSlots(map);
+}
+
+function resetFlowSlots() {
+  try {
+    localStorage.removeItem(FLOW_SLOT_KEY);
+  } catch {
+    // ignore
+  }
+  applyFlowSlots(FLOW_DEFAULT_SLOTS);
+  toast("流程卡已恢复默认布局（上支线 / 中主线 / 下声音）。", "success", 4500);
+}
+
+/** 拖动结束后的那一下点击不算"展开卡片"（浏览器仍会补发 click）。 */
+function installFlowTileClickSuppressor() {
+  const inner = $("#film-tiles-inner");
+  if (!inner || inner.dataset.dragGuard === "1") return;
+  inner.dataset.dragGuard = "1";
+  inner.addEventListener(
+    "click",
+    (event) => {
+      if (Date.now() < suppressFlowTileClickUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
+}
+
+function startFlowTileDrag(event, tile) {
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  if (flowTileDrag) return;
+  flowTileDrag = { tile, startX: event.clientX, startY: event.clientY, active: false };
+  window.addEventListener("pointermove", onFlowTileDragMove);
+  window.addEventListener("pointerup", endFlowTileDrag);
+  window.addEventListener("pointercancel", endFlowTileDrag);
+}
+
+function onFlowTileDragMove(event) {
+  const drag = flowTileDrag;
+  if (!drag) return;
+  if (!drag.active) {
+    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
+    drag.active = true;
+    suppressFlowTileClickUntil = Date.now() + 400;
+    drag.tile.classList.add("is-dragging");
+    document.body.classList.add("is-dragging-flow-tile");
+  }
+  const hit = document.elementFromPoint(event.clientX, event.clientY);
+  const target = hit ? hit.closest(".flow-tile") : null;
+  const nextHover = target && target !== drag.tile ? target : null;
+  if (drag.hoverTile === nextHover) return;
+  drag.hoverTile?.classList.remove("is-drop-target");
+  drag.hoverTile = nextHover;
+  drag.hoverTile?.classList.add("is-drop-target");
+}
+
+function endFlowTileDrag() {
+  window.removeEventListener("pointermove", onFlowTileDragMove);
+  window.removeEventListener("pointerup", endFlowTileDrag);
+  window.removeEventListener("pointercancel", endFlowTileDrag);
+  const drag = flowTileDrag;
+  flowTileDrag = null;
+  if (!drag) return;
+  drag.tile.classList.remove("is-dragging");
+  drag.hoverTile?.classList.remove("is-drop-target");
+  document.body.classList.remove("is-dragging-flow-tile");
+  if (drag.active) {
+    suppressFlowTileClickUntil = Date.now() + 400;
+    if (drag.hoverTile) {
+      // 只在松手那一刻换位，拖过路过的卡不会连着换
+      swapFlowSlots(
+        String(drag.tile.dataset.flowCard || ""),
+        String(drag.hoverTile.dataset.flowCard || ""),
       );
     }
+    saveFlowSlots(currentSlots());
+    requestAnimationFrame(drawFlowLinks);
   }
-  svg.innerHTML = `<defs><marker id="flow-arrow-head" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" fill="rgba(226,83,47,0.8)" /></marker></defs>${paths
-    .map((d) => `<path d="${d}" marker-end="url(#flow-arrow-head)" />`)
-    .join("")}`;
+}
+
+const FLOW_BRANCH_LABELS = { director: "导演计划", cast: "角色资产", world: "世界资产", voice: "声音" };
+
+function flowBranchFlags(episode) {
+  const saved = (episode && episode.branchFlags) || {};
+  const flags = { director: true, cast: true, world: true, voice: true };
+  for (const key of Object.keys(flags)) {
+    if (typeof saved[key] === "boolean") flags[key] = saved[key];
+  }
+  return flags;
+}
+
+async function toggleFlowBranch(cardId) {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  const flags = flowBranchFlags(episode);
+  flags[cardId] = !flags[cardId];
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+      method: "PUT",
+      body: { branchFlags: flags },
+    });
+    state.film.episode = data.episode;
+    renderFilm();
+    toast(
+      flags[cardId]
+        ? `「${FLOW_BRANCH_LABELS[cardId]}」已启用。`
+        : `「${FLOW_BRANCH_LABELS[cardId]}」已忽略：主线不再等它，已经生成的东西保留。`,
+      "info",
+      5500,
+    );
+  } catch (error) {
+    toast(error.message, "error", 5000);
+  }
+}
+
+function ensureFlowTileGrips() {
+  document.querySelectorAll("#film-tiles-inner .flow-tile").forEach((tile) => {
+    const cardId = String(tile.dataset.flowCard || "");
+    tile.classList.toggle("is-main", FLOW_MAIN_IDS.includes(cardId));
+    tile.classList.toggle("is-branch", FLOW_BRANCH_IDS.includes(cardId));
+
+    // 整张卡都能拖：按住卡面移动超过 5px 才开始，轻点仍然是"展开卡片"。
+    if (tile.dataset.dragBound !== "1") {
+      tile.dataset.dragBound = "1";
+      tile.addEventListener("pointerdown", (event) => {
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        if (target.closest(".flow-tile-grip")) return;
+        if (target.closest("a, input, textarea, select")) return;
+        if (target.closest(".flow-tile-body")) return;
+        startFlowTileDrag(event, tile);
+      });
+    }
+    if (tile.querySelector(".flow-tile-grip")) return;
+    const grip = document.createElement("span");
+    grip.className = "flow-tile-grip";
+    grip.setAttribute("role", "button");
+    grip.setAttribute("tabindex", "0");
+    grip.title = "拖动换位置";
+    grip.setAttribute("aria-label", "拖动换位置");
+    grip.textContent = "⠿";
+    grip.addEventListener("pointerdown", (event) => startFlowTileDrag(event, tile));
+    grip.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    tile.appendChild(grip);
+    if (FLOW_BRANCH_IDS.includes(cardId) && !tile.querySelector(".flow-branch-toggle")) {
+      const toggle = document.createElement("span");
+      toggle.className = "flow-branch-toggle";
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("tabindex", "0");
+      toggle.dataset.branchToggle = cardId;
+      toggle.title = "关掉这条支线：已生成的东西保留，但主线不再等它";
+      toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+      toggle.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleFlowBranch(cardId);
+      });
+      toggle.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        toggleFlowBranch(cardId);
+      });
+      const top = tile.querySelector(".flow-tile-top");
+      if (top) top.prepend(toggle);
+      else tile.appendChild(toggle);
+    }
+  });
 }
 
 /* ── 磁贴上的计数与状态灯 ─────────────────────────────────── */
@@ -7847,6 +8247,43 @@ function renderFlowCards(episode) {
   setFlowCount("shots", `${stats.scenes.length} 镜`);
   setFlowPill("shots", stats.scenes.length ? `${stats.selected} 镜已勾选` : "待拆", stats.scenes.length ? "ok" : "");
 
+  // 声音卡：有声音计划就报计划，没有就报台词量和预估时长（只读，不逼你走这条支线）
+  const voiceSummary = episode.voiceSummary || null;
+  const dialogueLines = (episode.beats || []).reduce(
+    (total, beat) => total + (beat.dialogue || []).filter((line) => line && line.speaker).length,
+    0,
+  );
+  const speechSeconds = Math.round(Number(episode.measuredSpeechSeconds) || 0);
+  if (voiceSummary && voiceSummary.count) {
+    setFlowCount("voice", `${voiceSummary.count} 句 · ${voiceSummary.ready}/${voiceSummary.count} 已配`);
+    if (voiceSummary.ready >= voiceSummary.count) setFlowPill("voice", `已配音 ${Math.round(voiceSummary.duration)}s`, "ok");
+    else if (voiceSummary.ready) setFlowPill("voice", `${voiceSummary.pending ?? voiceSummary.count - voiceSummary.ready} 句待配`, "warn");
+    else setFlowPill("voice", `${voiceSummary.pending ?? voiceSummary.count} 句待配`, "warn");
+  } else if (dialogueLines) {
+    setFlowCount("voice", `${dialogueLines} 句台词${speechSeconds ? ` · 约 ${speechSeconds}s` : ""}`);
+    setFlowPill("voice", "待量台词", "warn");
+  } else {
+    setFlowCount("voice", stats.scenes.length ? "无台词" : "—");
+    setFlowPill("voice", "可选", "");
+  }
+  const voiceSummaryEl = $("#flow-voice-summary");
+  if (voiceSummaryEl) {
+    const flags = [
+      voiceSummary?.placeholder ? `${voiceSummary.placeholder} 句是占位正弦波` : "",
+      voiceSummary?.stale ? `${voiceSummary.stale} 句需重配` : "",
+      voiceSummary?.missing ? `${voiceSummary.missing} 句缺声音` : "",
+      (episode.settings?.audioMode || "native") === "native" && voiceSummary?.ready
+        ? "合成模式是「保留视频原声」，这套配音不会进片"
+        : "",
+    ].filter(Boolean);
+    voiceSummaryEl.textContent = voiceSummary
+      ? `声音计划：${voiceSummary.count} 句 · ${voiceSummary.ready} 句已配 · ${voiceSummary.pending ?? voiceSummary.count - voiceSummary.ready} 句待配`
+        + `${flags.length ? `｜⚠ ${flags.join(" · ")}` : ""}。合成后镜头时长按实测音频回填。`
+      : dialogueLines
+        ? `检测到 ${dialogueLines} 句台词${speechSeconds ? `（约 ${speechSeconds} 秒）` : ""}。先「量台词」把时长定下来，再出视频；也可以跳过本卡直接进视频。`
+        : "这个项目没有台词，可以跳过声音卡，让分镜直接进视频。";
+  }
+
   setFlowCount("video", `${stats.succeeded}/${stats.scenes.length}`);
   if (stats.pending) setFlowPill("video", `${stats.pending} 条在生成`, "run");
   else if (stats.failed) setFlowPill("video", `${stats.failed} 条失败`, "bad");
@@ -7856,6 +8293,19 @@ function renderFlowCards(episode) {
 
   setFlowCount("final", episode.finalVideoUrl ? `约 ${episode.finalDuration || "—"} 秒` : "—");
   setFlowPill("final", episode.finalVideoUrl ? "已合成" : "未合成", episode.finalVideoUrl ? "ok" : "");
+
+  const branchFlags = flowBranchFlags(episode);
+  for (const id of FLOW_BRANCH_IDS) {
+    const tile = flowTileNode(id);
+    if (!tile) continue;
+    const enabled = branchFlags[id] !== false;
+    tile.classList.toggle("is-branch-off", !enabled);
+    const toggle = tile.querySelector(".flow-branch-toggle");
+    if (toggle) {
+      toggle.textContent = enabled ? "支线开" : "已忽略";
+      toggle.setAttribute("aria-checked", enabled ? "true" : "false");
+    }
+  }
 
   const frontier = filmFlowFrontier(episode, stats);
   for (const card of FLOW_CARDS) {
@@ -8109,8 +8559,6 @@ function renderFilm() {
     if (boardChapterEmpty) boardChapterEmpty.hidden = true;
     const toneButtonEmpty = $("#film-tone-btn");
     if (toneButtonEmpty) toneButtonEmpty.hidden = true;
-    const voiceButtonEmpty = $("#film-voice-btn");
-    if (voiceButtonEmpty) voiceButtonEmpty.hidden = true;
     const styleNoticeEmpty = $("#film-style-notice");
     if (styleNoticeEmpty) styleNoticeEmpty.hidden = true;
     closeAllFlowWindows();
@@ -8135,15 +8583,22 @@ function renderFilm() {
   }
   const voiceButton = $("#film-voice-btn");
   if (voiceButton) {
-    // VOICE moved to G:\harness\大肥鱼数字形象 on 2026-11-29.
-    voiceButton.hidden = true;
-    voiceButton.textContent = "配音已迁出";
+    // 07 视频卡上的配音入口（06 声音卡里还有一个）。带上配音进度，点哪都能开面板。
+    const summary = episode.voiceSummary;
+    voiceButton.hidden = false;
+    voiceButton.textContent = summary
+      ? `配音 / VOICE · ${summary.ready}/${summary.count} ↗`
+      : "配音 / VOICE ↗";
+    voiceButton.title = "逐句 TTS：声音卡、试听、时长适配、响度与 BGM ducking";
   }
   badge.textContent = status;
   badge.className = `film-status-badge${["generating"].includes(episode.status) ? " is-active" : ["cast_ready", "scenes_ready", "composed"].includes(episode.status) ? " is-done" : ""}`;
   const styleNotice = $("#film-style-notice");
   if (styleNotice) {
-    const pending = Boolean(state.film.styleDirty && ((episode.beats || []).length || (episode.cast || []).length));
+    const pending = Boolean(
+      (state.film.styleDirty || episode.styleStaleSince)
+        && ((episode.beats || []).length || (episode.cast || []).length),
+    );
     styleNotice.hidden = !pending;
     if (pending) {
       const label = $("#film-style-notice-label");
@@ -8230,167 +8685,1106 @@ async function openFilmEpisode(episodeId) {
   }
 }
 
-function voiceQcBlock(episode) {
-  const qc = episode.voiceQc || {};
-  if (!qc.lines) return "";
-  const rows = [
-    `<p><b>质检</b> 就绪 ${qc.ready ?? 0}/${qc.lines} 句 · 总 ${Number(qc.seconds || 0).toFixed(1)}s · 错误 ${qc.errors ?? 0} · 警告 ${qc.warnings ?? 0}</p>`,
-  ];
-  for (const issue of (qc.issues || []).slice(0, 8)) {
-    rows.push(`<p>${issue.level === "error" ? "⛔" : "⚠"} ${escapeHtml(issue.message || issue.code || "")}</p>`);
-  }
-  for (const item of (episode.voiceTimingWarnings || []).slice(0, 4)) {
-    rows.push(`<p>⚠ ${escapeHtml(item)}</p>`);
-  }
-  return `<div class="voice-plan-box voice-qc">${rows.join("")}</div>`;
+/* --------------------------------------------------------------------------
+   14b. voice panel — 声音卡 / 逐句试听 / 质检与适配
+
+   四个动作的语义（按钮上就这么写）：
+     生成/更新计划 = 免费，重建逐句计划
+     试配         = 1 次 TTS 请求，只合成这一句（覆盖这句现有的 take）
+     整集配音     = 按待配句数计费，只补没配/需重配/失败的句子
+     时长适配     = 免费（本地 ffmpeg），按镜头实测时长变速并回填镜头时长
+   -------------------------------------------------------------------------- */
+
+const VOICE_ENGINE_LABELS = {
+  "doubao-api": "豆包音频",
+  fake: "fake 占位",
+  "index-tts": "IndexTTS",
+  cosyvoice: "CosyVoice",
+  "gpt-sovits": "GPT-SoVITS",
+};
+
+const VOICE_CARD_HINTS = {
+  "doubao-api": "有官方 speaker ID 就填 ID；没有就点「设计音色」，生成一段参考音频存成自建音色——两种都能用。",
+  fake: "fake 出的是正弦波，只适合冒烟测试，不是配音。",
+  "index-tts": "零样本克隆：参考音频要 vault 内 3–10 秒干声，转写可留空。",
+  cosyvoice: "零样本克隆：参考音频要 vault 内 3–10 秒干声。",
+  "gpt-sovits": "需要参考音频 + 它的逐字转写，两样都填才能用。",
+};
+
+const VOICE_LINE_STATES = {
+  ready: { label: "已配", tone: "ok" },
+  draft: { label: "未配", tone: "idle" },
+  stale: { label: "需重配", tone: "warn" },
+  failed: { label: "失败", tone: "bad" },
+  missing_voice: { label: "缺声音", tone: "bad" },
+};
+
+const VOICE_PANEL_TABS = [
+  { id: "lines", label: "逐句试听" },
+  { id: "cards", label: "角色声音卡" },
+  { id: "lock", label: "定稿" },
+  { id: "qc", label: "质检与适配" },
+];
+
+const VOICE_GAP_SECONDS = 0.12;
+
+function voiceEngineLabel(name) {
+  return VOICE_ENGINE_LABELS[name] || name || "—";
 }
 
-/** 配音是后台任务（CPU 上 ~半分钟一句），这里只负责把进度轮出来。 */
-async function waitVoiceJob(episodeId, onTick) {
-  const started = Date.now();
-  for (;;) {
-    await new Promise((resolve) => setTimeout(resolve, 2500));
-    let status;
-    try {
-      status = await api(`/api/episodes/${encodeURIComponent(episodeId)}/voice/status`);
-    } catch (error) {
-      return { status: "failed", error: error.message };
+function voiceSeconds(value, digits = 1) {
+  const number = Number(value || 0);
+  return number > 0 ? `${number.toFixed(digits)}s` : "";
+}
+
+function voiceClock(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function voicePlanLines(episode) {
+  return Array.isArray(episode?.voicePlan?.lines) ? episode.voicePlan.lines : [];
+}
+
+function voiceSceneMap(episode) {
+  const map = new Map();
+  for (const scene of episode?.scenes || []) {
+    if (scene && !scene.trashed && scene.id !== undefined) map.set(String(scene.id), scene);
+  }
+  return map;
+}
+
+function voiceStateOf(line) {
+  return VOICE_LINE_STATES[line?.status] || { label: line?.status || "未知", tone: "idle" };
+}
+
+/** 这句在成片里占多长：有适配副本就用适配后的。 */
+function voiceLineSeconds(line, fitted = true) {
+  const value = fitted
+    ? (Number(line?.fitDuration) || Number(line?.duration) || 0)
+    : (Number(line?.duration) || 0);
+  return value > 0 ? value : 0;
+}
+
+/** 与 voice.py 的 _scene_need 同口径，UI 上先给个数。 */
+function voiceSceneNeed(lines, fitted = false) {
+  let total = 0;
+  let ready = 0;
+  let overlap = 0;
+  for (const line of lines) {
+    if (line.status !== "ready") continue;
+    ready += 1;
+    total += voiceLineSeconds(line, fitted);
+    total += Number(line.pauseBefore || 0) + Number(line.pauseAfter || 0);
+    overlap += Number(line.overlap || 0);
+  }
+  total -= overlap;
+  total += VOICE_GAP_SECONDS * Math.max(0, ready - 1);
+  return Math.max(0, total);
+}
+
+function voiceCounts(lines) {
+  const counts = { total: lines.length, ready: 0, draft: 0, stale: 0, failed: 0, missing: 0, placeholder: 0, pending: 0 };
+  for (const line of lines) {
+    if (line.status === "ready") {
+      counts.ready += 1;
+      if (line.placeholder) counts.placeholder += 1;
+    } else if (line.status === "stale") counts.stale += 1;
+    else if (line.status === "failed") counts.failed += 1;
+    else if (line.status === "missing_voice") counts.missing += 1;
+    else counts.draft += 1;
+  }
+  counts.pending = Math.max(0, counts.total - Math.max(0, counts.ready - counts.placeholder));
+  counts.realReady = Math.max(0, counts.ready - counts.placeholder);
+  return counts;
+}
+
+function voiceJobLabel(job) {
+  const done = Number(job?.done || 0);
+  const total = Number(job?.total || 0);
+  const speaker = job?.speaker ? ` · ${job.speaker}` : "";
+  const eta = voiceEta(job);
+  return `配音中 ${done}/${total}${speaker}${eta ? ` · ${eta}` : ""}${job?.stop ? " · 当前句完成后停止" : ""}`;
+}
+
+function voiceEta(job) {
+  const done = Number(job?.done || 0);
+  const total = Number(job?.total || 0);
+  const startedTs = Number(job?.startedTs || 0);
+  if (!startedTs || done <= 0 || total <= 0 || done >= total) return "";
+  const elapsed = Date.now() / 1000 - startedTs;
+  const per = elapsed / done;
+  const remain = Math.max(0, (total - done) * per);
+  if (!Number.isFinite(remain) || remain <= 0) return "";
+  return remain > 90 ? `预计还剩约 ${Math.round(remain / 60)} 分钟` : `预计还剩约 ${Math.round(remain)} 秒`;
+}
+
+const VOICE_GENDER_LABELS = { male: "男", female: "女", neutral: "中性", unknown: "未知", "": "" };
+const VOICE_AGE_LABELS = { child: "儿童", teen: "青少年", adult: "青年", middle: "中年", elder: "老年", "": "" };
+
+function voiceGenderLabel(value) {
+  return VOICE_GENDER_LABELS[value] || value || "";
+}
+
+function voiceLibraryEntries() {
+  const list = state.settings?.voiceLibrary;
+  return Array.isArray(list) ? list : [];
+}
+
+function voiceRecommendVoice(card, character) {
+  const gender = String(character?.characterGender || card?.voiceGender || "").toLowerCase();
+  const age = String(character?.characterAgeBand || "").toLowerCase();
+  const entries = voiceLibraryEntries().filter((entry) => entry && entry.id);
+  const match = (entry, withAge) => {
+    if (gender && entry.gender && entry.gender !== gender) return false;
+    if (withAge && age && entry.ageBand && entry.ageBand !== age) return false;
+    return true;
+  };
+  return (
+    entries.find((entry) => entry.default && match(entry, true))
+    || entries.find((entry) => match(entry, true))
+    || entries.find((entry) => entry.default && match(entry, false))
+    || entries.find((entry) => match(entry, false))
+    || null
+  );
+}
+
+function voiceGenderFromPeople(people) {
+  const text = (Array.isArray(people) ? people : []).join(" ");
+  const male = /男性|男生|男童|少年|哥哥|弟弟|父亲|爸爸|老爷|少爷|男主/.test(text);
+  const female = /女性|女生|女童|少女|姐姐|妹妹|母亲|妈妈|小姐|夫人|女主/.test(text);
+  if (male && !female) return "male";
+  if (female && !male) return "female";
+  return "";
+}
+
+function voicePanelCharacters(ctx) {
+  const lines = voicePlanLines(ctx.episode);
+  const map = new Map();
+  const touch = (id, name, inCast, people) => {
+    const key = String(id || name || "").trim();
+    if (!key) return null;
+    if (!map.has(key)) {
+      map.set(key, { id: key, name: String(name || key), inCast: Boolean(inCast), lines: [], card: null, people: people || [] });
     }
-    onTick?.(status);
-    if (status.status !== "running") return status;
-    if (Date.now() - started > 45 * 60 * 1000) return { ...status, status: "timeout" };
+    const entry = map.get(key);
+    if (inCast) entry.inCast = true;
+    if (people && people.length) entry.people = people;
+    if ((!entry.name || entry.name === entry.id) && name) entry.name = String(name);
+    return entry;
+  };
+  for (const member of ctx.episode?.cast || []) {
+    touch(member.characterId || member.name, member.name, true, member.people);
+  }
+  for (const line of lines) touch(line.characterId || line.speaker, line.speaker, false);
+  const list = [...map.values()];
+  for (const entry of list) {
+    entry.lines = lines.filter((line) => String(line.characterId || line.speaker || "") === entry.id);
+    entry.card = ctx.cards[entry.id] || null;
+    entry.engine = entry.card?.engine || entry.lines[0]?.engine || "";
+    entry.characterGender = entry.lines[0]?.characterGender || voiceGenderFromPeople(entry.people);
+    entry.characterAgeBand = entry.lines[0]?.characterAgeBand || "";
+    entry.voiceId = entry.lines[0]?.voiceId || "";
+    entry.voiceGender = entry.lines[0]?.voiceGender || "";
+    entry.genderConflict = entry.lines.some((line) => line.voiceGenderConflict);
+    entry.autoFixed = entry.lines.some((line) => line.voiceAutoFixed);
+    entry.voiceNote = entry.lines.find((line) => line.voiceNote)?.voiceNote || "";
+    // hasCard 只看服务端：本地新建的草稿卡还没保存时不该伪装成「建过卡」
+    entry.hasCard = Boolean(ctx.serverCards[entry.id]) || entry.lines.some((line) => line.hasCard);
+    entry.ready = entry.lines.filter((line) => line.status === "ready" && !line.placeholder).length;
+    entry.placeholder = entry.lines.filter((line) => line.placeholder).length;
+    entry.pending = Math.max(0, entry.lines.length - entry.ready - entry.placeholder);
+    entry.missing = entry.lines.filter((line) => line.status === "missing_voice");
+    const stamps = [];
+    let hasTake = false;
+    let staleOnly = false;
+    for (const line of entry.lines) {
+      const readyTakes = (line.takes || []).filter((take) => take.status === "ready" && take.wav);
+      if (!readyTakes.length) continue;
+      hasTake = true;
+      const current = readyTakes.filter((take) => !take.stamp || !line.stamp || take.stamp === line.stamp);
+      const stale = readyTakes.filter((take) => take.stamp && line.stamp && take.stamp !== line.stamp);
+      for (const take of current) if (take.created) stamps.push(take.created);
+      if (!current.length && stale.length) {
+        staleOnly = true;
+        for (const take of stale) if (take.created) stamps.push(take.created);
+      }
+      if (!readyTakes.some((take) => take.created) && line.created) stamps.push(line.created);
+    }
+    stamps.sort();
+    const seconds = entry.lines.find((line) => line.status === "ready")?.duration || 0;
+    entry.lastTrial = hasTake && stamps.length ? { at: stamps[stamps.length - 1], seconds, stale: staleOnly } : null;
+  }
+  return list.sort(
+    (a, b) => (b.lines.length - a.lines.length) || String(a.name).localeCompare(String(b.name), "zh"),
+  );
+}
+
+function voiceEngineBadge(name, ctx) {
+  if (name === "fake") return { tone: "warn", text: "占位引擎（不是真配音）" };
+  if (name === "doubao-api") {
+    const configured = Boolean(state.settings?.hasDoubaoAudioKey || state.settings?.hasApiKey);
+    return configured
+      ? { tone: "ok", text: "方舟 Key 已配置" }
+      : { tone: "bad", text: "缺方舟 Key，去设置里填" };
+  }
+  const info = (ctx.localEngines?.engines || []).find((item) => item.name === name);
+  if (!info) return { tone: "idle", text: "本地状态未知" };
+  const last = info.lastRun || {};
+  if (last.ok === false) {
+    return {
+      tone: "bad",
+      text: `上次试跑跑不动${last.errorCode ? `（${last.errorCode}）` : ""}`,
+    };
+  }
+  if (last.ok) return { tone: "ok", text: `上次试跑通过 · ${voiceSeconds(last.seconds)}` };
+  if (!info.installed) return { tone: "idle", text: "模型没装齐" };
+  if (!info.pythonReady) return { tone: "bad", text: "解释器路径不对" };
+  return { tone: "idle", text: "还没试跑过" };
+}
+
+function voiceLineUrl(ctx, lineId, options = {}) {
+  const params = new URLSearchParams({ line: String(lineId || ""), t: String(Date.now()) });
+  if (options.take) params.set("take", String(options.take));
+  if (options.raw) params.set("raw", "1");
+  return `/api/episodes/${encodeURIComponent(ctx.episode.id)}/voice/audio?${params.toString()}`;
+}
+
+function voiceStopPlayback(ctx) {
+  if (ctx.audio) {
+    try { ctx.audio.pause(); } catch { /* noop */ }
+    ctx.audio = null;
+  }
+  if (ctx.timer) {
+    window.clearTimeout(ctx.timer);
+    ctx.timer = 0;
+  }
+  ctx.playingLine = "";
+}
+
+function voicePlayUrl(ctx, url, lineId) {
+  voiceStopPlayback(ctx);
+  try {
+    const audio = new Audio(url);
+    audio.addEventListener("ended", () => {
+      if (ctx.audio === audio) ctx.playingLine = "";
+    });
+    ctx.audio = audio;
+    ctx.playingLine = lineId || "";
+    audio.play().catch(() => toast("这一句还播不了（文件可能还没落盘）。", "error", 4000));
+  } catch {
+    toast("浏览器不支持音频播放。", "error", 4000);
   }
 }
 
-async function openFilmVoice() {
-  const episode = state.film.episode;
-  if (!episode) return;
-  let cards = {};
-  try {
-    const data = await api("/api/voices");
-    cards = Object.fromEntries((data.voices || []).map((card) => [card.characterId, card]));
-  } catch (error) {
-    console.warn("voice cards failed", error);
-  }
-  const cast = episode.cast || [];
-  const summary = episode.voiceSummary;
-  const engines = ["fake", "index-tts", "cosyvoice", "gpt-sovits"];
-  const body = `
-    <div class="voice-editor">
-      <p class="field-hint">每个角色一张声音卡：参考音频放在 vault 下，引擎按角色选。GPT-SoVITS 需要参考音频的转写；IndexTTS / CosyVoice 走零样本。</p>
-      <label class="voice-mode-toggle"><span>合成音频</span>
-        <select id="voice-tts-mode">
-          <option value="native"${(episode.settings?.audioMode || "native") === "native" ? " selected" : ""}>保留视频原声</option>
-          <option value="tts_post"${episode.settings?.audioMode === "tts_post" ? " selected" : ""}>整条替换为配音</option>
-          <option value="tts_post_keep_bed"${episode.settings?.audioMode === "tts_post_keep_bed" ? " selected" : ""}>保留环境声，只换对白</option>
-        </select>
-      </label>
-      ${cast.length ? cast.map((member) => {
-        const id = member.characterId || member.name;
-        const card = cards[id] || {};
-        return `<div class="voice-row" data-voice-id="${escapeAttr(id)}" data-voice-name="${escapeAttr(member.name || "")}">
-          <strong>${escapeHtml(member.name || id)}</strong>
-          <select data-voice-engine>
-            ${engines.map((name) => `<option value="${name}"${(card.engine || "fake") === name ? " selected" : ""}>${name === "fake" ? "fake（试跑）" : name}</option>`).join("")}
-          </select>
-          <input data-voice-ref maxlength="240" placeholder="voices/refs/xxx.wav" value="${escapeAttr(card.refAudio || "")}">
-          <input data-voice-reftext maxlength="240" placeholder="参考音频转写（GPT-SoVITS 必填）" value="${escapeAttr(card.refText || "")}">
-          <button type="button" class="button button-ghost" data-voice-save>保存</button>
-        </div>`;
-      }).join("") : `<p class="field-hint">还没有角色；先分析章节。</p>`}
-      <div class="voice-plan-box">
-        <b>配音计划</b>
-        <span>${summary ? `${summary.ready}/${summary.count} 句 · ${summary.duration || 0}s · ${summary.status}` : "还没有生成"}</span>
-        ${(summary?.warnings || []).slice(0, 4).map((item) => `<p>⚠ ${escapeHtml(item)}</p>`).join("")}
-      </div>
-      ${(episode.voicePlan?.lines || []).length ? `<div class="voice-lines">
-        <div class="voice-lines-head">逐句配音 <span>状态 / 实测时长 · 试听 · 气口、抢话与表演提示</span></div>
-        ${(episode.voicePlan.lines || []).map((line) => {
-          const perf = line.performance || {};
-          const takes = Array.isArray(line.takes) ? line.takes : [];
-          const seconds = Number(line.fitDuration || line.duration || 0);
-          const stateLabel = line.status === "ready"
-            ? `${seconds ? seconds.toFixed(1) : "?"}s${line.fitRate ? ` · ×${Number(line.fitRate).toFixed(2)}` : ""}`
-            : (line.status || "draft");
-          return `<div class="voice-line" data-voice-line-id="${escapeAttr(line.id || "")}">
-            <strong>${escapeHtml(line.speaker || "")}</strong>
-            <span class="voice-line-text" title="${escapeAttr(line.text || "")}">${escapeHtml(line.text || "")}</span>
-            <span class="voice-line-state${line.status === "ready" ? " is-ready" : ""}" title="${escapeAttr(line.error || "")}">${escapeHtml(stateLabel)}</span>
-            ${line.status === "ready" ? `<button type="button" class="text-link" data-voice-play="${escapeAttr(line.id || "")}">试听</button>` : ""}
-            <label>前停<input type="number" min="0" max="1.5" step="0.05" data-voice-pause-before value="${escapeAttr(line.pauseBefore ?? 0.15)}"></label>
-            <label>后停<input type="number" min="0" max="1.5" step="0.05" data-voice-pause-after value="${escapeAttr(line.pauseAfter ?? 0.15)}"></label>
-            <label>抢话<input type="number" min="0" max="1" step="0.05" data-voice-overlap value="${escapeAttr(line.overlap ?? 0)}"></label>
-            <input data-voice-direction maxlength="300" placeholder="表演提示：半笑、压低、尾音收住…" value="${escapeAttr(perf.direction || "")}">
-            <select data-voice-take title="选中的 take">
-              <option value="">自动</option>
-              ${takes.map((take) => `<option value="${escapeAttr(take.id || "")}"${line.selectedTakeId === take.id ? " selected" : ""}>${escapeHtml(take.id || "")} · ${escapeAttr(take.duration || 0)}s</option>`).join("")}
-            </select>
-          </div>`;
-        }).join("")}
-      </div>` : ""}
-      ${voiceQcBlock(episode)}
-      <p class="field-hint">合成只影响声音；成片合成时选 <code>tts_post</code> 才会用这套配音替换视频原声。已生成的视频不需要重做：超长的句子会先按 ≤1.18× 变速塞进镜头，塞不进会标红并建议重生成这一镜。</p>
-    </div>`;
-  openModal({
-    kicker: "VOICE / 配音",
-    title: `配音 · ${escapeHtml(episode.title || "未命名")}`,
-    lede: "先给角色建声音卡，再生成计划；合成时按句输出 WAV，字幕和镜头时长按真实音频回填。",
-    body,
-    wide: true,
-    footer: `<span class="foot-note">参考音频只读本地 vault 文件；不会上传到云端（除非引擎 worker 自己调用 API）</span><div class="modal-foot-actions">
-      <button type="button" class="button button-ghost" data-modal-close="1">关闭</button>
-      <button type="button" class="button button-outline" id="voice-stems-btn" title="把每镜原声拆成人声/音效/音乐，保留环境声时用">分轨</button>
-      <button type="button" class="button button-outline" id="voice-fit-btn">时长适配</button>
-      <button type="button" class="button button-outline" id="voice-performance-btn">保存表演</button>
-      <button type="button" class="button button-outline" id="voice-plan-btn">生成计划</button>
-      <button type="button" class="button button-accent" id="voice-synth-btn">开始配音</button>
-    </div>`,
-    onMount: (layer) => {
-      const saveCards = async () => {
-        for (const row of $$("[data-voice-id]", layer)) {
-          const id = row.dataset.voiceId;
-          await api(`/api/voices/${encodeURIComponent(id)}`, {
-            method: "PUT",
-            body: {
-              characterId: id,
-              name: row.dataset.voiceName || "",
-              engine: $("[data-voice-engine]", row)?.value || "fake",
-              refAudio: $("[data-voice-ref]", row)?.value.trim() || "",
-              refText: $("[data-voice-reftext]", row)?.value.trim() || "",
-            },
-          });
-        }
-      };
-      $("#voice-tts-mode", layer)?.addEventListener("change", async (event) => {
-        const value = event.target.value;
-        try {
-          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/mode`, {
-            method: "POST",
-            body: { mode: value },
-          });
-          state.film.episode = data.episode;
-          const labels = {
-            native: "合成时保留视频原声。",
-            tts_post: "合成时用配音整条替换原声。",
-            tts_post_keep_bed: "合成时保留环境声与音乐，只替换对白。",
-          };
-          toast(labels[value] || "已更新。", "success", 4000);
-        } catch (error) {
-          toast(error.message, "error", 5000);
-        }
+/** 整场连听：按句顺序排队播，句间按后停留白。 */
+function voicePlayQueue(ctx, items) {
+  voiceStopPlayback(ctx);
+  const next = (index) => {
+    if (index >= items.length || !ctx.alive) return;
+    const item = items[index];
+    try {
+      const audio = new Audio(item.url);
+      ctx.audio = audio;
+      ctx.playingLine = item.lineId;
+      audio.addEventListener("ended", () => {
+        ctx.audio = null;
+        ctx.timer = window.setTimeout(() => next(index + 1), Math.round(Math.max(0, item.gap) * 1000) + 60);
       });
-      $("#voice-stems-btn", layer)?.addEventListener("click", async (event) => {
-        const button = event.currentTarget;
-        button.disabled = true;
-        button.textContent = "分轨中…";
+      audio.addEventListener("error", () => next(index + 1));
+      audio.play().catch(() => next(index + 1));
+    } catch {
+      next(index + 1);
+    }
+  };
+  next(0);
+}
+
+function voiceStatusBarHtml(ctx) {
+  const episode = ctx.episode;
+  const counts = voiceCounts(voicePlanLines(episode));
+  const mode = episode.settings?.audioMode || "native";
+  const fit = episode.voiceFit || {};
+  const fitRows = Array.isArray(fit.scenes) ? fit.scenes : [];
+  const speeded = fitRows.filter((row) => Number(row.speed || 1) > 1.001).length;
+  const overflow = (Array.isArray(fit.overflow) ? fit.overflow : []).length;
+  const engineName = state.settings?.voiceEngine || "";
+  const running = ctx.job?.status === "running";
+  const modeWarn = mode === "native" && counts.ready > 0;
+  const dirtyTotal = ctx.dirtyLines.size + ctx.dirtyCards.size;
+  return `<div class="vp-status">
+    <div class="vp-status-row">
+      <span class="vp-stat"><b>${counts.total}</b> 句</span>
+      <span class="vp-stat is-ok"><b>${counts.realReady}</b> 已配</span>
+      <span class="vp-stat is-warn"><b>${counts.pending}</b> 待配</span>
+      ${counts.placeholder ? `<span class="vp-stat is-bad" title="正弦波占位，整集配音会把它们重录成真音频"><b>${counts.placeholder}</b> 句占位音</span>` : ""}
+      ${counts.stale ? `<span class="vp-stat is-warn"><b>${counts.stale}</b> 需重配</span>` : ""}
+      ${counts.missing ? `<span class="vp-stat is-bad"><b>${counts.missing}</b> 缺声音</span>` : ""}
+      ${counts.failed ? `<span class="vp-stat is-bad"><b>${counts.failed}</b> 失败</span>` : ""}
+      <span class="vp-stat ${ctx.episode.voicePlan?.locked ? "is-ok" : "is-warn"}" title="定稿后才允许整集配音">${ctx.episode.voicePlan?.locked ? "已定稿" : "未定稿"}</span>
+      <span class="vp-stat is-dim">语速分段 ${ctx.episode.voiceSummary?.paced ?? 0}/${ctx.episode.voiceSummary?.count ?? 0}</span>
+      <span class="vp-stat is-dim">默认引擎：${escapeHtml(voiceEngineLabel(engineName))}</span>
+    </div>
+    <div class="vp-mode${modeWarn ? " is-warn" : ""}">
+      <span class="vp-mode-label">合成模式</span>
+      <select data-vp-mode>
+        <option value="native"${mode === "native" ? " selected" : ""}>保留视频原声</option>
+        <option value="tts_post"${mode === "tts_post" ? " selected" : ""}>整条替换为配音</option>
+        <option value="tts_post_keep_bed"${mode === "tts_post_keep_bed" ? " selected" : ""}>保留环境声，只换对白</option>
+      </select>
+      ${modeWarn
+        ? `<span class="vp-mode-warn">⚠ 成片会保留视频原声，这套配音不会进片</span><button type="button" class="text-link" data-vp-action="mode-replace">改成「整条替换」</button>`
+        : mode === "tts_post_keep_bed"
+          ? `<button type="button" class="text-link" data-vp-action="stems" title="用 Seed-Audio 把每镜原声拆成人声/音效/音乐（计费）">分轨</button>`
+          : ""}
+    </div>
+    <div class="vp-fitline">
+      <span>时长适配：${speeded} 镜变速 · ${overflow ? `<b class="is-bad">${overflow} 镜塞不进</b>` : "0 镜塞不进"}</span>
+      ${fit.updated ? `<span class="is-dim">更新于 ${escapeHtml(voiceClock(fit.updated))}</span>` : `<span class="is-dim">还没适配过</span>`}
+      <button type="button" class="text-link" data-vp-action="fit">适配一次</button>
+    </div>
+    <div class="vp-dirty" id="vp-dirty-note"${dirtyTotal ? "" : " hidden"}>有未保存的修改：${ctx.dirtyLines.size} 处表演/语速 · ${ctx.dirtyCards.size} 张声音卡</div>
+    ${running ? `<div class="vp-progress" id="vp-progress">${escapeHtml(voiceJobLabel(ctx.job))}</div>` : ""}
+  </div>`;
+}
+
+function voiceGroupStats(groupLines, sceneMap) {
+  const byScene = new Map();
+  for (const line of groupLines) {
+    const key = String(line.sceneId || "");
+    if (!byScene.has(key)) byScene.set(key, []);
+    byScene.get(key).push(line);
+  }
+  let shots = 0;
+  let need = 0;
+  let over = 0;
+  for (const [sceneId, sceneLines] of byScene) {
+    shots += 1;
+    const scene = sceneMap.get(sceneId) || {};
+    const play = Number(scene.duration || 0);
+    const sceneNeed = voiceSceneNeed(sceneLines, false);
+    need += sceneNeed;
+    if (play > 0 && sceneNeed > play + 0.02) over += 1;
+  }
+  return { shots, need, over };
+}
+
+function voiceLineRowHtml(line, ctx, options = {}) {
+  const placeholder = Boolean(line.placeholder);
+  const state = placeholder && line.status === "ready"
+    ? { label: "占位音", tone: "bad" }
+    : (line.voiceGenderConflict
+      ? { label: "音色不符", tone: "bad" }
+      : (line.status === "missing_voice" && /性别/.test(line.error || "")
+        ? { label: "缺性别", tone: "bad" }
+        : voiceStateOf(line)));
+  const seconds = voiceLineSeconds(line, true);
+  const fitRate = Number(line.fitRate || 0);
+  const takes = (line.takes || []).filter((take) => take.status === "ready");
+  const selected = line.selectedTakeId || takes[0]?.id || "";
+  const otherTakes = takes.filter((take) => take.id !== selected);
+  const expanded = ctx.expandedLines.has(String(line.id));
+  const sceneTitle = options.showShot ? String(options.sceneTitle || "").slice(0, 12) : "";
+  return `<div class="vp-line${ctx.highlight === line.id ? " is-flash" : ""}" data-vp-line="${escapeAttr(line.id || "")}">
+    <div class="vp-line-main">
+      ${sceneTitle ? `<span class="vp-shot" title="${escapeAttr(options.sceneTitle || "")}">${escapeHtml(sceneTitle)}</span>` : ""}
+      <span class="vp-speaker">${escapeHtml(line.speaker || "—")}</span>
+      <span class="vp-text" title="${escapeAttr(line.text || "")}">${escapeHtml(line.text || "")}</span>
+      <span class="vp-chip is-${state.tone}" title="${escapeAttr(line.error || "")}">${escapeHtml(state.label)}</span>
+      ${seconds && (line.status === "ready" || line.status === "stale") ? `<span class="vp-chip is-dim">${voiceSeconds(seconds)}${fitRate > 1.001 ? ` · ×${fitRate.toFixed(2)}` : ""}</span>` : ""}
+      ${line.estimate?.seconds ? `<span class="vp-chip is-dim" title="按分句语速估的时长">预计 ${voiceSeconds(line.estimate.seconds)}</span>` : ""}
+      ${line.voiceUncertain && line.status !== "missing_voice" ? `<span class="vp-chip is-warn" title="这个角色还没标性别，用的是卡上写死的音色，可能不对">性别未定</span>` : ""}
+      ${line.voiceAutoFixed ? `<span class="vp-chip is-warn" title="${escapeAttr(line.voiceNote || "卡上音色性别不对，已按角色性别自动改配")}">已自动改配</span>` : ""}
+      ${line.hasCard === false ? `<span class="vp-chip is-warn" title="这句话的角色在 vault 里还没有声音卡">未建卡</span>` : ""}
+      <span class="vp-line-actions">
+        ${line.status === "ready" ? `<button type="button" class="text-link" data-vp-action="play" data-line="${escapeAttr(line.id)}" data-raw="0">试听</button>` : ""}
+        ${line.fitWav ? `<button type="button" class="text-link" data-vp-action="play" data-line="${escapeAttr(line.id)}" data-raw="1" title="变速前的原始 take">原速</button>` : ""}
+        <button type="button" class="text-link" data-vp-action="preview" data-line="${escapeAttr(line.id)}" title="只合成这一句：约 60 秒、1 次请求，会覆盖这句现在的 take">试配</button>
+        <button type="button" class="text-link" data-vp-action="toggle-tune" data-line="${escapeAttr(line.id)}" title="前停 / 后停 / 抢话 / 表演提示">气口${expanded ? "▴" : "▾"}</button>
+      </span>
+    </div>
+    ${takes.length ? `<div class="vp-takes"><span class="vp-takes-label">take</span>${takes.map((take) => {
+      const staleTake = Boolean(take.stamp && line.stamp && take.stamp !== line.stamp);
+      return `<button type="button" class="vp-take${take.id === selected ? " is-selected" : ""}${take.provider === "fake" ? " is-placeholder" : ""}${staleTake ? " is-stale" : ""}" data-vp-action="play-take" data-line="${escapeAttr(line.id)}" data-take="${escapeAttr(take.id)}" title="${escapeAttr(`${take.provider || "旧 take"} · ${voiceSeconds(take.duration)}${take.id === selected ? " · 正在使用" : ""}${staleTake ? " · 旧音色/旧表演，需重配" : ""}`)}">${escapeHtml(take.id)} · ${voiceSeconds(take.duration)}${take.id === selected ? " ✓" : ""}</button>`;
+    }).join("")}${otherTakes.map((take) => `<button type="button" class="vp-take-use" data-vp-action="select-take" data-line="${escapeAttr(line.id)}" data-take="${escapeAttr(take.id)}">改用 ${escapeHtml(take.id)}</button>`).join("")}</div>` : ""}
+    ${expanded && Array.isArray(line.segments) && line.segments.length ? `<div class="vp-segments">
+      <span class="vp-takes-label">语速分段</span>
+      ${line.segments.map((seg, index) => `<span class="vp-segment">
+        <b title="${escapeAttr(seg.text || "")}">${escapeHtml(String(seg.text || "").slice(0, 12))}</b>
+        <input type="number" min="0.7" max="1.6" step="0.01" data-vp-segment-field data-line="${escapeAttr(line.id)}" data-segment-index="${index}" value="${escapeAttr(seg.rate ?? 1)}" title="这一段相对常态的倍率">
+        <em>${Number(line.estimate?.segments?.[index]?.seconds || 0).toFixed(1)}s</em>
+      </span>`).join("")}
+    </div>` : ""}
+    ${expanded ? `<div class="vp-tune">
+      <label>前停<input type="number" min="0" max="1.5" step="0.05" data-vp-line-field="pauseBefore" data-line="${escapeAttr(line.id)}" value="${escapeAttr(line.pauseBefore ?? 0.15)}"></label>
+      <label>后停<input type="number" min="0" max="1.5" step="0.05" data-vp-line-field="pauseAfter" data-line="${escapeAttr(line.id)}" value="${escapeAttr(line.pauseAfter ?? 0.15)}"></label>
+      <label>抢话<input type="number" min="0" max="1" step="0.05" data-vp-line-field="overlap" data-line="${escapeAttr(line.id)}" value="${escapeAttr(line.overlap ?? 0)}"></label>
+      <label class="vp-direction">表演提示<input type="text" maxlength="300" data-vp-line-field="direction" data-line="${escapeAttr(line.id)}" value="${escapeAttr(line.performance?.direction || "")}" placeholder="半笑、压低、尾音收住…"></label>
+    </div>` : ""}
+  </div>`;
+}
+
+function voiceGroups(ctx) {
+  const lines = voicePlanLines(ctx.episode);
+  const sceneBeat = new Map();
+  for (const beat of ctx.episode.beats || []) {
+    if (!beat || !beat.id) continue;
+    for (const sceneId of beat.sceneIds || []) sceneBeat.set(String(sceneId), beat);
+  }
+  const order = [];
+  const groups = new Map();
+  for (const line of lines) {
+    const sceneId = String(line.sceneId || "");
+    const beat = sceneBeat.get(sceneId);
+    const key = beat ? `beat:${beat.id}` : `scene:${sceneId}`;
+    if (!groups.has(key)) {
+      groups.set(key, { key, beat, lines: [] });
+      order.push(key);
+    }
+    groups.get(key).lines.push(line);
+  }
+  return order.map((key) => groups.get(key));
+}
+
+function voiceGroupLines(ctx, key) {
+  return voiceGroups(ctx).find((group) => group.key === key)?.lines || [];
+}
+
+function voiceLinesPaneHtml(ctx) {
+  const lines = voicePlanLines(ctx.episode);
+  if (!lines.length) {
+    return `<div class="vp-empty">还没有逐句计划。点底部「生成 / 更新计划」，按现在的台词和声音卡算一份（免费）。</div>`;
+  }
+  const sceneMap = voiceSceneMap(ctx.episode);
+  return `<div class="vp-groups">${voiceGroups(ctx).map((group) => {
+    const groupLines = group.lines;
+    const collapsed = ctx.collapsed.has(group.key);
+    const stats = voiceGroupStats(groupLines, sceneMap);
+    const readyLines = groupLines.filter((line) => line.status === "ready");
+    const firstSceneId = String(groupLines[0]?.sceneId || "");
+    const firstScene = sceneMap.get(firstSceneId) || {};
+    const title = group.beat?.title || firstScene.title || firstSceneId || "未分场";
+    const meta = stats.shots === 1
+      ? `镜 ${Number(firstScene.duration || 0) ? `${Number(firstScene.duration).toFixed(1)}s` : "待定"} · ${readyLines.length ? `需 ${stats.need.toFixed(1)}s` : "还没配"} · ${groupLines.length} 句`
+      : `${stats.shots} 镜 · ${groupLines.length} 句${readyLines.length ? "" : " · 还没配"}${stats.over ? ` · <b class="is-bad">${stats.over} 句超出镜头</b>` : ""}`;
+    return `<section class="vp-group">
+      <header class="vp-group-head">
+        <button type="button" class="vp-caret" data-vp-action="toggle-group" data-scene="${escapeAttr(group.key)}" aria-label="折叠这一组">${collapsed ? "▸" : "▾"}</button>
+        <b title="${escapeAttr(String(title))}">${escapeHtml(String(title).slice(0, 22))}</b>
+        <span class="vp-group-meta">${meta}</span>
+        <span class="vp-group-actions">
+          ${readyLines.length ? `<button type="button" class="text-link" data-vp-action="play-scene" data-scene="${escapeAttr(group.key)}">连听这一组</button>` : ""}
+        </span>
+      </header>
+      ${collapsed ? "" : `<div class="vp-lines">${groupLines.map((line) => voiceLineRowHtml(line, ctx, {
+        showShot: stats.shots > 1,
+        sceneTitle: sceneMap.get(String(line.sceneId || ""))?.title || "",
+      })).join("")}</div>`}
+    </section>`;
+  }).join("")}</div>`;
+}
+
+function voiceCardsPaneHtml(ctx) {
+  const characters = voicePanelCharacters(ctx);
+  if (!characters.length) return `<div class="vp-empty">还没有角色。先在分镜里确认人物表。</div>`;
+  const engines = ["doubao-api", "fake", "index-tts", "cosyvoice", "gpt-sovits"];
+  return `<div class="vp-cards">${characters.map((entry) => {
+    const card = entry.card || {};
+    const engine = card.engine || entry.engine || "doubao-api";
+    const badge = voiceEngineBadge(engine, ctx);
+    const trial = entry.lastTrial;
+    const dirty = ctx.dirtyCards.has(entry.id);
+    const need = entry.missing[0]?.error || "";
+    const usage = entry.lines.length
+      ? `用于 ${entry.lines.length} 句 · 已配 ${entry.ready}${entry.placeholder ? ` · 占位 ${entry.placeholder}` : ""}${entry.pending ? ` · 待配 ${entry.pending}` : ""}`
+      : "剧本里还没有台词";
+    // 引擎决定哪些字段有意义：豆包只要音色 ID，本地克隆引擎要参考音频，GPT-SoVITS 还要转写。
+    const isDoubao = engine === "doubao-api";
+    const isFake = engine === "fake";
+    const isLocal = !isDoubao && !isFake;
+    const showSpeaker = isDoubao || Boolean(card.doubaoVoice);
+    const showRef = isLocal || Boolean(card.refAudio);
+    const showRefText = engine === "gpt-sovits" || Boolean(card.refText);
+    return `<article class="vp-card${dirty ? " is-dirty" : ""}" data-vp-card="${escapeAttr(entry.id)}" data-vp-name="${escapeAttr(entry.name)}">
+      <header class="vp-card-head">
+        <b>${escapeHtml(entry.name)}</b>
+        ${entry.inCast ? "" : `<span class="vp-chip is-warn" title="不在 cast 表里（旁白 / 临时角色），用的是说话人名下的卡">未入 cast</span>`}
+        ${entry.genderConflict ? `<span class="vp-chip is-bad" title="卡上的音色性别和角色不符，定稿会拦下">音色性别不符</span>` : ""}
+        ${!entry.characterGender && !card.voiceGender ? `<span class="vp-chip is-warn" title="这个角色没有性别信息（不在 cast 表里），先在「声线细节」里标一下">未标性别</span>` : ""}
+        ${card.voiceInference?.source === "ai" ? `<span class="vp-chip is-dim" title="${escapeAttr(card.voiceInference.reason || "")}">AI 推断</span>` : ""}
+        ${card.voiceDesign?.wav ? `<span class="vp-chip is-ok" title="${escapeAttr(card.voiceDesign.hint || "")}">自建音色</span>` : ""}
+        ${card.voicePreset ? `<span class="vp-chip is-dim" title="按原型预设补的声线（可手改）">${escapeHtml(card.voicePreset)}</span>` : ""}
+        ${Array.isArray(card.voicePool?.users) && card.voicePool.users.length > 1 ? `<span class="vp-chip is-dim" title="群演音色池：${escapeAttr(card.voicePool.users.join("、"))}">群演音色 · ${card.voicePool.users.length}人共用</span>` : ""}
+        ${entry.autoFixed ? `<span class="vp-chip is-warn" title="${escapeAttr(entry.voiceNote || "")}">已自动改配</span>` : ""}
+        <span class="vp-card-usage">${escapeHtml(usage)}</span>
+        <span class="vp-chip is-${trial ? "ok" : "idle"}">${trial ? `试听过 · ${escapeHtml(voiceClock(trial.at))}${trial.seconds ? ` · ${voiceSeconds(trial.seconds)}` : ""}${trial.stale ? " · 旧音色" : ""}` : "还没试听过"}</span>
+      </header>
+      ${need ? `<p class="vp-card-need">⚠ ${escapeHtml(need)}</p>` : ""}
+      <div class="vp-card-body">
+        <label>引擎<select data-vp-card-field="engine">${engines.map((name) => `<option value="${name}"${engine === name ? " selected" : ""}>${escapeHtml(voiceEngineLabel(name))}</option>`).join("")}</select></label>
+        <span class="vp-engine-badge is-${badge.tone}">${escapeHtml(badge.text)}</span>
+        ${showSpeaker ? `<label class="${showRef ? "" : "vp-wide"}">豆包音色 ID<input type="text" maxlength="120" data-vp-card-field="doubaoVoice" value="${escapeAttr(card.doubaoVoice || "")}" placeholder="留空 = 用自建音色 / 音色库"><button type="button" class="vp-mini" data-vp-action="recommend-voice" data-card="${escapeAttr(entry.id)}" title="按角色的性别/年龄从音色库挑一条">推荐音色</button></label>` : ""}
+        ${showRef ? `<label class="${showSpeaker ? "" : "vp-wide"}">参考音频<input type="text" maxlength="240" data-vp-card-field="refAudio" value="${escapeAttr(card.refAudio || "")}" placeholder="voices/refs/xxx.wav"></label>` : ""}
+        ${showRefText ? `<label class="vp-full">参考音频转写<input type="text" maxlength="240" data-vp-card-field="refText" value="${escapeAttr(card.refText || "")}" placeholder="GPT-SoVITS 必填：这段参考音频说了什么"></label>` : ""}
+      </div>
+      <div class="vp-preset-pick">
+        <span class="vp-hint">音色卡</span>
+        <select data-vp-preset-select="${escapeAttr(entry.id)}">
+          <option value="">（不套用）</option>
+          ${(ctx.presets || []).map((preset) => `<option value="${escapeAttr(preset.id)}"${card.voicePreset === preset.label ? " selected" : ""}>${escapeHtml(preset.label)} · ${escapeHtml(preset.category)}</option>`).join("")}
+        </select>
+        <button type="button" class="button button-outline" data-vp-action="apply-preset" data-card="${escapeAttr(entry.id)}">套用</button>
+        <span class="vp-preset-summary">${escapeHtml(voicePresetSummary(ctx, card.voicePreset))}</span>
+      </div>
+      <details class="vp-profile"${entry.genderConflict ? " open" : ""}>
+        <summary>声线细节 · ${escapeHtml([voiceGenderLabel(card.voiceGender || entry.characterGender), card.voiceProfile?.pitch, card.voiceProfile?.texture].filter(Boolean).join(" · ") || "未填")}</summary>
+        <div class="vp-profile-grid">
+          <label>性别<select data-vp-card-field="voiceGender">
+            <option value=""${!card.voiceGender ? " selected" : ""}>自动（从音色 ID 推断）</option>
+            <option value="male"${card.voiceGender === "male" ? " selected" : ""}>男</option>
+            <option value="female"${card.voiceGender === "female" ? " selected" : ""}>女</option>
+            <option value="neutral"${card.voiceGender === "neutral" ? " selected" : ""}>中性</option>
+          </select></label>
+          <label>年龄带<select data-vp-card-field="voiceAgeBand">
+            <option value=""${!card.voiceAgeBand ? " selected" : ""}>未知</option>
+            <option value="child"${card.voiceAgeBand === "child" ? " selected" : ""}>儿童</option>
+            <option value="teen"${card.voiceAgeBand === "teen" ? " selected" : ""}>青少年</option>
+            <option value="adult"${card.voiceAgeBand === "adult" ? " selected" : ""}>青年</option>
+            <option value="middle"${card.voiceAgeBand === "middle" ? " selected" : ""}>中年</option>
+            <option value="elder"${card.voiceAgeBand === "elder" ? " selected" : ""}>老年</option>
+          </select></label>
+          <label>音高<input type="text" maxlength="40" data-vp-card-field="voiceProfile.pitch" value="${escapeAttr(card.voiceProfile?.pitch || "")}" placeholder="中低 / 低 / 高"></label>
+          <label>质感<input type="text" maxlength="40" data-vp-card-field="voiceProfile.texture" value="${escapeAttr(card.voiceProfile?.texture || "")}" placeholder="略沙 / 气声 / 清亮"></label>
+          <label>能量<input type="text" maxlength="40" data-vp-card-field="voiceProfile.energy" value="${escapeAttr(card.voiceProfile?.energy || "")}" placeholder="收着说 / 放开"></label>
+          <label>口音<input type="text" maxlength="60" data-vp-card-field="voiceProfile.accent" value="${escapeAttr(card.voiceProfile?.accent || "")}" placeholder="普通话 / 文白夹杂"></label>
+          <label>语速基线<input type="number" min="0.7" max="1.3" step="0.01" data-vp-card-field="voiceProfile.baseRate" value="${escapeAttr(card.voiceProfile?.baseRate ?? 1)}"></label>
+          <label>口头禅<input type="text" maxlength="60" data-vp-card-field="catchphrase" value="${escapeAttr(card.catchphrase || "")}" placeholder="汝等 / 罢了"></label>
+          <label>默认情绪<input type="text" maxlength="80" data-vp-card-field="defaultEmotion" value="${escapeAttr(card.defaultEmotion || "")}" placeholder="压抑的坚决，不笑"></label>
+        </div>
+        <p class="vp-profile-note">音高/质感/能量会写进 Seed-Audio 的「角色画像」，语速基线乘在每句的 rate 上。</p>
+      </details>
+      ${card.voiceDesign?.wav ? `<p class="vp-infer vp-design">自建音色：${escapeHtml(String(card.voiceDesign.seconds || "?"))}s · ${escapeHtml(card.voiceDesign.hint || "")}</p>` : ""}
+      ${card.voiceVariant ? `<p class="vp-infer vp-variant">个体差异：${escapeHtml(voiceVariantText(card) || "标准")}</p>` : ""}
+      ${card.voiceInference?.source === "ai" ? `<p class="vp-infer">模型推断：${escapeHtml(card.voiceType || "—")} · ${escapeHtml(voiceGenderLabel(card.voiceGender) || "?")}${card.voiceAgeBand ? ` ${escapeHtml(VOICE_AGE_LABELS[card.voiceAgeBand] || card.voiceAgeBand)}` : ""}${card.voiceInference.confidence ? ` · 置信度 ${escapeHtml(card.voiceInference.confidence)}` : ""}${Array.isArray(card.voiceInference.fields) && card.voiceInference.fields.length ? ` · 补全 ${card.voiceInference.fields.length} 项` : ""}${card.voiceInference.voiceHint ? ` — ${escapeHtml(card.voiceInference.voiceHint)}` : ""}</p>` : ""}
+      <footer class="vp-card-foot">
+        <span class="vp-hint">${escapeHtml(VOICE_CARD_HINTS[engine] || "")}</span>
+        ${card.voiceDesign?.wav
+          ? `<button type="button" class="button button-ghost" data-vp-action="play-voice" data-card="${escapeAttr(entry.id)}">试听音色</button><button type="button" class="button button-ghost" data-vp-action="design" data-card="${escapeAttr(entry.id)}" title="重新用当前声线描述生成一段参考音频">重新设计</button>`
+          : `<button type="button" class="button button-ghost" data-vp-action="design" data-card="${escapeAttr(entry.id)}" title="用声音卡的声线描述生成一段参考音频（1 次音频生成，约 30–90 秒），存进 vault 作为自建音色">设计音色</button>`}
+        <button type="button" class="button button-ghost" data-vp-action="infer-card" data-card="${escapeAttr(entry.id)}" data-card-name="${escapeAttr(entry.name)}" title="让文本模型根据角色名和台词推断性别/年龄段/声线">推断声线</button>
+        <button type="button" class="button button-ghost" data-vp-action="save-card" data-card="${escapeAttr(entry.id)}"${dirty ? "" : " disabled"}>${dirty ? "保存这张卡" : "已保存"}</button>
+      </footer>
+    </article>`;
+  }).join("")}</div>`;
+}
+
+function voiceQcPaneHtml(ctx) {
+  const qc = ctx.episode.voiceQc || {};
+  const fit = ctx.episode.voiceFit || {};
+  const issues = Array.isArray(qc.issues) ? qc.issues : [];
+  const rows = Array.isArray(fit.scenes) ? fit.scenes : [];
+  const sceneMap = voiceSceneMap(ctx.episode);
+  const overflow = Array.isArray(fit.overflow) ? fit.overflow : [];
+  // 「还没配音」23 条会把真正需要处理的问题淹掉：只列要动手的，其余折成一行计数。
+  const undubbed = issues.filter((issue) => issue.code === "draft").length;
+  const actionable = issues.filter((issue) => issue.code !== "draft");
+  const actionErrors = actionable.filter((issue) => issue.level === "error").length;
+  const actionWarnings = actionable.length - actionErrors;
+  const readyReal = Math.max(0, Number(qc.ready || 0) - Number(qc.placeholder || 0));
+  return `<div class="vp-qc">
+    <div class="vp-qc-head">
+      <b>质检</b>
+      <span>${qc.updated ? `更新于 ${escapeHtml(voiceClock(qc.updated))}` : "还没跑过"}</span>
+      <span>${qc.lines ? `${readyReal}/${qc.lines} 句就绪${qc.placeholder ? ` · ${qc.placeholder} 句占位` : ""} · ${Number(qc.seconds || 0).toFixed(1)}s` : "—"}</span>
+      <span>${actionable.length ? `需处理：错误 ${actionErrors} · 警告 ${actionWarnings}` : "没有需要处理的问题"}</span>
+      ${undubbed ? `<span class="is-dim">${undubbed} 句未配（整集配音会补）</span>` : ""}
+    </div>
+    ${actionable.length
+      ? `<ul class="vp-issues">${actionable.map((issue) => `<li class="is-${issue.level === "error" ? "bad" : "warn"}"${issue.lineId ? ` data-vp-action="jump" data-line="${escapeAttr(issue.lineId)}" title="跳到这一句"` : ""}>${issue.level === "error" ? "⛔" : "⚠"} ${escapeHtml(issue.message || issue.code || "")}</li>`).join("")}</ul>`
+      : `<p class="vp-empty">${undubbed ? "没有需要你处理的问题（剩下的未配句整集配音会补）。" : "没有质检问题。"}</p>`}
+    <div class="vp-qc-head">
+      <b>时长适配</b>
+      <span>头 ${fit.headPad ?? 0.12}s / 尾 ${fit.tailPad ?? 0.25}s · 变速上限 ×${fit.speedMax ?? 1.18}</span>
+    </div>
+    ${rows.length
+      ? `<table class="vp-fit-table"><thead><tr><th>场次</th><th>镜头</th><th>需要</th><th>可用</th><th>变速</th><th>结果</th></tr></thead><tbody>${rows.map((row) => {
+        const scene = sceneMap.get(String(row.sceneId)) || {};
+        return `<tr${row.overflow > 0 ? ' class="is-bad"' : ""}>
+          <td>${escapeHtml(String(scene.title || row.sceneId || "").slice(0, 16))}</td>
+          <td>${row.mode === "audio_first" ? "待生成" : `${Number(row.play || 0).toFixed(1)}s`}</td>
+          <td>${Number(row.need || 0).toFixed(1)}s</td>
+          <td>${Number(row.usable || 0).toFixed(1)}s</td>
+          <td>${Number(row.speed || 1) > 1.001 ? `×${Number(row.speed).toFixed(2)}` : "—"}</td>
+          <td>${row.overflow > 0 ? `仍超 ${Number(row.overflow).toFixed(1)}s` : row.mode === "audio_first" ? "镜头跟着配音定" : "放得下"}</td>
+        </tr>`;
+      }).join("")}</tbody></table>`
+      : `<p class="vp-empty">还没有可适配的镜头。</p>`}
+    ${overflow.length ? `<p class="vp-overflow">${overflow.map((item) => `⚠ ${escapeHtml(item)}`).join("<br>")}</p>` : ""}
+  </div>`;
+}
+
+function voicePlanChecks(episode) {
+  const plan = episode?.voicePlan || {};
+  if (plan.checks && Array.isArray(plan.checks.blockers)) {
+    return {
+      blockers: [...new Set(plan.checks.blockers)],
+      notes: Array.isArray(plan.checks.notes) ? plan.checks.notes : [],
+    };
+  }
+  const lines = voicePlanLines(episode);
+  const blockers = [];
+  const notes = [];
+  for (const line of lines) {
+    if (line.status === "missing_voice") blockers.push(`「${line.speaker || line.characterId}」${line.error || "缺声音"}`);
+    else if (line.voiceGenderConflict) {
+      blockers.push(
+        `「${line.speaker || line.characterId}」音色性别不符（角色 ${voiceGenderLabel(line.characterGender) || "?"} / `
+        + `音色 ${voiceGenderLabel(line.voiceGender) || "?"}）`,
+      );
+    }
+  }
+  const paced = lines.filter((line) => Array.isArray(line.segments) && line.segments.length > 1).length;
+  if (lines.length && !paced) notes.push("全片还是整句匀速：可以点「重排语速」让文本模型分句配速，也可以保持现状。");
+  else if (lines.length) notes.push(`${lines.length - paced} 句还没做语速分段（短句匀速也可以接受）。`);
+  const uncertain = lines.filter((line) => line.voiceUncertain);
+  if (uncertain.length) {
+    const names = [...new Set(uncertain.map((line) => line.speaker || line.characterId || ""))];
+    notes.push(`这些角色还没标性别（用的是卡上写死的音色，可能和角色对不上）：${names.slice(0, 8).join("、")}`);
+  }
+  const autoFixed = lines.filter((line) => line.voiceAutoFixed);
+  if (autoFixed.length) {
+    const names = [...new Set(autoFixed.map((line) => line.speaker || line.characterId || ""))];
+    notes.push(`这些角色的卡上音色性别不对，已按角色性别自动改配音色库里的声音（卡本身未改）：${names.slice(0, 8).join("、")}`);
+  }
+  return { blockers, notes };
+}
+
+function voiceLockPaneHtml(ctx) {
+  const plan = ctx.episode.voicePlan || {};
+  const lines = voicePlanLines(ctx.episode);
+  const summary = ctx.episode.voiceSummary || {};
+  const checks = voicePlanChecks(ctx.episode);
+  const locked = Boolean(plan.locked);
+  const sceneMap = voiceSceneMap(ctx.episode);
+  const rows = lines.map((line) => {
+    const scene = sceneMap.get(String(line.sceneId || "")) || {};
+    const shot = Number(scene.duration || 0);
+    const estimate = Number(line.estimate?.seconds || 0);
+    const over = shot > 0 && estimate > shot + 0.02;
+    const segments = Array.isArray(line.segments) ? line.segments : [];
+    return `<tr${line.voiceGenderConflict || line.status === "missing_voice" ? ' class="is-bad"' : over || line.voiceUncertain || line.voiceAutoFixed ? ' class="is-warn"' : ""}>
+      <td>${escapeHtml(line.id || "")}</td>
+      <td>${escapeHtml(line.speaker || "")}</td>
+      <td>${escapeHtml(line.voiceId || "—")}</td>
+      <td>${escapeHtml(voiceGenderLabel(line.voiceGender) || "—")}${line.voiceGenderConflict ? " ⚠" : ""}</td>
+      <td>${segments.length > 1 ? segments.map((seg) => Number(seg.rate || 1).toFixed(2)).join(" / ") : "匀速"}</td>
+      <td>${estimate ? `${estimate.toFixed(1)}s` : "—"}</td>
+      <td>${shot ? `${shot.toFixed(1)}s` : (scene.videoFile ? "?" : "待生成")}</td>
+      <td>${line.voiceGenderConflict ? "性别不符" : line.status === "missing_voice" ? "缺声音" : line.voiceAutoFixed ? "已按性别改配" : line.voiceUncertain ? "性别未定" : over ? `超 ${(estimate - shot).toFixed(1)}s` : shot ? "放得下" : "由配音定镜"}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="vp-lock">
+    <div class="vp-lock-head">
+      <b class="${locked ? "is-ok" : "is-warn"}">${locked ? "已定稿" : "未定稿"}</b>
+      <span>${locked ? `定稿于 ${escapeHtml(voiceClock(plan.lockedAt))}` : "定稿后才允许整集配音；单句试配随时可以"}</span>
+      <span>语速分段 ${summary.paced ?? 0}/${summary.count ?? 0} 句</span>
+      <span>预计 ${Number(summary.estimated || 0).toFixed(1)}s</span>
+      <span class="vp-lock-actions">
+        <button type="button" class="button button-ghost" data-vp-action="pacing" title="让文本模型给台词分句并配速（会重写 dialogue[].segments）">重排语速</button>
+        <button type="button" class="button ${locked ? "button-ghost" : "button-accent"}" data-vp-action="${locked ? "unlock" : "lock"}">${locked ? "解除定稿" : "确认定稿"}</button>
+      </span>
+    </div>
+    ${checks.blockers?.length
+      ? `<ul class="vp-issues">${checks.blockers.map((item) => `<li class="is-bad">⛔ ${escapeHtml(item)}</li>`).join("")}</ul>
+         ${checks.blockers.some((item) => item.includes("性别")) ? `<button type="button" class="button button-outline vp-infer-btn" data-vp-action="infer" title="让文本模型根据角色名和台词推断性别/年龄段/声线，写进声音卡（之后仍需选实际音色 ID）">让推理模型补全性别 / 声线</button>` : ""}`
+      : `<p class="vp-empty">没有必须先解决的阻塞项。</p>`}
+    ${checks.notes?.length ? `<p class="vp-note">${checks.notes.map((item) => escapeHtml(item)).join("<br>")}</p>` : ""}
+    ${lines.length
+      ? `<table class="vp-lock-table"><thead><tr><th>句</th><th>角色</th><th>音色</th><th>性别</th><th>分段倍率</th><th>预计</th><th>镜头</th><th>结论</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<p class="vp-empty">还没有逐句计划。</p>`}
+  </div>`;
+}
+
+function voiceActionsHtml(ctx) {
+  const counts = voiceCounts(voicePlanLines(ctx.episode));
+  const job = ctx.job || {};
+  const running = job.status === "running";
+  const locked = Boolean(ctx.episode.voicePlan?.locked);
+  return `<button type="button" class="button button-ghost" data-vp-action="plan">生成 / 更新计划</button>
+      <button type="button" class="button button-ghost" data-vp-action="cast" title="按台词数分主要/次要：主要角色独立设计，次要角色套音色卡 + 个体差异并优先复用群演音色池（不生成、不花钱）">分配音色</button>
+      <button type="button" class="button button-outline" data-vp-action="perf"${ctx.dirtyLines.size ? "" : " disabled"}>保存气口与表演${ctx.dirtyLines.size ? `（${ctx.dirtyLines.size}）` : ""}</button>
+      <button type="button" class="button button-outline" data-vp-action="fit" title="本地 ffmpeg，免费；会按镜头实测时长变速，并把没镜头的场次时长回填">时长适配</button>
+      ${running
+        ? `<button type="button" class="button button-ghost" data-vp-action="stop"${job.stop ? " disabled" : ""}>跑完这句就停</button>`
+        : `<button type="button" class="button button-accent" data-vp-action="synth" title="${locked ? "只补没配 / 需重配 / 失败的句子" : "计划还没定稿，点一下会带你去定稿页"}">整集配音（${counts.pending} 句${locked ? "" : " · 需先定稿"}）</button>`}`;
+}
+
+function renderVoicePanel(layer, ctx) {
+  const panel = $("#voice-panel", layer);
+  if (!panel) return;
+  const body = layer.querySelector(".modal-body");
+  const scrollTop = body ? body.scrollTop : 0;
+  const counts = voiceCounts(voicePlanLines(ctx.episode));
+  const cardCount = voicePanelCharacters(ctx).length;
+  const issueCount = (ctx.episode.voiceQc?.issues || []).length;
+  const blockers = voicePlanChecks(ctx.episode).blockers.length;
+  const tabCounts = { lines: counts.total, cards: cardCount, lock: blockers, qc: issueCount };
+  panel.innerHTML = `
+    ${voiceStatusBarHtml(ctx)}
+    <div class="voice-tabs vp-tabs">
+      ${VOICE_PANEL_TABS.map((tab) => `<button type="button" class="voice-tab${ctx.tab === tab.id ? " is-active" : ""}" data-vp-tab="${tab.id}">${tab.label}（${tabCounts[tab.id]}）</button>`).join("")}
+    </div>
+    <div class="vp-pane">${ctx.tab === "lines" ? voiceLinesPaneHtml(ctx) : ctx.tab === "cards" ? voiceCardsPaneHtml(ctx) : ctx.tab === "lock" ? voiceLockPaneHtml(ctx) : voiceQcPaneHtml(ctx)}</div>`;
+  const actions = $("#voice-actions", layer);
+  if (actions) actions.innerHTML = voiceActionsHtml(ctx);
+  const footNote = $("#voice-foot-note", layer);
+  if (footNote) {
+    footNote.textContent = "免费：生成计划 · 时长适配　｜　计费：试配 1 次/句 · 整集配音 = 待配句数（豆包约 60 秒/句）";
+  }
+  if (body) body.scrollTop = scrollTop;
+  if (ctx.highlight) {
+    const target = panel.querySelector(`[data-vp-line="${ctx.highlight}"]`);
+    if (target) {
+      target.scrollIntoView({ block: "center", behavior: "smooth" });
+      window.setTimeout(() => target.classList.remove("is-flash"), 1600);
+    }
+  }
+}
+
+function collectVoiceEdits(layer, ctx) {
+  for (const field of $$("[data-vp-line-field]", layer)) {
+    const line = voicePlanLines(ctx.episode).find((item) => String(item.id) === String(field.dataset.line));
+    if (!line) continue;
+    const key = field.dataset.vpLineField;
+    if (key === "direction") {
+      line.performance = { ...(line.performance || {}), direction: field.value.trim() };
+    } else {
+      line[key] = Number(field.value || 0);
+    }
+  }
+  for (const field of $$("[data-vp-segment-field]", layer)) {
+    const line = voicePlanLines(ctx.episode).find((item) => String(item.id) === String(field.dataset.line));
+    const index = Number(field.dataset.segmentIndex ?? -1);
+    if (!line || !Array.isArray(line.segments) || !line.segments[index]) continue;
+    const value = Math.max(0.7, Math.min(1.6, Number(field.value || 1)));
+    line.segments[index] = { ...line.segments[index], rate: Number(value.toFixed(3)) };
+  }
+  for (const row of $$("[data-vp-card]", layer)) collectCardRow(row, ctx);
+}
+
+function collectCardRow(row, ctx) {
+  const id = row.dataset.vpCard;
+  if (!id) return;
+  const card = { ...(ctx.cards[id] || {}) };
+  card.characterId = id;
+  card.name = row.dataset.vpName || card.name || "";
+  for (const field of $$("[data-vp-card-field]", row)) {
+    const key = field.dataset.vpCardField || "";
+    if (key.includes(".")) {
+      const [group, sub] = key.split(".");
+      const bucket = { ...(card[group] || {}) };
+      bucket[sub] = sub === "baseRate" ? Number(field.value || 1) : field.value.trim();
+      card[group] = bucket;
+    } else if (key === "voiceGender") {
+      card[key] = field.value;
+    } else {
+      card[key] = field.value.trim();
+    }
+  }
+  ctx.cards[id] = card;
+}
+
+function refreshVoiceDirty(layer, ctx) {
+  const note = $("#vp-dirty-note", layer);
+  const total = ctx.dirtyLines.size + ctx.dirtyCards.size;
+  if (note) {
+    note.hidden = total === 0;
+    note.textContent = total
+      ? `有未保存的修改：${ctx.dirtyLines.size} 处表演/语速 · ${ctx.dirtyCards.size} 张声音卡`
+      : "";
+  }
+  const perf = $('[data-vp-action="perf"]', layer);
+  if (perf) {
+    perf.disabled = ctx.dirtyLines.size === 0;
+    perf.textContent = ctx.dirtyLines.size ? `保存气口与表演（${ctx.dirtyLines.size}）` : "保存气口与表演";
+  }
+  const saveButtons = $$('[data-vp-action="save-card"]', layer);
+  for (const button of saveButtons) {
+    const dirty = ctx.dirtyCards.has(button.dataset.card);
+    button.disabled = !dirty;
+    button.textContent = dirty ? "保存这张卡" : "已保存";
+  }
+}
+
+function markVoiceDirty(event, layer, ctx) {
+  const lineField = event.target.closest?.("[data-vp-line-field], [data-vp-segment-field]");
+  if (lineField) {
+    ctx.dirtyLines.add(String(lineField.dataset.line || ""));
+    refreshVoiceDirty(layer, ctx);
+    return;
+  }
+  const cardRow = event.target.closest?.("[data-vp-card]");
+  if (cardRow && event.target.closest("[data-vp-card-field]")) {
+    const id = String(cardRow.dataset.vpCard || "");
+    ctx.dirtyCards.add(id);
+    collectCardRow(cardRow, ctx);
+    refreshVoiceDirty(layer, ctx);
+  }
+}
+
+async function voiceSaveCard(ctx, characterId) {
+  const card = ctx.cards[characterId] || {};
+  const body = {
+    characterId,
+    name: card.name || "",
+    engine: card.engine || "fake",
+    refAudio: card.refAudio || "",
+    refText: card.refText || "",
+    doubaoVoice: card.doubaoVoice || "",
+    voiceGender: card.voiceGender || "",
+    voiceAgeBand: card.voiceAgeBand || "",
+    voiceProfile: card.voiceProfile || {},
+    catchphrase: card.catchphrase || "",
+    defaultEmotion: card.defaultEmotion || "",
+    avoidReference: card.avoidReference || "",
+  };
+  const data = await api(`/api/voices/${encodeURIComponent(characterId)}`, { method: "PUT", body });
+  if (data.voice) {
+    ctx.cards[characterId] = { ...(ctx.cards[characterId] || {}), ...data.voice };
+    ctx.serverCards[characterId] = data.voice;
+  }
+  return data.voice;
+}
+
+async function voiceSavePerformance(ctx) {
+  const lines = voicePlanLines(ctx.episode);
+  if (!lines.length) return null;
+  const payload = lines.map((line) => ({
+    id: line.id,
+    pauseBefore: Number(line.pauseBefore ?? 0.15),
+    pauseAfter: Number(line.pauseAfter ?? 0.15),
+    overlap: Number(line.overlap ?? 0),
+    direction: line.performance?.direction || "",
+    selectedTakeId: line.selectedTakeId || "",
+    segments: Array.isArray(line.segments) ? line.segments : [],
+  }));
+  const data = await api(`/api/episodes/${encodeURIComponent(ctx.episode.id)}/voice/performance`, {
+    method: "POST",
+    body: { lines: payload },
+  });
+  if (data.episode) voiceApplyEpisode(ctx, data.episode);
+  return data;
+}
+
+function voiceApplyEpisode(ctx, episode) {
+  if (!episode) return;
+  ctx.episode = episode;
+  state.film.episode = episode;
+}
+
+async function voiceFlushDirty(layer, ctx) {
+  collectVoiceEdits(layer, ctx);
+  let saved = 0;
+  for (const id of [...ctx.dirtyCards]) {
+    await voiceSaveCard(ctx, id);
+    ctx.dirtyCards.delete(id);
+    saved += 1;
+  }
+  if (ctx.dirtyLines.size) {
+    await voiceSavePerformance(ctx);
+    ctx.dirtyLines.clear();
+    saved += 1;
+  }
+  if (saved) refreshVoiceDirty(layer, ctx);
+  return saved;
+}
+
+async function voicePreviewLine(layer, ctx, lineId, node) {
+  if (ctx.previewing) {
+    toast("上一句还在合成，等它回来再试下一句。", "info", 3200);
+    return;
+  }
+  ctx.previewing = true;
+  const label = node ? node.textContent : "";
+  if (node) {
+    node.disabled = true;
+    node.textContent = "合成中…";
+  }
+  try {
+    await voiceFlushDirty(layer, ctx);
+    const data = await api(`/api/episodes/${encodeURIComponent(ctx.episode.id)}/voice/preview`, {
+      method: "POST",
+      body: { lineId },
+    });
+    voiceApplyEpisode(ctx, data.episode);
+    renderVoicePanel(layer, ctx);
+    voicePlayUrl(ctx, `${data.audioUrl}&t=${Date.now()}`, lineId);
+    toast("试配完成，正在播放（只合成了这一句）。", "success", 4000);
+    renderFilm();
+  } catch (error) {
+    toast(`试配失败：${error.message}`, "error", 9000);
+    if (node) {
+      node.disabled = false;
+      node.textContent = label || "试配";
+    }
+  } finally {
+    ctx.previewing = false;
+  }
+}
+
+async function voicePollJob(layer, ctx) {
+  if (ctx.polling) return;
+  ctx.polling = true;
+  try {
+    for (;;) {
+      await new Promise((resolve) => window.setTimeout(resolve, 2000));
+      if (!ctx.alive) return;
+      let status;
+      try {
+        status = await api(`/api/episodes/${encodeURIComponent(ctx.episode.id)}/voice/status`);
+      } catch {
+        return;
+      }
+      if (!ctx.alive) return;
+      ctx.job = status;
+      const progress = $("#vp-progress", layer);
+      if (progress) progress.textContent = voiceJobLabel(status);
+      const stopButton = $('[data-vp-action="stop"]', layer);
+      if (stopButton) stopButton.disabled = Boolean(status.stop);
+      if (status.status === "running") continue;
+      const fresh = await api(`/api/episodes/${encodeURIComponent(ctx.episode.id)}`).catch(() => null);
+      if (fresh?.episode) voiceApplyEpisode(ctx, fresh.episode);
+      ctx.job = null;
+      renderVoicePanel(layer, ctx);
+      renderFilm();
+      const summary = status.summary || ctx.episode.voiceSummary || {};
+      if (status.status === "done") {
+        toast(`配音完成：${summary.ready ?? 0}/${summary.count ?? 0} 句就绪。`, "success", 6000);
+      } else if (status.status === "stopped") {
+        toast(`已停在当前句之后：${summary.ready ?? 0}/${summary.count ?? 0} 句就绪。`, "info", 6500);
+      } else {
+        toast(`配音失败：${status.error || "未知原因"}`, "error", 9000);
+      }
+      return;
+    }
+  } finally {
+    ctx.polling = false;
+  }
+}
+
+async function voiceAction(action, node, layer, ctx) {
+  const episodeId = ctx.episode.id;
+  const voiceUrl = (suffix) => `/api/episodes/${encodeURIComponent(episodeId)}/voice/${suffix}`;
+  try {
+    switch (action) {
+      case "tab": {
+        collectVoiceEdits(layer, ctx);
+        ctx.tab = node.dataset.vpTab || "lines";
+        renderVoicePanel(layer, ctx);
+        return;
+      }
+      case "toggle-group": {
+        collectVoiceEdits(layer, ctx);
+        const key = String(node.dataset.scene || "");
+        if (ctx.collapsed.has(key)) ctx.collapsed.delete(key);
+        else ctx.collapsed.add(key);
+        renderVoicePanel(layer, ctx);
+        return;
+      }
+      case "play": {
+        const lineId = node.dataset.line;
+        voicePlayUrl(ctx, voiceLineUrl(ctx, lineId, { raw: node.dataset.raw === "1" }), lineId);
+        return;
+      }
+      case "play-take": {
+        const lineId = node.dataset.line;
+        voicePlayUrl(ctx, voiceLineUrl(ctx, lineId, { take: node.dataset.take }), lineId);
+        return;
+      }
+      case "play-scene": {
+        const key = String(node.dataset.scene || "");
+        const groupLines = voiceGroupLines(ctx, key).filter((line) => line.status === "ready");
+        if (!groupLines.length) {
+          toast("这一组还没有可播的句子。", "info", 3000);
+          return;
+        }
+        voicePlayQueue(ctx, groupLines.map((line) => ({
+          url: voiceLineUrl(ctx, line.id),
+          lineId: line.id,
+          gap: Number(line.pauseAfter || 0),
+        })));
+        return;
+      }
+      case "toggle-tune": {
+        collectVoiceEdits(layer, ctx);
+        const lineId = String(node.dataset.line || "");
+        if (ctx.expandedLines.has(lineId)) ctx.expandedLines.delete(lineId);
+        else ctx.expandedLines.add(lineId);
+        renderVoicePanel(layer, ctx);
+        return;
+      }
+      case "preview": {
+        await voicePreviewLine(layer, ctx, node.dataset.line, node);
+        return;
+      }
+      case "select-take": {
+        await voiceFlushDirty(layer, ctx);
+        const lineId = node.dataset.line;
+        const takeId = node.dataset.take;
+        const line = voicePlanLines(ctx.episode).find((item) => String(item.id) === String(lineId));
+        if (!line) return;
+        line.selectedTakeId = takeId;
+        await voiceSavePerformance(ctx);
+        renderVoicePanel(layer, ctx);
+        toast(`这句改用 ${takeId}。`, "success", 3000);
+        return;
+      }
+      case "save-card": {
+        collectVoiceEdits(layer, ctx);
+        const id = node.dataset.card;
+        node.disabled = true;
+        await voiceSaveCard(ctx, id);
+        ctx.dirtyCards.delete(id);
+        refreshVoiceDirty(layer, ctx);
+        toast("声音卡已保存。", "success", 3000);
+        return;
+      }
+      case "mode": {
+        await voiceFlushDirty(layer, ctx);
+        const mode = node.value;
+        const data = await api(voiceUrl("mode"), { method: "POST", body: { mode } });
+        voiceApplyEpisode(ctx, data.episode);
+        renderVoicePanel(layer, ctx);
+        renderFilm();
+        const labels = {
+          native: "合成时保留视频原声（这套配音不会进片）。",
+          tts_post: "合成时用配音整条替换原声。",
+          tts_post_keep_bed: "合成时保留环境声与音乐，只替换对白。",
+        };
+        toast(labels[mode] || "已更新。", "success", 4200);
+        return;
+      }
+      case "mode-replace": {
+        await voiceFlushDirty(layer, ctx);
+        const data = await api(voiceUrl("mode"), { method: "POST", body: { mode: "tts_post" } });
+        voiceApplyEpisode(ctx, data.episode);
+        renderVoicePanel(layer, ctx);
+        renderFilm();
+        toast("已改成「整条替换为配音」，合成时会用这套配音。", "success", 5000);
+        return;
+      }
+      case "stems": {
+        await voiceFlushDirty(layer, ctx);
+        node.disabled = true;
+        const previous = node.textContent;
+        node.textContent = "分轨中…";
         try {
-          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/stems`, {
-            method: "POST",
-            body: {},
-          });
-          state.film.episode = data.episode;
-          closeModal();
-          renderFilm();
+          const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/stems`, { method: "POST", body: {} });
+          voiceApplyEpisode(ctx, data.episode);
+          renderVoicePanel(layer, ctx);
           const failed = (data.failed || []).length;
           toast(
             failed
@@ -8399,137 +9793,514 @@ async function openFilmVoice() {
             failed ? "error" : "success",
             7000,
           );
-        } catch (error) {
-          button.disabled = false;
-          button.textContent = "分轨";
-          toast(error.message, "error", 8000);
-        }
-      });
-      $("#voice-performance-btn", layer)?.addEventListener("click", async (event) => {
-        const button = event.currentTarget;
-        try {
-          const lines = $$("[data-voice-line-id]", layer).map((row) => ({
-            id: row.dataset.voiceLineId,
-            pauseBefore: Number($("[data-voice-pause-before]", row)?.value || 0),
-            pauseAfter: Number($("[data-voice-pause-after]", row)?.value || 0),
-            overlap: Number($("[data-voice-overlap]", row)?.value || 0),
-            direction: $("[data-voice-direction]", row)?.value.trim() || "",
-            selectedTakeId: $("[data-voice-take]", row)?.value || "",
-          }));
-          button.disabled = true;
-          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/performance`, {
-            method: "POST",
-            body: { lines },
-          });
-          state.film.episode = data.episode;
-          closeModal();
           renderFilm();
-          toast("表演层已保存；重新合成后生效。", "success");
-        } catch (error) {
-          button.disabled = false;
-          toast(error.message, "error", 6000);
-        }
-      });
-      $("#voice-plan-btn", layer)?.addEventListener("click", async () => {
-        try {
-          await saveCards();
-          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/plan`, { method: "POST", body: {} });
-          state.film.episode = data.episode;
-          closeModal();
-          renderFilm();
-          toast("配音计划已生成；检查声音卡后再合成。", "success");
-        } catch (error) {
-          toast(error.message, "error", 6000);
-        }
-      });
-      $("#voice-synth-btn", layer)?.addEventListener("click", async (event) => {
-        const button = event.currentTarget;
-        try {
-          await saveCards();
-          button.disabled = true;
-          button.textContent = "准备中…";
-          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/synthesize`, {
-            method: "POST",
-            body: { onlyMissing: true },
-          });
-          const job = data.job || {};
-          button.textContent = `配音中 0/${job.total || "?"}`;
-          const status = await waitVoiceJob(episode.id, (tick) => {
-            button.textContent = `配音中 ${tick.done || 0}/${tick.total || job.total || "?"}`;
-          });
-          const refreshed = await api(`/api/episodes/${encodeURIComponent(episode.id)}`);
-          state.film.episode = refreshed.episode;
-          closeModal();
-          renderFilm();
-          if (status.status === "done") {
-            const summary = status.plan || state.film.episode.voiceSummary;
-            toast(summary ? `配音完成：${summary.ready}/${summary.count} 句。` : "配音完成。", "success", 6000);
-          } else if (status.status === "timeout") {
-            toast("配音还在跑（超过 45 分钟没收到进度，可能在加载模型）；稍后打开配音面板看结果。", "info", 8000);
-          } else {
-            toast(`配音失败：${status.error || "未知原因"}`, "error", 8000);
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = previous;
           }
-        } catch (error) {
-          button.disabled = false;
-          button.textContent = "开始配音";
-          toast(error.message, "error", 8000);
         }
-      });
-      $("#voice-fit-btn", layer)?.addEventListener("click", async (event) => {
-        const button = event.currentTarget;
+        return;
+      }
+      case "cast": {
+        await voiceFlushDirty(layer, ctx);
+        node.disabled = true;
+        const label = node.textContent;
+        node.textContent = "分配中…";
         try {
-          button.disabled = true;
-          button.textContent = "适配中…";
-          const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/fit`, {
-            method: "POST",
-            body: {},
-          });
-          state.film.episode = data.episode;
-          closeModal();
+          const data = await api(voiceUrl("cast"), { method: "POST", body: {} });
+          voiceApplyEpisode(ctx, data.episode);
+          for (const row of data.rows || []) {
+            if (!row.characterId) continue;
+            ctx.cards[row.characterId] = row.card;
+            ctx.serverCards[row.characterId] = row.card;
+          }
+          renderVoicePanel(layer, ctx);
           renderFilm();
+          openVoiceCastModal(data);
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = label;
+          }
+        }
+        return;
+      }
+      case "plan": {
+        await voiceFlushDirty(layer, ctx);
+        const data = await api(voiceUrl("plan"), { method: "POST", body: {} });
+        voiceApplyEpisode(ctx, data.episode);
+        renderVoicePanel(layer, ctx);
+        renderFilm();
+        const summary = data.episode?.voiceSummary || {};
+        const autoNames = (data.episode?.autoInferred || []).map((row) => row.name).filter(Boolean);
+        const extra = [
+          summary.missing ? `${summary.missing} 句缺声音` : "",
+          summary.stale ? `${summary.stale} 句需重配` : "",
+          autoNames.length ? `模型自动补全：${autoNames.join("、")}` : "",
+        ].filter(Boolean).join(" · ");
+        toast(
+          `声音计划：${summary.count ?? 0} 句，已配 ${summary.ready ?? 0}${extra ? ` · ${extra}` : ""}。`,
+          "success",
+          7000,
+        );
+        return;
+      }
+      case "perf": {
+        collectVoiceEdits(layer, ctx);
+        const count = ctx.dirtyLines.size;
+        await voiceSavePerformance(ctx);
+        ctx.dirtyLines.clear();
+        renderVoicePanel(layer, ctx);
+        toast(`气口与表演已保存${count ? `（${count} 处）` : ""}；重配这一句后生效。`, "success", 4500);
+        return;
+      }
+      case "fit": {
+        await voiceFlushDirty(layer, ctx);
+        node.disabled = true;
+        const previous = node.textContent;
+        node.textContent = "适配中…";
+        try {
+          const data = await api(voiceUrl("fit"), { method: "POST", body: {} });
+          voiceApplyEpisode(ctx, data.episode);
+          renderVoicePanel(layer, ctx);
+          renderFilm();
+          const rows = Array.isArray(data.fit?.scenes) ? data.fit.scenes : [];
+          const speeded = rows.filter((row) => Number(row.speed || 1) > 1.001).length;
           const overflow = (data.fit?.overflow || []).length;
-          toast(overflow ? `时长适配完成：${overflow} 个镜头仍放不下，需要拆句或重生成。` : "时长适配完成，全部对上了。", overflow ? "error" : "success", 7000);
-        } catch (error) {
-          button.disabled = false;
-          button.textContent = "时长适配";
-          toast(error.message, "error", 6000);
+          toast(
+            overflow
+              ? `时长适配：${speeded} 镜变速，${overflow} 镜压到 ×1.18 仍塞不进，去「质检与适配」看哪一镜。`
+              : `时长适配完成：${speeded ? `${speeded} 镜变速，其余放得下` : "全部放得下"}。`,
+            overflow ? "error" : "success",
+            7000,
+          );
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = previous;
+          }
         }
-      });
-      let player = null;
-      for (const play of $$("[data-voice-play]", layer)) {
-        play.addEventListener("click", () => {
-          const url = `/api/episodes/${encodeURIComponent(episode.id)}/voice/audio?line=${encodeURIComponent(play.dataset.voicePlay || "")}`;
-          try {
-            if (player) player.pause();
-            player = new Audio(url);
-            player.play().catch(() => toast("这一句还播不了（文件可能还没落盘）。", "error", 4000));
-          } catch {
-            toast("浏览器不支持音频播放。", "error", 4000);
-          }
-        });
+        return;
       }
-      for (const button of $$("[data-voice-save]", layer)) {
-        button.addEventListener("click", async () => {
-          const row = button.closest("[data-voice-id]");
-          try {
-            await api(`/api/voices/${encodeURIComponent(row.dataset.voiceId)}`, {
-              method: "PUT",
-              body: {
-                characterId: row.dataset.voiceId,
-                name: row.dataset.voiceName || "",
-                engine: $("[data-voice-engine]", row)?.value || "fake",
-                refAudio: $("[data-voice-ref]", row)?.value.trim() || "",
-                refText: $("[data-voice-reftext]", row)?.value.trim() || "",
-              },
-            });
-            toast("声音卡已保存。", "success");
-          } catch (error) {
-            toast(error.message, "error", 5000);
-          }
-        });
+      case "stop": {
+        const data = await api(voiceUrl("stop"), { method: "POST", body: {} });
+        if (data.job) ctx.job = data.job;
+        const progress = $("#vp-progress", layer);
+        if (progress) progress.textContent = voiceJobLabel(ctx.job);
+        node.disabled = true;
+        toast("当前这一句合成完就停。", "info", 4000);
+        return;
       }
+      case "recommend-voice": {
+        collectVoiceEdits(layer, ctx);
+        const id = node.dataset.card;
+        const character = voicePanelCharacters(ctx).find((item) => item.id === id);
+        const card = ctx.cards[id] || {};
+        const pick = voiceRecommendVoice(card, character);
+        if (!pick) {
+          toast("音色库里没有匹配的条目：先到设置里加一条（ID + 性别 + 年龄）。", "error", 6500);
+          return;
+        }
+        ctx.cards[id] = {
+          ...card,
+          doubaoVoice: pick.id,
+          voiceGender: pick.gender || card.voiceGender || "",
+        };
+        ctx.dirtyCards.add(id);
+        renderVoicePanel(layer, ctx);
+        toast(`已填入 ${pick.label || pick.id}（${voiceGenderLabel(pick.gender) || "性别未标"}）`, "success", 4500);
+        return;
+      }
+      case "pacing": {
+        await voiceFlushDirty(layer, ctx);
+        node.disabled = true;
+        const label = node.textContent;
+        node.textContent = "排语速中…";
+        try {
+          const data = await api(voiceUrl("pacing"), { method: "POST", body: {} });
+          voiceApplyEpisode(ctx, data.episode);
+          renderVoicePanel(layer, ctx);
+          renderFilm();
+          const summary = data.episode?.voiceSummary || {};
+          const autoNames = (data.episode?.autoInferred || []).map((row) => row.name).filter(Boolean);
+          toast(
+            `语速分段完成：${summary.paced ?? 0}/${summary.count ?? 0} 句已分段${autoNames.length ? `；模型自动补全：${autoNames.join("、")}` : ""}。`,
+            "success",
+            7000,
+          );
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = label;
+          }
+        }
+        return;
+      }
+      case "lock": {
+        await voiceFlushDirty(layer, ctx);
+        const data = await api(voiceUrl("lock"), { method: "POST", body: { locked: true } });
+        voiceApplyEpisode(ctx, data.episode);
+        renderVoicePanel(layer, ctx);
+        renderFilm();
+        const autoNames = (data.episode?.autoInferred || []).map((row) => row.name).filter(Boolean);
+        toast(
+          `已定稿：现在可以整集配音了。${autoNames.length ? `（模型自动补全了 ${autoNames.join("、")}）` : ""}`,
+          "success",
+          6500,
+        );
+        return;
+      }
+      case "unlock": {
+        const data = await api(voiceUrl("lock"), { method: "POST", body: { locked: false } });
+        voiceApplyEpisode(ctx, data.episode);
+        renderVoicePanel(layer, ctx);
+        renderFilm();
+        toast("已解除定稿；改完可以重新确认。", "info", 4200);
+        return;
+      }
+      case "play-voice": {
+        const id = node.dataset.card;
+        voicePlayUrl(ctx, `/api/voices/${encodeURIComponent(id)}/ref?t=${Date.now()}`, "");
+        return;
+      }
+      case "apply-preset": {
+        await voiceFlushDirty(layer, ctx);
+        const id = node.dataset.card;
+        const select = Array.from(layer.querySelectorAll("[data-vp-preset-select]")).find(
+          (item) => item.dataset.vpPresetSelect === id,
+        );
+        const presetId = select?.value || "";
+        if (!presetId) {
+          toast("先在下拉里选一张音色卡。", "info", 4200);
+          return;
+        }
+        node.disabled = true;
+        const label = node.textContent;
+        node.textContent = "套用中…";
+        try {
+          const data = await api(voiceUrl("preset"), {
+            method: "POST",
+            body: { characterId: id, preset: presetId },
+          });
+          voiceApplyEpisode(ctx, data.episode);
+          ctx.cards[id] = { ...(ctx.cards[id] || {}), ...(data.card || {}) };
+          ctx.serverCards[id] = { ...(ctx.serverCards[id] || {}), ...(data.card || {}) };
+          renderVoicePanel(layer, ctx);
+          renderFilm();
+          const needsDesign = Boolean(data.card?.voiceDesign?.wav);
+          toast(
+            `已套用「${data.preset?.label || presetId}」：${(data.applied || []).length} 项${needsDesign ? "；点「重新设计」才会换掉自建音色的音质" : ""}`,
+            "success",
+            8500,
+          );
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = label;
+          }
+        }
+        return;
+      }
+      case "design": {
+        await voiceFlushDirty(layer, ctx);
+        const id = node.dataset.card;
+        node.disabled = true;
+        const label = node.textContent;
+        node.textContent = "设计音色中…";
+        try {
+          const data = await api(voiceUrl("design"), { method: "POST", body: { characterId: id } });
+          voiceApplyEpisode(ctx, data.episode);
+          const design = data.design || {};
+          if (design.wav) {
+            const patch = {
+              refAudio: design.wav,
+              doubaoVoice: "",
+              engine: "doubao-api",
+              voiceDesign: design,
+              voicePool: design.pool || {},
+            };
+            ctx.cards[id] = { ...(ctx.cards[id] || {}), ...patch };
+            ctx.serverCards[id] = { ...(ctx.serverCards[id] || {}), ...patch };
+          }
+          renderVoicePanel(layer, ctx);
+          renderFilm();
+          const poolUsers = (design.pool?.users || []).length;
+          toast(
+            design.shared
+              ? `已从群演音色池分配：与 ${Math.max(0, poolUsers - 1)} 个角色共用这把音色，本次没有消耗生成。`
+              : `音色已生成并存入资产库（${design.seconds ?? "?"} 秒）：之后每句都用它做参考音频。`,
+            "success",
+            9000,
+          );
+          voicePlayUrl(ctx, `/api/voices/${encodeURIComponent(id)}/ref?t=${Date.now()}`, "");
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = label;
+          }
+        }
+        return;
+      }
+      case "infer":
+      case "infer-card": {
+        await voiceFlushDirty(layer, ctx);
+        const names = [];
+        if (action === "infer-card") {
+          if (node.dataset.cardName) names.push(node.dataset.cardName);
+          if (node.dataset.card) names.push(node.dataset.card);
+        }
+        node.disabled = true;
+        const label = node.textContent;
+        node.textContent = "推断中…";
+        try {
+          const data = await api(voiceUrl("infer"), {
+            method: "POST",
+            body: { names, force: action === "infer-card" },
+          });
+          voiceApplyEpisode(ctx, data.episode);
+          renderVoicePanel(layer, ctx);
+          renderFilm();
+          const inferred = data.inferred || [];
+          const unresolved = data.unresolved || [];
+          if (!inferred.length) {
+            toast("没有需要推断的角色（都已经有性别了）。", "info", 4200);
+          } else {
+            const namesText = inferred
+              .map((row) => `${row.name}（${voiceGenderLabel(row.gender) || row.gender}${row.ageBand ? `/${VOICE_AGE_LABELS[row.ageBand] || row.ageBand}` : ""}）`)
+              .join("、");
+            toast(
+              `模型推断：${namesText}${unresolved.length ? `；还缺可用音色：${unresolved.join("、")}，去设置音色库加一条对应性别的 ID` : ""}`,
+              unresolved.length ? "info" : "success",
+              9000,
+            );
+          }
+        } finally {
+          if (document.contains(node)) {
+            node.disabled = false;
+            node.textContent = label;
+          }
+        }
+        return;
+      }
+      case "synth": {
+        await voiceFlushDirty(layer, ctx);
+        if (!ctx.episode.voicePlan?.locked) {
+          ctx.tab = "lock";
+          renderVoicePanel(layer, ctx);
+          toast("先把选角和语速在「定稿」页确认，再整集配音（单句试配不受限制）。", "info", 6500);
+          return;
+        }
+        const counts = voiceCounts(voicePlanLines(ctx.episode));
+        node.disabled = true;
+        node.textContent = "准备中…";
+        const data = await api(voiceUrl("synthesize"), { method: "POST", body: { onlyMissing: true } });
+        ctx.job = data.job || { status: "running", done: 0, total: counts.pending, startedTs: Date.now() / 1000 };
+        ctx.tab = "lines";
+        renderVoicePanel(layer, ctx);
+        if (counts.pending > 3) {
+          toast(`已开始整集配音：${counts.pending} 句，大约 ${Math.max(1, Math.round(counts.pending))} 分钟（每句一次请求）。`, "info", 7000);
+        }
+        void voicePollJob(layer, ctx);
+        return;
+      }
+      case "jump": {
+        const lineId = String(node.dataset.line || "");
+        if (!lineId) return;
+        collectVoiceEdits(layer, ctx);
+        const line = voicePlanLines(ctx.episode).find((item) => String(item.id) === lineId);
+        if (line) {
+          const group = voiceGroups(ctx).find((item) => item.lines.some((entry) => entry.id === line.id));
+          if (group) ctx.collapsed.delete(group.key);
+          ctx.expandedLines.add(String(line.id));
+        }
+        ctx.tab = "lines";
+        ctx.highlight = lineId;
+        renderVoicePanel(layer, ctx);
+        window.setTimeout(() => { ctx.highlight = ""; }, 1800);
+        return;
+      }
+      default:
+        return;
+    }
+  } catch (error) {
+    toast(error.message || "操作失败", "error", 7000);
+    if (node && node.tagName === "BUTTON" && document.contains(node)) {
+      node.disabled = false;
+    }
+  }
+}
+
+function bindVoicePanel(layer, ctx) {
+  layer.addEventListener("click", (event) => {
+    const tab = event.target.closest?.("[data-vp-tab]");
+    if (tab) {
+      void voiceAction("tab", tab, layer, ctx);
+      return;
+    }
+    const action = event.target.closest?.("[data-vp-action]");
+    if (action) void voiceAction(action.dataset.vpAction, action, layer, ctx);
+  });
+  layer.addEventListener("change", (event) => {
+    if (event.target.matches?.("[data-vp-mode]")) {
+      void voiceAction("mode", event.target, layer, ctx);
+      return;
+    }
+    markVoiceDirty(event, layer, ctx);
+    // 换引擎会改变哪些字段有意义（豆包=音色 / 克隆=参考音频 / GPT-SoVITS=还要转写）
+    if (event.target.matches?.('[data-vp-card-field="engine"]')) {
+      collectVoiceEdits(layer, ctx);
+      renderVoicePanel(layer, ctx);
+    }
+  });
+  layer.addEventListener("input", (event) => {
+    markVoiceDirty(event, layer, ctx);
+  });
+}
+
+function voicePresetSummary(ctx, label) {
+  const row = (ctx.presets || []).find((preset) => preset.label === label);
+  return row?.summary || "";
+}
+
+function voiceVariantText(card) {
+  const variant = card?.voiceVariant || {};
+  const parts = [];
+  if (variant.pitch && variant.pitch !== "标准") parts.push(`音高比同类${variant.pitch}`);
+  if (variant.texture) parts.push(`质感${variant.texture}`);
+  if (variant.energy && variant.energy !== "标准") parts.push(`能量${variant.energy}`);
+  if (variant.tail) parts.push(variant.tail);
+  const delta = Math.round(((Number(variant.rate) || 1) - 1) * 100);
+  if (delta) parts.push(`语速比同类${delta > 0 ? "+" : ""}${delta}%`);
+  return parts.join(" · ");
+}
+
+function openVoiceCastModal(data) {
+  const rows = data.rows || [];
+  const summary = data.summary || {};
+  const labels = { unique: "独立设计", pool: "群演池复用", "pool-new": "待设计（进池）" };
+  const body = `<p class="vp-hint" style="margin:0 0 8px">主要 ${summary.major || 0} 人独立设计；已复用群演池 ${summary.pool || 0} 人；待首次设计进池 ${summary.poolNew || 0} 人。判据：台词 ≥ ${summary.majorLines || 8} 句算主要，池里一把音色最多 ${summary.poolReuse || 3} 人共用。</p>
+    <div class="vp-cast-table">
+      <table>
+        <thead><tr><th>角色</th><th>台词</th><th>层级</th><th>音色卡</th><th>个体差异</th><th>分配</th></tr></thead>
+        <tbody>${rows.map((row) => `<tr>
+          <td>${escapeHtml(row.name || "")}</td>
+          <td>${Number(row.lines) || 0}</td>
+          <td>${escapeHtml(row.tier || "")}</td>
+          <td>${escapeHtml(row.preset || "—")}</td>
+          <td>${escapeHtml(row.variant || "标准")}</td>
+          <td>${escapeHtml(labels[row.status] || row.status || "")}${Array.isArray(row.poolUsers) && row.poolUsers.length > 1 ? ` · ${row.poolUsers.length}人共用` : ""}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+    </div>`;
+  openModal({
+    kicker: "VOICE / 音色分配",
+    title: "音色分配",
+    lede: "同一原型下靠个体差异与群演池区分不同角色；这一步不生成音频、不花钱。",
+    body,
+    wide: true,
+    footer: `<div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">知道了</button></div>`,
+  });
+}
+
+async function openFilmVoice() {
+  const base = state.film.episode;
+  if (!base) return;
+  let episode = base;
+  let cards = {};
+  let localEngines = { engines: [] };
+  let status = null;
+  let presets = [];
+  try {
+    const [episodeData, voiceData, engineData, statusData, presetData] = await Promise.all([
+      api(`/api/episodes/${encodeURIComponent(base.id)}`),
+      api("/api/voices").catch(() => ({ voices: [] })),
+      api("/api/voice/local-engines").catch(() => ({ engines: [] })),
+      api(`/api/episodes/${encodeURIComponent(base.id)}/voice/status`).catch(() => null),
+      api("/api/voice-presets").catch(() => ({ presets: [] })),
+    ]);
+    episode = episodeData.episode || base;
+    cards = Object.fromEntries((voiceData.voices || []).map((card) => [card.characterId, card]));
+    localEngines = engineData || { engines: [] };
+    status = statusData;
+    presets = presetData.presets || [];
+  } catch (error) {
+    toast(`读取配音数据失败：${error.message}`, "error", 7000);
+  }
+  state.film.episode = episode;
+  const ctx = {
+    episode,
+    cards,
+    serverCards: { ...cards },
+    localEngines,
+    presets,
+    tab: voicePlanLines(episode).length ? "lines" : "cards",
+    collapsed: new Set(),
+    expandedLines: new Set(),
+    highlight: "",
+    dirtyCards: new Set(),
+    dirtyLines: new Set(),
+    job: status && status.status === "running" ? status : null,
+    alive: true,
+    polling: false,
+    previewing: false,
+    audio: null,
+    timer: 0,
+    playingLine: "",
+  };
+  openModal({
+    kicker: "VOICE / 配音",
+    title: `配音 · ${episode.title || "未命名"}`,
+    lede: "逐句页试听与重配，声音卡页定每个角色的声音，质检页看适配结果。四个动作各自花不花钱写在按钮上。",
+    body: `<div class="voice-editor" id="voice-panel"></div>`,
+    footer: `<span class="foot-note" id="voice-foot-note"></span><div class="modal-foot-actions" id="voice-actions"></div>`,
+    wide: true,
+    onMount: (layer) => {
+      layer.querySelector(".modal")?.classList.add("modal-voice");
+      bindVoicePanel(layer, ctx);
+      renderVoicePanel(layer, ctx);
+      if (ctx.job) void voicePollJob(layer, ctx);
+    },
+    onClose: () => {
+      ctx.alive = false;
+      voiceStopPlayback(ctx);
     },
   });
+}
+
+async function planFilmVoice() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  state.film.busy = true;
+  state.film.busyLabel = "正在按台词生成声音计划…";
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/voice/plan`, {
+      method: "POST",
+      body: {},
+    });
+    state.film.episode = data.episode;
+    renderFilm();
+    const summary = data.episode?.voiceSummary;
+    const extra = [
+      summary?.missing ? `${summary.missing} 句缺声音` : "",
+      summary?.stale ? `${summary.stale} 句需重配` : "",
+      summary?.placeholder ? `${summary.placeholder} 句是占位音` : "",
+    ].filter(Boolean).join(" · ");
+    toast(
+      summary
+        ? `声音计划：${summary.count} 句，已配 ${summary.ready ?? 0}${extra ? ` · ${extra}` : ""}；合成后镜头时长按实测音频回填。`
+        : "声音计划已生成。",
+      "success",
+      7000,
+    );
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
 }
 
 function newFilmProject() {
@@ -8780,25 +10551,156 @@ async function saveFilmStoryboard(silent = false) {
 async function updateFilmStyle(styleKey) {
   const episode = state.film.episode;
   if (!episode || !styleKey) return;
+  let impact;
   try {
-    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}`, {
+    impact = await api(
+      `/api/episodes/${encodeURIComponent(episode.id)}/restyle-impact?styleKey=${encodeURIComponent(styleKey)}`,
+    );
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    return;
+  }
+  const label = styleLabel(styleKey);
+  if (impact.identical) {
+    toast(`已经是「${label}」了。`, "info", 4000);
+    return;
+  }
+  // 没有参考图 / 关键帧 / 视频 = 无损，直接原地切。
+  if (impact.seamless) {
+    const ok = await confirmDialog({
+      kicker: "RESTYLE / SEAMLESS",
+      title: `无缝切到「${label}」`,
+      message: `这个项目还没有参考图、关键帧或视频，切换只影响之后生成的文本提示词，零损失。切完如果要按新画风重新拆戏，再点节拍卡上的「重做」。`,
+      confirmLabel: "直接切换",
+    });
+    if (!ok) {
+      renderFilm();
+      return;
+    }
+    await applyFilmStyle(episode.id, styleKey, label);
+    return;
+  }
+  const counts = impact.counts || {};
+  const rows = [
+    ["人物卡参考图", Number(counts.castRefs || 0), "撤下，人物卡回到「待准备」"],
+    ["分镜关键帧", Number(counts.keyframes || 0), "撤下，镜头回到「未生成」"],
+    ["已生成视频", Number(counts.videos || 0), "撤下，文件保留在成片回收站"],
+    ["导演计划", Number(counts.directed || 0), "清空，稍后按新画风重新生成"],
+  ].filter(([, count]) => count > 0);
+  openModal({
+    kicker: "RESTYLE / ONE-WAY",
+    title: `切到「${label}」会清空已出的画`,
+    lede: "画风只能整体换：下面这些按旧画风出的资产会从流水线撤下（文件不删，进回收站），镜头和人物卡回到「没生成」的状态。节拍保留，文本里的旧风格词会被抠掉，导演计划和分镜要重做。",
+    body: `<div class="restyle-options">
+      ${rows.map(([name, count, note]) => `<div class="restyle-option"><span><b>${escapeHtml(name)}</b> <em>${count} 项</em><small>${escapeHtml(note)}</small></span></div>`).join("")}
+      <p class="field-hint">换完的顺序：生成导演计划 → 按导演计划拆镜头 → 出关键帧 → 出视频。这样整条流水线才是同一个画风。</p>
+    </div>`,
+    footer: `<div class="modal-foot-actions">
+      <button type="button" class="button button-ghost" data-modal-close="1">取消</button>
+      <button type="button" class="button button-ghost" id="restyle-clone">新开项目重做</button>
+      <button type="button" class="button button-accent" id="restyle-cascade">切换并撤下旧资产</button>
+    </div>`,
+    onMount: (layer) => {
+      $("[data-modal-close]", layer)?.addEventListener("click", () => setTimeout(renderFilm, 0));
+      $("#restyle-cascade", layer)?.addEventListener("click", () => {
+        $("[data-modal-close]", layer)?.click();
+        applyFilmStyleCascade(episode.id, styleKey, label);
+      });
+      $("#restyle-clone", layer)?.addEventListener("click", () => {
+        $("[data-modal-close]", layer)?.click();
+        replanFilmFromChapter();
+      });
+    },
+  });
+}
+
+async function applyFilmStyle(episodeId, styleKey, label) {
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}`, {
       method: "PUT",
       body: { styleKey },
     });
     state.film.episode = data.episode;
-    const hasContent = Boolean((data.episode.beats || []).length || (data.episode.scenes || []).length);
-    const hasCast = Boolean((data.episode.cast || []).length);
-    state.film.styleDirty = hasContent || hasCast;
+    state.film.styleDirty = false;
     renderFilm();
-    toast(
-      hasContent || hasCast
-        ? `画风已切换为「${styleLabel(styleKey)}」；已有节拍、镜头和角色参考图仍是旧画风。角色在 02 角色阶段点「按当前画风重做参考」，节拍点上方「按新画风重做节拍」。`
-        : `画风已切换为「${styleLabel(styleKey)}」。`,
-      "info",
-      9000,
-    );
+    toast(`画风已切到「${label}」，没有视觉资产受影响。`, "success", 6000);
   } catch (error) {
     toast(error.message, "error", 5000);
+  }
+}
+
+async function applyFilmStyleCascade(episodeId, styleKey, label) {
+  state.film.busy = true;
+  state.film.busyLabel = "正在切换画风并撤下旧资产…";
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/restyle`, {
+      method: "POST",
+      body: { styleKey },
+    });
+    state.film.episode = data.episode;
+    state.film.styleDirty = false;
+    state.film.page = 0;
+    noteFilmStage("plan");
+    renderFilm();
+    const dropped = data.dropped || {};
+    toast(
+      `已切到「${label}」：撤下 ${dropped.castRefs || 0} 张参考图 / ${dropped.keyframes || 0} 组关键帧 / ${dropped.videos || 0} 条视频，清空 ${dropped.director || 0} 个导演计划。先从「生成导演计划」重新往下走。`,
+      "success",
+      11000,
+    );
+  } catch (error) {
+    toast(error.message, "error", 7000);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+async function replanFilmInPlace() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  if (!filmTextReady()) {
+    const provider = state.settings?.textProvider === "ark" ? "火山方舟文本模型" : "DeepSeek API";
+    openSettings({ hint: `重排节拍需要先配置 ${provider} 的 Key。` });
+    return;
+  }
+  const shots = (episode.scenes || []).filter((scene) => !scene.trashed).length;
+  const ok = await confirmDialog({
+    kicker: "RESTYLE / REPLAN IN PLACE",
+    title: "原地重排节拍",
+    message: shots
+      ? `这一集已经有 ${shots} 个镜头，原地重排会让它们全部进回收站（成片不删，但镜头和关键帧要重做）。节拍和人物表按当前画风重做，项目 id 不变。继续？`
+      : "按当前画风重排节拍和人物表：只调用文本模型，不出图；项目 id 不变，不会多出一个「重制」项目。继续？",
+    confirmLabel: "原地重排",
+  });
+  if (!ok) return;
+  state.film.busy = true;
+  state.film.busyLabel = "文本模型正在按当前画风重排节拍…";
+  renderFilm();
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/replan-in-place`, {
+      method: "POST",
+      body: { force: shots > 0 },
+    });
+    state.film.episode = data.episode;
+    state.film.dirty = false;
+    state.film.page = 0;
+    noteFilmStage("plan");
+    await loadFilmEpisodes();
+    renderFilm();
+    toast(
+      `已原地重排：${(data.episode.beats || []).length} 个节拍，项目 ${data.episode.id.toUpperCase()} 不变。`,
+      "success",
+      7000,
+    );
+  } catch (error) {
+    toast(error.message, "error", 8000);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
   }
 }
 
@@ -10228,6 +12130,71 @@ async function directFilmBeats() {
   }
 }
 
+async function redirectAllFilmBeats() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  if (!filmTextReady()) {
+    const provider = state.settings?.textProvider === "ark" ? "火山方舟文本模型" : "DeepSeek API";
+    openSettings({ hint: `重做导演计划需要先配置 ${provider} 的 Key。` });
+    return;
+  }
+  const beats = (episode.beats || []).slice().sort((a, b) => Number(a.index) - Number(b.index));
+  if (!beats.length) {
+    toast("还没有节拍，先拆节拍。", "info", 4000);
+    return;
+  }
+  const withShots = beats.filter((beat) => (beat.sceneIds || []).length).length;
+  const confirmed = await confirmDialog({
+    kicker: "DIRECTOR / REDO ALL",
+    title: `重做全部 ${beats.length} 拍的导演计划`,
+    message: `已有的导演计划会被覆盖，逐拍串行重跑；只调用文本模型，不出图、不出视频。${
+      withShots
+        ? `其中有 ${withShots} 拍已经拆过镜头，这些镜头仍按旧 coverage 拆的，跑完要逐拍点「重拆」才会更新。`
+        : ""
+    }继续？`,
+    confirmLabel: "全部重做",
+  });
+  if (!confirmed) return;
+  state.film.busy = true;
+  let done = 0;
+  const failed = [];
+  try {
+    for (const beat of beats) {
+      state.film.busyLabel = `导演 ${done + 1}/${beats.length} · B.${pad(beat.index, 2)}「${beat.title || "节拍"}」`;
+      renderFilm();
+      try {
+        const data = await api(
+          `/api/episodes/${encodeURIComponent(episode.id)}/beats/${beat.index}/direct`,
+          { method: "POST", body: { force: true } },
+        );
+        if (data.episode) state.film.episode = data.episode;
+      } catch (error) {
+        failed.push(`B.${pad(beat.index, 2)}：${error.message}`);
+      }
+      done += 1;
+      renderFilm();
+    }
+    await loadFilmEpisodes();
+    if (failed.length) {
+      toast(
+        `导演计划完成 ${done - failed.length}/${beats.length}；失败：${failed.slice(0, 3).join("；")}`,
+        "error",
+        12000,
+      );
+    } else {
+      toast(
+        `全部 ${done} 拍导演计划已重做。先看第一镜和 mustNotDo，再按 coverage 重拆镜头。`,
+        "success",
+        8000,
+      );
+    }
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
 /** 叙述分诊：把每一拍的原文句子分到 画面 / 台词 / 画面文字 / 旁白 / 可删。 */
 async function triageFilmBeats() {
   const episode = state.film.episode;
@@ -10433,6 +12400,71 @@ async function rebreakFilmBeat(beatIndex) {
     toast("这一拍已按当前导演计划重拆；旧镜头和成片在废片回收站。", "success", 6000);
   } catch (error) {
     toast(error.message, "error", 7000);
+  } finally {
+    state.film.busy = false;
+    state.film.busyLabel = "";
+    renderFilm();
+  }
+}
+
+async function rebreakAllFilmBeats() {
+  const episode = state.film.episode;
+  if (!episode || state.film.busy) return;
+  if (!filmTextReady()) {
+    const provider = state.settings?.textProvider === "ark" ? "火山方舟文本模型" : "DeepSeek API";
+    openSettings({ hint: `重拆镜头需要先配置 ${provider} 的 Key。` });
+    return;
+  }
+  const beats = (episode.beats || []).filter(
+    (beat) => (beat.sceneIds || []).length || beat.status === "expanded",
+  );
+  if (!beats.length) {
+    toast("还没有拆过镜头的节拍。", "info", 4000);
+    return;
+  }
+  if (beats.some((beat) => !beat.director)) {
+    toast("还有节拍没有导演计划，先生成导演计划再重拆。", "error", 6000);
+    return;
+  }
+  const shots = beats.reduce((total, beat) => total + (beat.sceneIds || []).length, 0);
+  const ok = await confirmDialog({
+    kicker: "REBUILD / ALL",
+    title: `重拆全部 ${beats.length} 拍`,
+    message: `按每拍当前的导演计划重写镜头语言：约 ${shots} 个旧镜头会进废片回收站（文件保留），再按新 coverage 拆出镜头。只调文本模型，不生成视频；逐拍串行，可能要几分钟。继续？`,
+    confirmLabel: "全部重拆",
+  });
+  if (!ok) return;
+  state.film.busy = true;
+  let done = 0;
+  const failed = [];
+  try {
+    for (const beat of beats) {
+      state.film.busyLabel = `重拆 ${done + 1}/${beats.length} · B.${pad(beat.index, 2)}「${beat.title || "节拍"}」`;
+      renderFilm();
+      try {
+        const data = await api(
+          `/api/episodes/${encodeURIComponent(episode.id)}/beats/${beat.index}/breakdown`,
+          { method: "POST", body: { force: true } },
+        );
+        if (data.episode) state.film.episode = data.episode;
+      } catch (error) {
+        failed.push(`B.${pad(beat.index, 2)}：${error.message}`);
+      }
+      done += 1;
+      renderFilm();
+    }
+    state.film.page = 0;
+    noteFilmStage("shots");
+    await loadFilmEpisodes();
+    if (failed.length) {
+      toast(
+        `重拆完成 ${done - failed.length}/${beats.length}；失败：${failed.slice(0, 3).join("；")}`,
+        "error",
+        12000,
+      );
+    } else {
+      toast(`全部 ${done} 拍已按当前导演计划重拆，旧镜头在废片回收站。`, "success", 8000);
+    }
   } finally {
     state.film.busy = false;
     state.film.busyLabel = "";
@@ -11207,8 +13239,175 @@ async function openRegistryModal() {
   });
 }
 
+function voiceLocalVerdictLabel(verdict) {
+  if (verdict === "ok") return "硬件够";
+  if (verdict === "tight") return "勉强";
+  return "不适合";
+}
+
+function voiceLocalRunLabel(item) {
+  const last = item.lastRun || {};
+  if (!last.at) return { tone: "idle", text: "还没试跑过：点「试跑」加载一次，结论会记下来" };
+  const when = voiceClock(last.at);
+  if (last.ok) {
+    return { tone: "ok", text: `上次试跑通过 · ${voiceSeconds(last.seconds)} · ${when}` };
+  }
+  return {
+    tone: "bad",
+    text: `上次跑不动${last.errorCode ? `（${last.errorCode}）` : ""} · ${when}${last.hint ? ` — ${last.hint}` : ""}`,
+  };
+}
+
+function voiceLocalSummary(data) {
+  const parts = [];
+  const doubao = (state.voiceEngines || []).find((item) => item.name === "doubao-api");
+  parts.push(doubao?.available ? "doubao-api 可用" : "doubao-api 缺 Key");
+  for (const item of data.engines || []) {
+    const last = item.lastRun || {};
+    if (last.ok === false) parts.push(`${item.label} 跑不动${last.errorCode ? `（${last.errorCode}）` : ""}`);
+    else if (last.ok) parts.push(`${item.label} 可用`);
+    else parts.push(`${item.label} 未验证`);
+  }
+  const advice = (data.engines || []).some((item) => (item.lastRun || {}).ok === false)
+    ? " → 这台机器建议用 doubao-api"
+    : "";
+  return `这台机器：${parts.join(" · ")}${advice}`;
+}
+
+async function loadVoiceLocalEngines(layer) {
+  const box = $("#setting-voice-local", layer);
+  if (!box) return;
+  try {
+    const data = await api("/api/voice/local-engines");
+    const rows = (data.engines || []).map((item) => {
+      const job = item.job || {};
+      const probe = item.probe || {};
+      const busy = job.status === "running";
+      const probing = probe.status === "running";
+      const statusText = item.installed ? "已安装" : item.repoReady ? "有代码、缺模型" : "未安装";
+      const lastLog = (job.log || []).slice(-1)[0] || "";
+      const run = voiceLocalRunLabel(item);
+      return `<div class="voice-local-row" data-engine="${escapeAttr(item.name)}">
+        <b>${escapeHtml(item.label)}</b>
+        <span>${statusText} · 约 ${item.needGB}GB · 内存 ≥${item.needRamGB}GB</span>
+        <span class="voice-local-verdict is-${escapeAttr(item.verdict)}">${voiceLocalVerdictLabel(item.verdict)} · 本机 ${item.ramGB}GB / 提交上限 ${item.commitGB ?? "?"}GB / 剩 ${item.freeDiskGB}GB</span>
+        <div class="voice-local-actions">
+          <button type="button" class="button button-ghost" data-local-install="${escapeAttr(item.name)}"${busy ? " disabled" : ""}>${busy ? "下载中…" : item.installed ? "重下" : "下载"}</button>
+          <button type="button" class="button button-ghost" data-local-probe="${escapeAttr(item.name)}"${probing ? " disabled" : ""}>${probing ? "试跑中…" : "试跑"}</button>
+        </div>
+        <small class="voice-local-run is-${run.tone}">${escapeHtml(run.text)}</small>
+        <small>${busy ? `${escapeHtml(job.stage || "")} · ${escapeHtml(lastLog)}` : job.status === "failed" ? `失败：${escapeHtml(job.error || "")}` : ""}</small>
+      </div>`;
+    });
+    box.innerHTML = `<p class="voice-local-summary">${escapeHtml(voiceLocalSummary(data))}</p>`
+      + (rows.join("") || `<p class="field-hint">没有可管理的引擎。</p>`);
+    for (const button of $$("[data-local-install]", box)) {
+      button.addEventListener("click", () => startLocalEngineInstall(layer, button.dataset.localInstall));
+    }
+    for (const button of $$("[data-local-probe]", box)) {
+      button.addEventListener("click", () => startLocalProbe(layer, button.dataset.localProbe));
+    }
+    const anyRunning = (data.engines || []).some(
+      (item) => (item.job || {}).status === "running" || (item.probe || {}).status === "running",
+    );
+    if (anyRunning) setTimeout(() => loadVoiceLocalEngines(layer), 3000);
+  } catch (error) {
+    box.innerHTML = `<p class="field-hint">检测失败：${escapeHtml(error.message)}</p>`;
+  }
+}
+
+async function startLocalProbe(layer, name) {
+  try {
+    await api(`/api/voice/local-engines/${encodeURIComponent(name)}/probe`, {
+      method: "POST",
+      body: {},
+    });
+    toast(`开始试跑「${name}」：会真的加载一次模型（最多等 4 分钟）。`, "info", 6000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+    return;
+  }
+  for (let attempt = 0; attempt < 85; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (!document.contains(layer)) return;
+    let data;
+    try {
+      data = await api(`/api/voice/local-engines/${encodeURIComponent(name)}/probe`);
+    } catch {
+      return;
+    }
+    const job = data.job || {};
+    if (job.status === "running") continue;
+    await loadVoiceLocalEngines(layer);
+    if (job.status === "done") {
+      toast(`「${name}」试跑通过：${job.seconds ?? "?"} 秒。`, "success", 6000);
+    } else {
+      toast(`「${name}」跑不动：${job.hint || job.error || "未知原因"}`, "error", 11000);
+    }
+    return;
+  }
+  await loadVoiceLocalEngines(layer);
+}
+
+async function startLocalEngineInstall(layer, name) {
+  try {
+    await api(`/api/voice/local-engines/${encodeURIComponent(name)}/install`, {
+      method: "POST",
+      body: {},
+    });
+    toast(`已开始下载「${name}」，可以在这一行看进度；完成后点「重新检测」。`, "info", 6000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+  loadVoiceLocalEngines(layer);
+}
+
+function voiceEngineOptionLabel(item) {
+  if (!item.available) return "（未安装）";
+  const last = item.lastRun || {};
+  if (last.ok === false) return "（上次跑不动）";
+  if (last.ok === true) return "（可用）";
+  if (item.name === "doubao-api" || item.name === "fake") return "（可用）";
+  return "（未试跑）";
+}
+
+function voiceLibraryRowHtml(entry, index) {
+  const gender = String(entry?.gender || "");
+  const age = String(entry?.ageBand || "");
+  return `<div class="voice-lib-row" data-voice-lib-index="${index}">
+    <input data-voice-lib="id" value="${escapeAttr(entry?.id || "")}" placeholder="zh_male_…">
+    <select data-voice-lib="gender"><option value=""${!gender ? " selected" : ""}>性别?</option><option value="male"${gender === "male" ? " selected" : ""}>男</option><option value="female"${gender === "female" ? " selected" : ""}>女</option><option value="neutral"${gender === "neutral" ? " selected" : ""}>中性</option></select>
+    <select data-voice-lib="ageBand"><option value=""${!age ? " selected" : ""}>年龄?</option><option value="child"${age === "child" ? " selected" : ""}>儿童</option><option value="teen"${age === "teen" ? " selected" : ""}>青少年</option><option value="adult"${age === "adult" ? " selected" : ""}>青年</option><option value="middle"${age === "middle" ? " selected" : ""}>中年</option><option value="elder"${age === "elder" ? " selected" : ""}>老年</option></select>
+    <input data-voice-lib="label" value="${escapeAttr(entry?.label || "")}" placeholder="男中低·沉稳">
+    <button type="button" class="text-link" data-voice-lib-remove="${index}">删除</button>
+  </div>`;
+}
+
+function collectVoiceLibraryRows(layer) {
+  return $$("[data-voice-lib-index]", layer).map((row) => ({
+    id: $('[data-voice-lib="id"]', row)?.value.trim() || "",
+    gender: $('[data-voice-lib="gender"]', row)?.value || "",
+    ageBand: $('[data-voice-lib="ageBand"]', row)?.value || "",
+    label: $('[data-voice-lib="label"]', row)?.value.trim() || "",
+  })).filter((entry) => entry.id);
+}
+
 function openSettings(options = {}) {
   const settings = state.settings || {};
+  const voiceEngines = (state.voiceEngines && state.voiceEngines.length)
+    ? state.voiceEngines
+    : [
+        { name: "fake", available: true },
+        { name: "index-tts", available: false },
+        { name: "cosyvoice", available: false },
+        { name: "gpt-sovits", available: false },
+      ];
+  const voiceEngineOptions = voiceEngines
+    .map(
+      (item) =>
+        `<option value="${escapeAttr(item.name)}"${settings.voiceEngine === item.name ? " selected" : ""}>${escapeHtml(item.name)}${voiceEngineOptionLabel(item)}</option>`,
+    )
+    .join("");
   const keyState = settings.hasApiKey
     ? `已配置 · 来源：${escapeHtml(settings.keySource || "本机设置")}`
     : "未配置 API Key";
@@ -11237,6 +13436,48 @@ function openSettings(options = {}) {
       <label class="form-field"><span class="field-label">REQUEST TIMEOUT / 秒</span><input id="setting-timeout" type="number" min="30" max="900" value="${Number(settings.requestTimeout || 300)}"></label>
       <label class="form-field"><span class="field-label">网络代理 / NETWORK PROXY</span><input id="setting-network-proxy" value="${escapeAttr(settings.networkProxy || "")}" spellcheck="false" placeholder="留空 = 直连" autocomplete="off"><span class="field-hint">留空时直连，不继承 Windows 系统代理。方舟和 DeepSeek 都是国内接口，开着 Clash 之类的代理但代理没运行时，请求会被本机拒绝（表现为「无法连接火山方舟接口」）。确实要经代理时填 <code>http://127.0.0.1:7890</code>。</span></label>
       <label class="form-field full"><span class="field-label">原文仓库 / CHAPTER SOURCE FOLDER</span><input id="setting-source-dir" value="${escapeAttr(settings.chapterSourceDir || "")}" spellcheck="false" placeholder="留空 = ${escapeAttr(settings.defaultChapterSourceDir || "vault/chapters")}"><span class="field-hint">点击「拖入章节文件解析」时先打开这个文件夹；路径保存在数据目录（vault）里，不随软件安装位置变化。也可以填绝对路径，如 <code>G:\\小说\\原文</code>。</span></label>
+      <div class="form-separator"></div>
+      <div class="form-field full">
+        <span class="field-label">声音模型 / VOICE</span>
+        <span class="field-hint">默认走 <b>doubao-api</b>（方舟 Seed-Audio，和出图共用 Key，不用在本机加载模型）。本地三套（IndexTTS / CosyVoice3 / GPT-SoVITS）各自一个 venv，能不能在这台机器跑，下面「本地音频模型」会记结论；装好不等于跑得动，点「试跑」实测一次。fake 只是正弦波占位，用来验证流程，不是配音。</span>
+      </div>
+      <label class="form-field"><span class="field-label">默认引擎 / ENGINE</span><select id="setting-voice-engine">${voiceEngineOptions}</select></label>
+      <label class="form-field"><span class="field-label">句内语速 / SEGMENT MODE</span><select id="setting-voice-segment-mode">
+        <option value="prompt"${(settings.voiceSegmentMode || "prompt") !== "split" ? " selected" : ""}>提示词（1 次请求，模型不一定听）</option>
+        <option value="split"${settings.voiceSegmentMode === "split" ? " selected" : ""}>分段合成（每段 1 次请求，时长可控）</option>
+      </select><span class="field-hint">2026-12-11 实测：seed-audio 对「分句放慢」的提示词基本不服从（第一段占比 14.5%→14.6%），而 speech_rate 的时长响应也不单调（0.75/1.0/1.25× = 3.24/3.00/3.40s）。要精确控制句内轻重缓急，用「分段合成」：每段单独合成后按倍率 atempo 再拼接。代价是请求数 × 段数、单句可能要 1–2 分钟，而且段间连读会弱一点——建议只对关键句用，别整集开。</span></label>
+      <label class="form-field full checkbox-field"><input type="checkbox" id="setting-auto-voice-casting" ${settings.autoVoiceCasting !== false ? "checked" : ""}> <span>缺性别 / 缺声线的角色，自动让文本模型推断（生成计划、定稿前各跑一次；已推断过的角色直接跳过）</span></label>
+      <label class="form-field full"><span class="field-label">VOICE ROOT / 语音根目录</span><input id="setting-voice-root" value="${escapeAttr(settings.voiceRoot || "")}" spellcheck="false" placeholder="例如 G:\\harness\\大肥鱼数字形象\\voice" autocomplete="off"></label>
+      <label class="form-field full"><span class="field-label">VOICE MODEL ROOT / 模型目录</span><input id="setting-voice-model-root" value="${escapeAttr(settings.voiceModelRoot || "")}" spellcheck="false" placeholder="留空 = VOICE ROOT\\models" autocomplete="off"></label>
+      <label class="form-field full"><span class="field-label">INDEX-TTS PYTHON / 解释器</span><input id="setting-voice-python-index" value="${escapeAttr((settings.voicePythons || {})["index-tts"] || "")}" spellcheck="false" placeholder="…\\envs\\indextts\\Scripts\\python.exe" autocomplete="off"></label>
+      <label class="form-field full"><span class="field-label">COSYVOICE PYTHON / 解释器</span><input id="setting-voice-python-cosyvoice" value="${escapeAttr((settings.voicePythons || {}).cosyvoice || "")}" spellcheck="false" placeholder="…\\envs\\cosyvoice\\Scripts\\python.exe" autocomplete="off"></label>
+      <label class="form-field full"><span class="field-label">GPT-SOVITS PYTHON / 解释器</span><input id="setting-voice-python-gpt" value="${escapeAttr((settings.voicePythons || {})["gpt-sovits"] || "")}" spellcheck="false" placeholder="…\\envs\\gptsovits\\Scripts\\python.exe" autocomplete="off"></label>
+      <div class="form-separator"></div>
+      <div class="form-field full">
+        <span class="field-label">豆包音频 / DOUBAO AUDIO（API 方式，推荐）</span>
+        <span class="field-hint">走方舟 <code>POST /api/v3/contents/generations</code>，和出图共用 ARK Key，不用本机加载模型。音色填 <code>speaker://</code> 后面的 ID，例如 <code>zh_female_vv_uranus_bigtts</code>。</span>
+      </div>
+      <label class="form-field"><span class="field-label">模型 ID</span><input id="setting-doubao-audio-model" value="${escapeAttr(settings.doubaoAudioModel || "doubao-seed-audio-1-5-261128")}" spellcheck="false" autocomplete="off"></label>
+      <label class="form-field"><span class="field-label">BASE URL / 音频接口</span><input id="setting-doubao-base-url" value="${escapeAttr(settings.doubaoBaseUrl || "")}" spellcheck="false" placeholder="留空 = 与图像/视频相同的方舟地址" autocomplete="off"></label>
+      <label class="form-field full"><span class="field-label">API KEY / 音频专用</span><input id="setting-doubao-key" type="password" placeholder="${settings.hasDoubaoAudioKey ? "已配置；留空保持不变" : "留空 = 复用方舟普通 Key"}" autocomplete="off"><span class="field-hint">方舟 Seed-Audio 与出图共用 ARK Key；只有想单独计费/换账号时才填这里。</span></label>
+      <label class="form-field checkbox-field"><input type="checkbox" id="setting-clear-doubao-key"> <span>清除音频专用 Key（回到复用 ARK Key）</span></label>
+      <label class="form-field"><span class="field-label">默认音色 ID（兜底）</span><input id="setting-doubao-voice" value="${escapeAttr(settings.doubaoVoice || "")}" spellcheck="false" autocomplete="off" placeholder="留空 = 只用音色库"><span class="field-hint">只在音色库里找不到匹配时才用；性别和角色不符时不会采用。</span></label>
+      <div class="form-field full">
+        <span class="field-label">音色库 / VOICE LIBRARY</span>
+        <span class="field-hint">按「性别 + 年龄」给角色挑音色：声音卡里留空时自动从这里选，性别不符会在定稿时被拦下。ID 填 <code>speaker://</code> 后面那串，例如 <code>zh_female_vv_uranus_bigtts</code>；男声请填 <code>zh_male_*</code>。</span>
+        <div class="voice-lib" id="setting-voice-library">${(settings.voiceLibrary || []).map((entry, index) => voiceLibraryRowHtml(entry, index)).join("") || `<p class="field-hint">还没有音色条目。至少加一条男声、一条女声，声音卡才能按类型自动挑。</p>`}</div>
+        <button type="button" class="button button-ghost" id="voice-lib-add">＋ 加一条音色</button>
+      </div>
+      <div class="form-separator"></div>
+      <div class="form-field full">
+        <span class="field-label">本地音频模型 / LOCAL TTS（可选下载）</span>
+        <span class="field-hint">按内存、<b>提交上限（物理内存 + 页面文件）</b>和磁盘判断能不能跑；「试跑」会真的加载一次模型并记下成功/失败与错误码（1455 = 页面文件太小，0xC0000005 = 原生崩溃）。下载会从 GitHub 拉代码、从 ModelScope 拉权重到 VOICE ROOT，工坊打包时不用带模型。</span>
+        <div class="voice-local-list" id="setting-voice-local"><p class="field-hint">正在检测…</p></div>
+        <button type="button" class="button button-ghost" id="voice-local-refresh">重新检测</button>
+      </div>
+      <div class="form-field full">
+        <span class="field-hint">引擎状态：${voiceEngines.map((item) => `${escapeHtml(item.name)} ${escapeHtml(voiceEngineOptionLabel(item).replace(/[（）]/g, ""))}`).join(" · ")}</span>
+      </div>
       <div class="form-separator"></div>
       <div class="form-field full">
         <span class="field-label">DEEPSEEK API KEY / 章节分析</span>
@@ -11272,6 +13513,28 @@ function openSettings(options = {}) {
     wide: true,
     footer: `<span class="foot-note">更改立即生效 · 无需重启</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">取消</button><button type="button" class="button button-accent" id="save-settings">保存设置</button></div>`,
     onMount: (layer) => {
+      loadVoiceLocalEngines(layer);
+      const libraryBox = $("#setting-voice-library", layer);
+      const rerenderLibrary = (entries) => {
+        if (!libraryBox) return;
+        libraryBox.innerHTML = entries.length
+          ? entries.map((entry, index) => voiceLibraryRowHtml(entry, index)).join("")
+          : `<p class="field-hint">还没有音色条目。至少加一条男声、一条女声，声音卡才能按类型自动挑。</p>`;
+      };
+      $("#voice-lib-add", layer)?.addEventListener("click", () => {
+        const entries = collectVoiceLibraryRows(layer);
+        entries.push({ id: "", gender: "", ageBand: "", label: "" });
+        rerenderLibrary(entries);
+        libraryBox?.querySelector(".voice-lib-row:last-child input")?.focus();
+      });
+      libraryBox?.addEventListener("click", (event) => {
+        const remove = event.target.closest("[data-voice-lib-remove]");
+        if (!remove) return;
+        const entries = collectVoiceLibraryRows(layer);
+        entries.splice(Number(remove.dataset.voiceLibRemove || 0), 1);
+        rerenderLibrary(entries);
+      });
+      $("#voice-local-refresh", layer)?.addEventListener("click", () => loadVoiceLocalEngines(layer));
       $("#save-settings", layer)?.addEventListener("click", async (event) => {
         const button = event.currentTarget;
         setBusy(button, true, "正在保存…");
@@ -11292,6 +13555,22 @@ function openSettings(options = {}) {
             requestTimeout: Number($("#setting-timeout", layer).value) || 300,
             networkProxy: $("#setting-network-proxy", layer).value.trim(),
             chapterSourceDir: $("#setting-source-dir", layer).value.trim(),
+            voiceEngine: $("#setting-voice-engine", layer).value,
+            voiceSegmentMode: $("#setting-voice-segment-mode", layer)?.value || "prompt",
+            autoVoiceCasting: $("#setting-auto-voice-casting", layer)?.checked !== false,
+            voiceLibrary: collectVoiceLibraryRows(layer),
+            doubaoAudioModel: $("#setting-doubao-audio-model", layer).value.trim(),
+            doubaoVoice: $("#setting-doubao-voice", layer).value.trim(),
+            doubaoBaseUrl: $("#setting-doubao-base-url", layer).value.trim(),
+            doubaoAudioApiKey: $("#setting-doubao-key", layer).value.trim(),
+            clearDoubaoAudioKey: $("#setting-clear-doubao-key", layer).checked,
+            voiceRoot: $("#setting-voice-root", layer).value.trim(),
+            voiceModelRoot: $("#setting-voice-model-root", layer).value.trim(),
+            voicePythons: {
+              "index-tts": $("#setting-voice-python-index", layer).value.trim(),
+              cosyvoice: $("#setting-voice-python-cosyvoice", layer).value.trim(),
+              "gpt-sovits": $("#setting-voice-python-gpt", layer).value.trim(),
+            },
           };
           const planKey = $("#setting-agent-plan-key", layer).value.trim();
           if (planKey) body.agentPlanApiKey = planKey;
@@ -12104,11 +14383,14 @@ function bindEvents() {
   $("#film-analyze").addEventListener("click", analyzeFilmChapter);
   $("#film-tone-btn")?.addEventListener("click", openFilmTone);
   $("#film-voice-btn")?.addEventListener("click", openFilmVoice);
+  $("#film-voice-open")?.addEventListener("click", openFilmVoice);
+  $("#film-voice-plan")?.addEventListener("click", planFilmVoice);
   $("#film-style-key")?.addEventListener("change", (event) => updateFilmStyle(event.target.value));
   $("#film-director-key")?.addEventListener("change", (event) => updateFilmDirectorStyle(event.target.value));
   $("#film-gag-option")?.addEventListener("change", (event) => updateFilmGag(event.target.checked));
   $("#film-new").addEventListener("click", newFilmProject);
   $("#film-save").addEventListener("click", () => saveFilmStoryboard(false));
+  $("#flow-reset-layout")?.addEventListener("click", resetFlowSlots);
   $("#film-history").addEventListener("click", (event) => {
     const view = event.target.closest("[data-film-chapter-view]");
     if (view) {
@@ -12167,6 +14449,7 @@ function bindEvents() {
   };
   $("#film-locations")?.addEventListener("click", onFilmWorldClick);
   $("#film-props")?.addEventListener("click", onFilmWorldClick);
+  $("#film-world-batch")?.addEventListener("click", generateMissingWorldAssets);
   $("#film-scenes").addEventListener("input", () => {
     syncFilmStoryboardFromDom();
     markFilmDirty();
@@ -12373,7 +14656,7 @@ function bindEvents() {
   $("#film-copy-chapter")?.addEventListener("click", () => copyFilmChapter());
   $("#film-board-chapter")?.addEventListener("click", () => viewFilmChapter());
   $("#film-replan")?.addEventListener("click", replanFilmFromChapter);
-  $("#film-style-replan")?.addEventListener("click", replanFilmFromChapter);
+  $("#film-style-replan")?.addEventListener("click", replanFilmInPlace);
   $("#film-split")?.addEventListener("click", splitFilmEpisode);
   $("#film-beats")?.addEventListener("click", (event) => {
     const chainButton = event.target.closest("[data-film-chain]");
@@ -12382,7 +14665,9 @@ function bindEvents() {
   $("#film-scan-sources").addEventListener("click", scanFilmSources);
   $("#film-triage")?.addEventListener("click", triageFilmBeats);
   $("#film-direct").addEventListener("click", directFilmBeats);
+  $("#film-direct-all")?.addEventListener("click", redirectAllFilmBeats);
   $("#film-breakdown").addEventListener("click", breakdownFilmBeats);
+  $("#film-rebreak-all")?.addEventListener("click", rebreakAllFilmBeats);
   $("#film-scriptify").addEventListener("click", scriptifyFilmScenes);
   $("#film-page-prev").addEventListener("click", () => {
     if (state.film.page > 0) {
@@ -13698,6 +15983,9 @@ function openPoseGenerate(poseId) {
 }
 async function init() {
   bindEvents();
+  ensureFlowTileGrips();
+  installFlowTileClickSuppressor();
+  restoreFlowSlots();
   try {
     await refreshBootstrap();
     hideBoot();

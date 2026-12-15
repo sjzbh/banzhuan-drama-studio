@@ -50,6 +50,35 @@ VISION_PROMPT = """你是分镜质检。只根据这张图回答，不要凭常�
 """
 
 
+FRAME_REVIEW_PROMPT = """你是短视频首帧质检。只根据这张图回答，不要凭常识补全，不要评价剧情。
+
+本镜预期：
+{expectation}
+
+本镜允许出现的角色（只能从这些人里认领）：
+{cast_block}
+
+逐项检查：
+1. 人数：画面里只能有 1 个少女；背景也不能有其他人，包括只露手、肩膀、后脑或局部的人。手部特写允许脸不入画，但仍然只能有她自己的两只手。
+2. 手：数清画面里看得见的手/手臂；只能有她自己的两只手；不能有第三只手、另一双手、多余手指、断手、六指、左右手错位。
+3. 比例：头身比、肩宽、手臂长度、手掌大小是否自然；是否大头、小短手、幼儿化、长颈、身体被拉长；水壶/刀/砧板等道具与手的大小比例是否正常。
+4. 视线：如果脸可见，她是否看镜头/与镜头对视；应该看植物、手、桌面或地面。脸不可见时写 not_applicable。
+5. 文字/水印/边框/UI，以及画面里不属于本镜的其他人或物品。
+
+只输出一个 JSON：
+{{
+  "verdict": "pass / warn / fail",
+  "people_count": 1,
+  "hands": {{"visible_hand_count": 2, "extra_hands": false, "notes": ""}},
+  "proportion": {{"natural": true, "issues": []}},
+  "gaze": {{"looks_at_camera": false, "target": "植物 / 手 / 桌面 / 地面 / not_applicable", "not_applicable": false}},
+  "issues": [
+    {{"code": "extra_hand / extra_person / proportion / gaze / text / other", "level": "error / warning", "message": "一句中文说清"}}
+  ],
+  "summary": "一句话结论"
+}}
+"""
+
 EXPRESSION_EMOTIONS = (
     "开心", "愤怒", "悲伤", "惊讶", "恐惧", "疑惑",
     "无语", "尴尬", "得意", "呆滞", "晕眩", "平静",
@@ -176,7 +205,7 @@ class VisualAuditor:
         )
         # 和 providers 一样显式绕开 Windows 系统代理，否则本机代理没开时
         # 所有视觉审核都会在连接阶段被拒（WinError 10061）。
-        with _opener_for(self.proxy).open(request, timeout=180) as response:
+        with _opener_for(self.proxy).open(request, timeout=240) as response:
             body = json.loads(response.read().decode("utf-8"))
         return str(body["choices"][0]["message"].get("content") or "").strip()
 
@@ -221,6 +250,84 @@ class VisualAuditor:
             except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 last_error = exc
         raise RuntimeError(f"视觉审核失败：{type(last_error).__name__}: {last_error}")
+
+    def review_frame(
+        self,
+        path: Path | str,
+        cast: list[dict[str, str]] | None = None,
+        expectation: str = "",
+        *,
+        max_side: int = 1024,
+        attempts: int = 2,
+    ) -> dict[str, Any]:
+        """审一张首帧：人数、手、比例、视线、文字/水印。
+
+        这不是「审美评分」，而是把已知会翻车的硬错误先拦住：
+        第三只手、比例漂移、看镜头、背景多一个人。
+        """
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        if not self.key:
+            raise RuntimeError("没有配置 DeepSeek Key，无法做首帧审查")
+        encoded = _encode(path, max_side)
+        prompt = FRAME_REVIEW_PROMPT.format(
+            expectation=(expectation or "单人日常，只有少女一个人")[:1200],
+            cast_block=_cast_block(cast or []),
+        )
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            budget = 5200 if attempt == 0 else 7200
+            try:
+                content = self._chat(prompt, encoded, budget)
+                if not content:
+                    last_error = RuntimeError("视觉模型返回空内容（推理占满 max_tokens）")
+                    continue
+                data = _parse_json(content)
+                issues = []
+                for item in data.get("issues") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    level = str(item.get("level") or "warning").strip().lower()
+                    if level not in {"error", "warning"}:
+                        level = "warning"
+                    issues.append(
+                        {
+                            "code": str(item.get("code") or "other")[:40],
+                            "level": level,
+                            "message": str(item.get("message") or "")[:240],
+                        }
+                    )
+                verdict = str(data.get("verdict") or "").strip().lower()
+                if verdict not in {"pass", "warn", "fail"}:
+                    verdict = "fail" if any(x["level"] == "error" for x in issues) else ("warn" if issues else "pass")
+                hands = data.get("hands") if isinstance(data.get("hands"), dict) else {}
+                proportion = data.get("proportion") if isinstance(data.get("proportion"), dict) else {}
+                gaze = data.get("gaze") if isinstance(data.get("gaze"), dict) else {}
+                return {
+                    "verdict": verdict,
+                    "peopleCount": int(data.get("people_count") or 0),
+                    "hands": {
+                        "visibleHandCount": int(hands.get("visible_hand_count") or 0),
+                        "extraHands": bool(hands.get("extra_hands")),
+                        "notes": str(hands.get("notes") or "")[:160],
+                    },
+                    "proportion": {
+                        "natural": bool(proportion.get("natural")),
+                        "issues": [str(x)[:160] for x in (proportion.get("issues") or [])][:8],
+                    },
+                    "gaze": {
+                        "looksAtCamera": bool(gaze.get("looks_at_camera")),
+                        "target": str(gaze.get("target") or "")[:80],
+                        "notApplicable": bool(gaze.get("not_applicable")),
+                    },
+                    "issues": issues[:12],
+                    "summary": str(data.get("summary") or "")[:300],
+                    "raw": content[:800],
+                }
+            except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
+                last_error = exc
+        raise RuntimeError(f"首帧审查失败：{type(last_error).__name__}: {last_error}")
 
     def expression(self, path: Path | str, *, max_side: int = 1024, attempts: int = 2) -> dict[str, Any]:
         """读一张图里的情绪 + 搞笑手法（给喜剧分镜做复核用）。

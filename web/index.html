@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>板砖漫剧工坊 · 提示词与影像工作台</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=20261205-director1">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261212-voice29">
 </head>
 <body>
   <div class="page-grain" aria-hidden="true"></div>
@@ -759,22 +759,22 @@
             </div>
             <div class="film-board-actions">
               <span class="film-status-badge" id="film-status-badge">EMPTY</span>
-              <button type="button" class="button button-ghost" id="film-voice-btn" hidden>配音</button>
               <button type="button" class="button button-ghost" id="film-tone-btn" hidden>基调</button>
               <button type="button" class="button button-ghost" id="film-board-chapter" hidden>本章原文 ↗</button>
               <button type="button" class="button button-ghost" id="film-save" disabled>保存分镜</button>
+              <button type="button" class="button button-ghost" id="flow-reset-layout" title="把流程卡恢复成默认顺序">重置布局</button>
             </div>
           </header>
           <div class="film-style-notice" id="film-style-notice" hidden>
-            <span>画风已切换为 <b id="film-style-notice-label">—</b>。已有节拍、镜头和<b>角色参考图</b>仍按旧画风；角色需要在「03 角色资产」卡里按新画风重做参考图。</span>
-            <button type="button" class="button button-accent" id="film-style-replan">按新画风重做节拍 ↗</button>
+            <span>画风已切换为 <b id="film-style-notice-label">—</b>。节拍 / 导演计划 / 镜头提示词是纯文本，重排一次就换过来；<b>参考图 · 关键帧 · 视频</b>仍是旧画风，需要各自重做。</span>
+            <button type="button" class="button button-accent" id="film-style-replan">按新画风重做（新开项目）↗</button>
           </div>
           <div class="film-board-scroll">
             <div class="film-empty" id="film-empty">
               <span class="empty-glyph">▤</span>
-              <p class="eyebrow">CHAPTER → BEATS → DIRECTOR → CAST → WORLD → SHOTS → VIDEO → CUT</p>
+              <p class="eyebrow">MAIN: CHAPTER → BEATS → SHOTS → VIDEO → CUT ／ BRANCH: DIRECTOR · CAST · WORLD · VOICE</p>
               <h3>先给工坊一章小说</h3>
-              <p>流水线拆成八张 16:9 的流程卡。点一张卡，它会放大成一块独立的浮动窗口——可以拖、可以贴到桌面右半 / 右上 / 右下——检查、就地改、重做都在窗口里。关掉窗口，产物回到卡里，不会丢。</p>
+              <p>九张流程卡分两层：<b>主线五张</b>（原文 → 节拍 → 分镜 → 视频 → 成片，缺了就出不了片）和<b>增强支线四张</b>（导演计划、角色资产、世界资产、声音，跳过也能出片，只是质量打折）。支线用虚线挂在对应节点上。卡片可以拖到任意位置，按你的习惯摆。</p>
             </div>
             <div class="flow-desktop" id="film-workspace" hidden>
               <div class="flow-tiles" id="film-tiles">
@@ -836,6 +836,7 @@
                       <button type="button" class="text-link" id="film-director-kb">导演知识库 ↗</button>
                       <button type="button" class="button button-ghost" id="film-triage">叙述分诊 ↗</button>
                       <button type="button" class="button button-accent" id="film-direct">生成导演计划 ↗</button>
+                      <button type="button" class="button button-ghost" id="film-direct-all" title="无视已有计划，把全部节拍重新导一遍（只调文本模型）">全部重做 ↻</button>
                     </div>
                   </div>
                   <div class="flow-director-style-preview" id="film-director-style-preview" hidden></div>
@@ -894,7 +895,7 @@
                 <div class="flow-tile-body" data-flow-body="world">
                   <div class="flow-card-tools">
                     <span class="flow-card-note">手头这张空镜是整场所有机位的母版：先场景，后入人，背景才不会变。</span>
-                    <div class="flow-card-actions"><span class="film-section-count" id="film-world-count">—</span></div>
+                    <div class="flow-card-actions"><button type="button" class="button button-outline" id="film-world-batch" disabled>一键生成场景图</button><span class="film-section-count" id="film-world-count">—</span></div>
                   </div>
                   <div class="film-world-grid" id="film-locations"></div>
                   <div class="film-world-grid" id="film-props"></div>
@@ -914,6 +915,7 @@
                     <span class="film-section-count" id="film-scene-count-label">—</span>
                     <div class="flow-card-actions">
                       <button type="button" class="button button-outline" id="film-breakdown">按导演计划拆镜头 ↗</button>
+                      <button type="button" class="button button-ghost" id="film-rebreak-all" title="按当前导演计划重拆所有已出镜头的节拍；旧镜头进回收站">全部重拆 ↻</button>
                       <span class="film-scene-tools"><button type="button" class="film-page-button" id="film-select-all" title="选中全部镜头">全选</button><button type="button" class="film-page-button" id="film-select-none" title="取消全部镜头选择">取消全选</button><button type="button" class="film-page-button" id="film-page-prev" aria-label="上一页">← 上一页</button><span class="film-page-label" id="film-page-label">1 / 1</span><button type="button" class="film-page-button" id="film-page-next" aria-label="下一页">下一页 →</button><button type="button" class="text-link" id="film-scriptify">LLM 剧本化 ↗</button></span>
                     </div>
                   </div>
@@ -925,10 +927,30 @@
                 </div>
               </article>
 
-              <!-- 06 · 视频 -->
+              <!-- 06 · 声音（可选支线：分镜 → 声音 → 视频；也可以分镜直接进视频） -->
+                  <article class="flow-tile" data-flow-card="voice">
+                    <button type="button" class="flow-tile-face" data-flow-open="voice">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">06</span><span class="flow-pill" id="flow-pill-voice">可选</span></span>
+                      <span class="flow-tile-name"><b>声音</b><small>VOICE · 台词时长 / TTS 预演</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-voice">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">可选支线</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="voice">
+                  <div class="flow-card-tools">
+                    <p class="flow-card-note">先量台词、定镜头时长，再出视频：画面跟着语音走，后期不用变速。也可以跳过本卡，让分镜直接进视频（视频模型自带声音）。</p>
+                    <div class="flow-card-actions">
+                      <button type="button" class="button button-accent" id="film-voice-plan">量台词 · 生成声音计划 ↗</button>
+                      <button type="button" class="button button-ghost" id="film-voice-open" title="逐句试听、配音、时长适配、分轨与响度">配音 / 试听 ↗</button>
+                    </div>
+                  </div>
+                  <div class="flow-card-note" id="flow-voice-summary">还没有声音计划。先「量台词」，台词时长会回填到镜头。</div>
+                </div>
+              </article>
+
+              <!-- 07 · 视频 -->
                   <article class="flow-tile" data-flow-card="video">
                     <button type="button" class="flow-tile-face" data-flow-open="video">
-                      <span class="flow-tile-top"><span class="flow-tile-seq">06</span><span class="flow-pill" id="flow-pill-video">待开始</span></span>
+                      <span class="flow-tile-top"><span class="flow-tile-seq">07</span><span class="flow-pill" id="flow-pill-video">待开始</span></span>
                       <span class="flow-tile-name"><b>视频</b><small>VIDEO · Seedance 生成与成片条</small></span>
                       <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-video">—</span><span class="flow-tile-open">展开 ↗</span></span>
                       <span class="flow-tile-next">下一步</span>
@@ -946,10 +968,10 @@
                 </div>
               </article>
 
-              <!-- 07 · 成片 -->
+              <!-- 08 · 成片 -->
                   <article class="flow-tile" data-flow-card="final">
                     <button type="button" class="flow-tile-face" data-flow-open="final">
-                      <span class="flow-tile-top"><span class="flow-tile-seq">07</span><span class="flow-pill" id="flow-pill-final">待开始</span></span>
+                      <span class="flow-tile-top"><span class="flow-tile-seq">08</span><span class="flow-pill" id="flow-pill-final">待开始</span></span>
                       <span class="flow-tile-name"><b>成片</b><small>FINAL · 本地合成与质量门禁</small></span>
                       <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-final">—</span><span class="flow-tile-open">展开 ↗</span></span>
                       <span class="flow-tile-next">下一步</span>
@@ -1000,7 +1022,7 @@
   <div id="modal-root"></div>
   <div class="toast-stack" id="toast-root" role="status" aria-live="polite"></div>
 
-  <script src="/assets/app.js?v=20261207-timing1" defer></script>
+  <script src="/assets/app.js?v=20261212-voice29" defer></script>
 </body>
 </html>
 

@@ -247,6 +247,8 @@ class VoiceJobTests(unittest.TestCase):
         episode = make_episode(lines=1)
         episode["voicePlan"] = voice.build_plan(episode, self.config)
         self.service._save(episode)
+        # 2026-12-11：整集配音要求先定稿（试配不受限制）。
+        self.service.voice_lock("ep0001")
         job = self.service.voice_synthesize("ep0001")
         self.assertEqual(job["status"], "running")
         self.assertEqual(job["total"], 1)
@@ -267,6 +269,7 @@ class VoiceJobTests(unittest.TestCase):
         episode = make_episode(lines=1)
         episode["voicePlan"] = voice.build_plan(episode, self.config)
         self.service._save(episode)
+        self.service.voice_lock("ep0001")
         self.service.voice_synthesize("ep0001")
         for _ in range(80):
             if self.service.voice_status("ep0001")["status"] != "running":

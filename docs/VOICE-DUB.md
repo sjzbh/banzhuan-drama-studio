@@ -77,17 +77,40 @@
 ```
 
 - `refAudio` 必须是 **vault 内**的 3–10 秒干净干声（路径越界会被拒绝）。
+- **只有克隆型引擎需要它**：IndexTTS / CosyVoice / GPT-SoVITS 缺干声会停在 `missing_voice`；
+  豆包音频（`doubao-api`）靠 `doubaoVoice`（`speaker://<ID>`，卡上没填就用设置里的默认音色），
+  不需要参考音频，缺的是音色 ID。
 - `home` 是这个角色的情绪底色，和场景 `tone` 混（角色 35% / 场景 65%）。
-- 没有参考音频的角色会停在 `missing_voice`，不会拿别人的声音顶。
+- 2026-12-11 起：take 带 `provider`（引擎名）和 `stamp`（音色/参考/文本/表演/rate/emotion 的哈希）。
+  卡片或表演改过之后，`build_plan` 会把旧行标成 `stale`（UI「需重配」），整集配音会重录；
+  `fake` 引擎产出的正弦波会被标成 `placeholder`（旧 take 用 fake 时长公式反推），同样会被重录。
 
 ### 3.3 流程
 
-1. 漫剧页 → **06 视频 → 配音 / VOICE ↗**。
-2. 填声音卡 →「生成计划」。
-3. 「开始配音」：后台逐句合成，按钮显示 `配音中 12/27`。
-4. 改气口 / 抢话 / 表演提示 →「保存表演」→ 再合成（只补没配过的）。
-5. 「时长适配」：把超长句压进镜头，塞不进的标红。
-6. 回 06 卡合成前把 `audioMode` 设为 `tts_post`，再点「合成漫剧」。
+1. 漫剧页 → **06 声音卡 →「配音 / 试听 ↗」**（07 视频卡上的「配音 / VOICE」是同一个入口）。
+2. 设置页先建 **音色库**（ID + 性别 + 年龄）：这是「按角色类型选音色」和性别校验的依据。
+3. 面板顶部状态条先看四件事：已配/待配/占位音、**合成模式**（`native` 时黄条警告「这套配音不会进片」）、适配结果、默认引擎。
+4. 「角色声音卡」页：每个角色一行 —— 用在哪几句、有没有试听过、引擎可不可用；填音色 ID（豆包）或参考音频（本地克隆），展开「声线细节」填性别/音高/质感/能量/口音/语速基线/口头禅/默认情绪，保存。
+5. 「生成 / 更新计划」（免费）：先自动让文本模型补全「不在 cast / 没性别」的角色（写声音卡，可关），再重建逐句计划。行状态：未配 / 已配 / **需重配**（卡片或表演改过）/ 缺声音 / 失败。
+   音色性别和角色不符会直接进 `missing_voice`（例如男角色挂了女声 ID）。
+6. 「定稿」页：「重排语速」让文本模型给台词分句+配速（写 `dialogue[].segments`），表格逐句列出 音色/性别/分段倍率/预计/镜头/结论；确认定稿后**才允许整集配音**。
+7. 「整集配音（N 句）」：后台逐句合成，显示 `配音中 12/27 · 张角 · 预计还剩约 8 分钟`；可以「跑完这句就停」。
+   只补没配 / 需重配 / 失败的句子；**占位音（fake 正弦波）也会被重录**。
+8. 「逐句试听」页：按节拍分组，组头「连听这一组」；行内 `试听 / 原速 / 试配 / 气口`，展开可改每一段的语速倍率；take 条点开可切「改用 tN」。
+9. 「时长适配」（免费）：把超长句压进镜头，塞不进的标红；质检页给出逐镜「镜头 / 需要 / 可用 / 变速 / 结果」。
+10. 回成片卡把 `audioMode` 设成 `tts_post`（或 `tts_post_keep_bed`）再点「合成漫剧」。
+
+### 3.4 句内语速：两种落地方式
+
+`voiceSegmentMode`（设置页「句内语速」）：
+
+| 值 | 做法 | 代价 | 实测 |
+|---|---|---|---|
+| `prompt`（默认） | 把分段倍率写进 Seed-Audio 的表演提示 | 每句 1 次请求 | 对「分句放慢」基本无效：第一段占比 28.0%→28.0% |
+| `split` | 每段单独合成，再按倍率 atempo，按气口拼接 | 每句 = 段数 次请求 | 段时长可控；段间连读会弱一点 |
+
+`speech_rate` 参数实测不单调（0.75/1.0/1.25× → 3.24/3.00/3.40s），只能当弱偏置。
+完整实验与波形：`docs/VOICE-RATE-EXPERIMENT.md`、`docs/screenshots/voice-rate-waveforms-20261211.png`。
 
 ---
 
@@ -171,14 +194,22 @@ ep0002 实测：2.5 秒处的无对白窗口，纯 `tts_post` 是 **-91 dB**（�
 ## 6. 接口
 
 ```text
-POST /api/episodes/{id}/voice/plan          逐句计划（draft/ready/missing_voice）
-POST /api/episodes/{id}/voice/synthesize    启动后台合成，202 + {job:{status,done,total}}
-GET  /api/episodes/{id}/voice/status        进度 + plan 摘要 + qc
+POST /api/episodes/{id}/voice/plan          逐句计划（draft/ready/stale/missing_voice/placeholder）
+POST /api/episodes/{id}/voice/synthesize    启动后台合成，202 + {job:{status,done,total,startedTs}}
+POST /api/episodes/{id}/voice/stop          「跑完这句就停」：下句开始前收尾，202 + {job}
+GET  /api/episodes/{id}/voice/status        进度（含 startedTs，前端据此估 ETA）+ plan 摘要 + qc
 POST /api/episodes/{id}/voice/fit           重跑时长适配（ffprobe + atempo，不花钱）
-GET  /api/episodes/{id}/voice/audio?line=v001   试听当前选中/Fit 后的 WAV
+GET  /api/episodes/{id}/voice/audio?line=v001[&take=t1][&raw=1]
+                                            试听当前选中/Fit 后的 WAV；take 指定某个 take，
+                                            raw=1 取变速前的副本；响应 no-store（重配后立刻能听到新的）
 POST /api/episodes/{id}/voice/performance   改气口/抢话/表演提示/take
 POST /api/episodes/{id}/stems               分轨（speaker/sfx/bgm），保留环境声时用
-PUT  /api/voices/{characterId}              声音卡
+PUT  /api/voices/{characterId}              声音卡（读-改-写，只覆盖界面管理的字段）
+POST /api/episodes/{id}/voice/design     提示词设计音色：生成一段参考 WAV 存成自建音色资产，写回卡
+GET  /api/voices/{characterId}/ref       试听卡上的参考音频（自建音色）
+POST /api/voice/local-engines/{name}/probe  本机试跑一次（真加载模型，202 + {job}）
+GET  /api/voice/local-engines/{name}/probe  试跑结果（errorCode / hint 写进 vault/voices/engine-health.json）
+POST /api/episodes/{id}/voice/infer     让文本模型推断缺性别/缺声线的角色（写声音卡，带来源标记）
 ```
 
 ---
@@ -187,7 +218,9 @@ PUT  /api/voices/{characterId}              声音卡
 
 | 项 | 含义 |
 |---|---|
-| `ready / lines` | 配好了几句 |
+| `ready / lines` | 有可用音频的句数（含占位音，占位音另有计数） |
+| `placeholder` | 还是 fake 正弦波的句子（整集配音会重录） |
+| `stale` | 声音卡或表演改过、音频没跟上的句子 |
 | `seconds` | 对白总时长 |
 | `silent` | 90% 静音的句子（多半是空参考或 engine 挂了） |
 | `clipped` | 接近满幅（0 dBFS）的句子 |

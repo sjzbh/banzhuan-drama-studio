@@ -64,6 +64,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def port_in_use(host: str, port: int) -> bool:
+    """端口上是否已经有东西在监听。
+
+    Windows 上 ``allow_reuse_address = True`` 会让第二个进程**静默**绑上同一个
+    端口（SO_REUSEADDR 语义和 Linux 不同），结果是两个工坊同时“在跑”，界面
+    命中的实例取决于哪一个最后绑定。所以启动前先探一次，占着就别起。
+    """
+    import socket
+
+    probe_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.6)
+            return probe.connect_ex((probe_host, port)) == 0
+    except OSError:
+        return False
+
+
 def setup_logging(config: Config) -> None:
     LOGGER.setLevel(logging.INFO)
     LOGGER.handlers.clear()
@@ -115,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
         allow_reuse_address = True
 
     try:
+        if port_in_use(args.host, args.port):
+            LOGGER.error("")
+            LOGGER.error("  端口 %s:%s 上已经有一个服务在跑（多半是另一个工坊实例）。", args.host, args.port)
+            LOGGER.error("  为了不出现「两个工坊、两套数据」，这次直接停下，不做第二个实例。")
+            LOGGER.error("  要么先关掉旧的那个，要么换一个端口：--port 8766")
+            LOGGER.error("  仓库根目录的「开一个工坊.ps1」会复用已经在跑的实例，不会重复启动。")
+            LOGGER.error("")
+            return 1
         server = Server((args.host, args.port), handler)
     except OSError as exc:
         LOGGER.error("无法监听 %s:%s — %s", args.host, args.port, exc)

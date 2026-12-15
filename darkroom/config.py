@@ -15,6 +15,42 @@ from urllib.parse import urlparse
 
 from .utils import atomic_write_json, read_json
 
+VOICE_GENDERS = ("male", "female", "neutral", "unknown")
+VOICE_AGE_BANDS = ("child", "teen", "adult", "middle", "elder", "")
+
+
+def normalize_voice_library(value: Any) -> list[dict[str, Any]]:
+    """音色库：``[{id, label, gender, ageBand, default, note}]``。
+
+    只做数据清洗，不做业务判断——「这个音色适不适合这个角色」在 voice.py 里判。
+    """
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value if isinstance(value, (list, tuple)) else []:
+        if not isinstance(item, dict):
+            continue
+        voice_id = str(item.get("id") or item.get("voice") or "").strip()
+        if not voice_id or voice_id in seen:
+            continue
+        seen.add(voice_id)
+        gender = str(item.get("gender") or "").strip().lower()
+        if gender not in VOICE_GENDERS:
+            gender = ""
+        age = str(item.get("ageBand") or item.get("age") or "").strip().lower()
+        if age not in VOICE_AGE_BANDS:
+            age = ""
+        items.append(
+            {
+                "id": voice_id[:120],
+                "label": str(item.get("label") or "").strip()[:60],
+                "gender": gender,
+                "ageBand": age,
+                "default": bool(item.get("default")),
+                "note": str(item.get("note") or "").strip()[:160],
+            }
+        )
+    return items[:80]
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "base_url": "https://ark.cn-beijing.volces.com/api/v3",
     "plan_base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
@@ -90,10 +126,26 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceEngine": "fake",
     "voicePythons": {},
     "voiceTakes": 1,
+    # 句内语速落地方式：prompt=把分段倍率写进提示词（1 次请求，模型不一定听）
+    # split=每段单独合成后按倍率 atempo 再拼接（N 次请求，时长可控）
+    "voiceSegmentMode": "prompt",
+    # 生成计划/定稿前，缺性别/缺声线的角色自动交给文本模型推断一次（不再人工查）。
+    "autoVoiceCasting": True,
+    # 台词数 >= 这个值算主要角色：独立设计音色；不够的进群演音色池复用。
+    "voiceMajorLines": 8,
+    # 群演音色池里一把音色最多给几个角色共用。
+    "voicePoolReuse": 3,
     # 常驻 worker：模型只加载一次，之后逐句走同一进程（CPU 上从 ~35s/句降到 ~15s/句）。
     # 旧 worker 不认 --serve 时会自动退回「一句一进程」。
     "voiceServer": True,
     "voiceServerTimeout": 900,
+    # 豆包音频（方舟 /contents/generations）：和出图共用 ARK Key，不占本机内存。
+    "doubaoAudioModel": "doubao-seed-audio-1-5-261128",
+    "doubaoBaseUrl": "",
+    "doubaoVoice": "",
+    # 音色库：id + 性别 + 年龄带，用于「按角色类型选音色」和性别校验。
+    # 例：{"id": "zh_male_xxx", "label": "男中低·沉稳", "gender": "male", "ageBand": "middle", "default": false}
+    "voiceLibrary": [],
 }
 
 ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS)
@@ -246,6 +298,20 @@ class Config:
             )
         except (TypeError, ValueError):
             settings["comfy_launch_timeout"] = 120
+        settings["voiceLibrary"] = normalize_voice_library(settings.get("voiceLibrary"))
+        mode = str(settings.get("voiceSegmentMode") or "prompt").strip().lower()
+        settings["voiceSegmentMode"] = "split" if mode == "split" else "prompt"
+        settings["autoVoiceCasting"] = bool(settings.get("autoVoiceCasting", True))
+        try:
+            major_lines = int(settings.get("voiceMajorLines") or 8)
+        except (TypeError, ValueError):
+            major_lines = 8
+        settings["voiceMajorLines"] = max(1, min(40, major_lines))
+        try:
+            reuse = int(settings.get("voicePoolReuse") or 3)
+        except (TypeError, ValueError):
+            reuse = 3
+        settings["voicePoolReuse"] = max(1, min(10, reuse))
         return settings
 
     def chapter_source_dir(self) -> Path:
@@ -370,6 +436,32 @@ class Config:
         data.pop("api_key", None)
         self._write_secrets(data)
 
+    def doubao_audio_api_key(self) -> tuple[str, str]:
+        """豆包音频（Seed-Audio）专用 Key；没填就回退到普通 ARK Key。"""
+        env_key = (os.environ.get("DOUBAO_AUDIO_API_KEY") or "").strip()
+        if env_key:
+            return env_key, "环境变量 DOUBAO_AUDIO_API_KEY"
+        raw = self._stored_secrets()
+        value = raw.get("doubaoAudioApiKey") or ""
+        stored = value.strip() if isinstance(value, str) else ""
+        if stored:
+            return stored, "本机设置"
+        return self.api_key()
+
+    def save_doubao_audio_key(self, key: str) -> None:
+        key = (key or "").strip()
+        if not key:
+            self.clear_doubao_audio_key()
+            return
+        data = self._stored_secrets()
+        data["doubaoAudioApiKey"] = key
+        self._write_secrets(data)
+
+    def clear_doubao_audio_key(self) -> None:
+        data = self._stored_secrets()
+        data.pop("doubaoAudioApiKey", None)
+        self._write_secrets(data)
+
     def deepseek_api_key(self) -> tuple[str, str]:
         """Return (DeepSeek key, source). Environment wins over the local secret file."""
         env_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
@@ -470,9 +562,19 @@ class Config:
             "networkProxy": settings["network_proxy"],
             "voiceRoot": settings["voiceRoot"],
             "voiceEngine": settings["voiceEngine"],
+            "voiceModelRoot": str(settings.get("voiceModelRoot") or ""),
+            "doubaoAudioModel": str(settings.get("doubaoAudioModel") or ""),
+            "doubaoBaseUrl": str(settings.get("doubaoBaseUrl") or ""),
+            "doubaoVoice": str(settings.get("doubaoVoice") or ""),
+            "hasDoubaoAudioKey": bool(self.doubao_audio_api_key()[0]),
             "voicePython": settings["voicePython"],
             "voicePythons": settings["voicePythons"],
             "voiceTakes": settings["voiceTakes"],
+            "voiceLibrary": settings.get("voiceLibrary") or [],
+            "voiceSegmentMode": settings.get("voiceSegmentMode") or "prompt",
+            "autoVoiceCasting": bool(settings.get("autoVoiceCasting", True)),
+            "voiceMajorLines": settings.get("voiceMajorLines") or 8,
+            "voicePoolReuse": settings.get("voicePoolReuse") or 3,
             "voiceServer": bool(settings.get("voiceServer", True)),
             "voiceServerTimeout": int(settings.get("voiceServerTimeout") or 900),
             "hasApiKey": bool(key),

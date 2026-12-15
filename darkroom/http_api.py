@@ -167,13 +167,18 @@ API_INDEX = {
         "GET  /api/shorts",
         "POST /api/shorts",
         "GET  /api/shorts/meta",
+        "GET  /api/shorts/music",
         "GET|PUT|DELETE /api/shorts/{id}",
         "POST /api/shorts/{id}/script",
+        "POST /api/shorts/{id}/check",
+        "GET  /api/shorts/{id}/costs",
         "POST /api/shorts/{id}/cast",
         "DELETE /api/shorts/{id}/cast/{castId}",
         "POST /api/shorts/{id}/cast/{castId}/candidates",
         "POST /api/shorts/{id}/cast/{castId}/select",
         "POST /api/shorts/{id}/shots/{shotId}/image",
+        "POST /api/shorts/{id}/shots/{shotId}/select-image",
+        "POST /api/shorts/{id}/shots/{shotId}/takes/{action}",
         "POST /api/shorts/{id}/shots/{shotId}/video",
         "POST /api/shorts/{id}/poll",
         "POST /api/shorts/{id}/compose",
@@ -601,7 +606,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         if not getattr(self, "_head_only", False):
             self.wfile.write(body)
 
-    def _send_file(self, target: Path, content_type: str) -> None:
+    def _send_file(self, target: Path, content_type: str, *, no_store: bool = False) -> None:
         try:
             data = target.read_bytes()
         except OSError:
@@ -610,7 +615,11 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "public, max-age=3600")
+        # 试听必须拿到刚重配的文件：浏览器缓存一小时的话，用户会以为没生效。
+        self.send_header(
+            "Cache-Control",
+            "no-store, max-age=0" if no_store else "public, max-age=3600",
+        )
         self._security_headers()
         self.end_headers()
         if not getattr(self, "_head_only", False):
@@ -751,6 +760,9 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if route == ["shorts", "music"] and method == "GET":
+            self._json({"items": self.app.shorts.music_options()})
+            return
         if route == ["shorts"]:
             if method == "GET":
                 self._json({"items": self.app.shorts.list()})
@@ -781,6 +793,13 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     force=parse_bool(data.get("force"), False),
                 )
                 self._json({"project": project})
+                return
+            if len(route) == 3 and route[2] == "check" and method == "POST":
+                data = self._read_json()
+                self._json(self.app.shorts.check(project_id, str(data.get("stage") or "script")))
+                return
+            if len(route) == 3 and route[2] == "costs" and method == "GET":
+                self._json(self.app.shorts.cost_summary(project_id))
                 return
             if len(route) == 3 and route[2] == "poll" and method == "POST":
                 self._json({"project": self.app.shorts.poll(project_id)})
@@ -845,10 +864,61 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             if (
                 len(route) == 5
                 and route[2] == "shots"
+                and route[4] == "review"
+                and method == "POST"
+            ):
+                self._json({"project": self.app.shorts.review_shot_image(project_id, route[3])})
+                return
+            if (
+                len(route) == 6
+                and route[2] == "shots"
+                and route[4] == "review"
+                and route[5] == "approve"
+                and method == "POST"
+            ):
+                self._json({"project": self.app.shorts.approve_shot_review(project_id, route[3])})
+                return
+            if (
+                len(route) == 5
+                and route[2] == "shots"
                 and route[4] == "image"
                 and method == "POST"
             ):
-                project = self.app.shorts.generate_shot_image(project_id, route[3])
+                data = self._read_json()
+                project = self.app.shorts.generate_shot_image(
+                    project_id, route[3], count=int(data.get("count") or 1)
+                )
+                self._json({"project": project})
+                return
+            if (
+                len(route) == 5
+                and route[2] == "shots"
+                and route[4] == "select-image"
+                and method == "POST"
+            ):
+                data = self._read_json()
+                project = self.app.shorts.select_shot_image(
+                    project_id, route[3], str(data.get("imageId") or "")
+                )
+                self._json({"project": project})
+                return
+            if (
+                len(route) == 6
+                and route[2] == "shots"
+                and route[4] == "takes"
+                and method == "POST"
+            ):
+                data = self._read_json()
+                take_id = str(data.get("takeId") or "")
+                action = route[5]
+                if action == "trash":
+                    project = self.app.shorts.trash_take(project_id, route[3], take_id)
+                elif action == "restore":
+                    project = self.app.shorts.restore_take(project_id, route[3], take_id)
+                elif action == "primary":
+                    project = self.app.shorts.set_primary_take(project_id, route[3], take_id)
+                else:
+                    raise ValueError(f"未知的 Take 操作：{action}")
                 self._json({"project": project})
                 return
             if (
@@ -1698,16 +1768,59 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             )
             self._json({"episode": episode}, status=201)
             return
+        if route and route[0] == "voice" and len(route) >= 2 and route[1] == "local-engines":
+            if len(route) == 2 and method == "GET":
+                self._json(voice_layer.local_engine_status(self.app.config))
+                return
+            if len(route) == 4 and route[3] == "install" and method == "POST":
+                self._json({"job": voice_layer.start_local_install(self.app.config, route[2])}, status=202)
+                return
+            if len(route) == 4 and route[3] == "job" and method == "GET":
+                self._json({"job": voice_layer.local_install_job(route[2])})
+                return
+            if len(route) == 4 and route[3] == "probe" and method == "POST":
+                self._json({"job": voice_layer.start_local_probe(self.app.config, route[2])}, status=202)
+                return
+            if len(route) == 4 and route[3] == "probe" and method == "GET":
+                self._json({"job": voice_layer.local_probe_job(route[2])})
+                return
         if len(route) >= 2 and route[0] == "episodes":
             episode_id = route[1]
             if len(route) == 3 and route[2] == "chapter" and method == "GET":
                 self._json({"chapter": self.app.episodes.chapter_text(episode_id)})
+                return
+            if len(route) == 3 and route[2] == "restyle-impact" and method == "GET":
+                # 只读：切换前算清楚能无缝切，还是要重做多少图/视频。
+                self._json(
+                    self.app.episodes.restyle_impact(
+                        episode_id,
+                        self._query(query, "styleKey"),
+                    )
+                )
                 return
             if len(route) == 3 and route[2] == "replan" and method == "POST":
                 data = self._read_json()
                 episode = self.app.episodes.replan(
                     episode_id,
                     title=str(data.get("title") or "") or None,
+                )
+                self._json({"episode": episode}, status=201)
+                return
+            if len(route) == 3 and route[2] == "restyle" and method == "POST":
+                # 唯一换画风入口：切设置 + 撤下旧视觉资产 + 清掉文本里的旧风格词。
+                data = self._read_json()
+                self._json(
+                    self.app.episodes.restyle_apply(
+                        episode_id,
+                        str(data.get("styleKey") or ""),
+                    )
+                )
+                return
+            if len(route) == 3 and route[2] == "replan-in-place" and method == "POST":
+                data = self._read_json()
+                episode = self.app.episodes.replan_in_place(
+                    episode_id,
+                    force=parse_bool(data.get("force")),
                 )
                 self._json({"episode": episode}, status=201)
                 return
@@ -1737,6 +1850,65 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                         only_missing=parse_bool(data.get("onlyMissing", True)),
                     )
                     self._json({"job": job}, status=202)
+                    return
+                if route[3] == "stop":
+                    self._json({"job": self.app.episodes.voice_stop(episode_id)}, status=202)
+                    return
+                if route[3] == "pacing":
+                    self._json(
+                        {
+                            "episode": self.app.episodes.voice_pacing(
+                                episode_id,
+                                scene_ids=data.get("sceneIds") if isinstance(data.get("sceneIds"), list) else None,
+                                force=parse_bool(data.get("force")),
+                            )
+                        },
+                        status=201,
+                    )
+                    return
+                if route[3] == "lock":
+                    self._json(
+                        {
+                            "episode": self.app.episodes.voice_lock(
+                                episode_id,
+                                locked=parse_bool(data.get("locked", True)),
+                                force=parse_bool(data.get("force")),
+                            )
+                        },
+                        status=201,
+                    )
+                    return
+                if route[3] == "infer":
+                    result = self.app.episodes.voice_infer(
+                        episode_id,
+                        names=data.get("names") if isinstance(data.get("names"), list) else None,
+                        force=parse_bool(data.get("force")),
+                        rebuild=parse_bool(data.get("rebuild", True)),
+                    )
+                    self._json(result, status=201)
+                    return
+                if route[3] == "cast":
+                    self._json(self.app.episodes.voice_cast_plan(episode_id), status=201)
+                    return
+                if route[3] == "preset":
+                    self._json(
+                        self.app.episodes.voice_apply_preset(
+                            episode_id,
+                            str(data.get("characterId") or ""),
+                            str(data.get("preset") or ""),
+                        ),
+                        status=201,
+                    )
+                    return
+                if route[3] == "design":
+                    self._json(
+                        self.app.episodes.voice_design(
+                            episode_id,
+                            str(data.get("characterId") or ""),
+                            sample_text=str(data.get("sampleText") or ""),
+                        ),
+                        status=201,
+                    )
                     return
                 if route[3] == "fit":
                     self._json(self.app.episodes.voice_fit(episode_id), status=201)
@@ -1770,16 +1942,31 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                     status=201,
                 )
                 return
+            if len(route) == 4 and route[2] == "voice" and route[3] == "preview" and method == "POST":
+                data = self._read_json()
+                line_id = str(data.get("lineId") or "").strip()
+                if not line_id:
+                    raise ValueError("缺少 lineId")
+                self._json(
+                    self.app.episodes.voice_preview_line(episode_id, line_id),
+                    status=201,
+                )
+                return
             if len(route) == 4 and route[2] == "voice" and method == "GET" and route[3] == "status":
                 self._json(self.app.episodes.voice_status(episode_id))
                 return
             if len(route) == 4 and route[2] == "voice" and method == "GET" and route[3] == "audio":
-                line_id = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("line") or [""])[0]
-                target = self.app.episodes.voice_audio(episode_id, str(line_id))
+                params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                line_id = (params.get("line") or [""])[0]
+                take_id = (params.get("take") or [""])[0]
+                raw = str((params.get("raw") or ["0"])[0]).strip().lower() in {"1", "true", "yes"}
+                target = self.app.episodes.voice_audio(
+                    episode_id, str(line_id), take_id=str(take_id), raw=raw
+                )
                 if not target:
                     self._serve_404()
                     return
-                self._send_file(target, content_type="audio/wav")
+                self._send_file(target, content_type="audio/wav", no_store=True)
                 return
             if len(route) == 2:
                 if method == "GET":
@@ -1954,6 +2141,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                                 episode_id,
                                 scene_ids if isinstance(scene_ids, list) else None,
                                 force=parse_bool(data.get("force")),
+                                allow_missing_frames=parse_bool(data.get("allowMissingFrames")),
                             )
                         }
                     )
@@ -2016,6 +2204,19 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 self._json({"voices": voice_layer.list_cards(self.app.config)})
                 return
+        if route == ["voice-presets"] and method == "GET":
+            self._json({"presets": voice_layer.preset_list()})
+            return
+        if len(route) == 3 and route[0] == "voices" and route[2] == "ref" and method == "GET":
+            card = voice_layer.load_card(self.app.config, route[1])
+            target = voice_layer.resolve_ref_audio(
+                self.app.config, str((card or {}).get("refAudio") or "")
+            )
+            if not target:
+                self._serve_404()
+                return
+            self._send_file(target, content_type="audio/wav", no_store=True)
+            return
         if len(route) == 2 and route[0] == "voices":
             character_id = route[1]
             if method == "GET":
@@ -2024,7 +2225,8 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 return
             if method in {"PUT", "PATCH", "POST"}:
                 data = self._read_json()
-                card = voice_layer.save_card(self.app.config, character_id, data)
+                # 读-改-写：界面只发它管理的字段，别把 home/range/notes 清空。
+                card = voice_layer.patch_card(self.app.config, character_id, data)
                 self._json({"voice": card})
                 return
 
@@ -4031,7 +4233,19 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             "voiceEngine": "voiceEngine",
             "voicePython": "voicePython",
             "voicePythons": "voicePythons",
+            "voiceModelRoot": "voiceModelRoot",
+            "voiceWorkersDir": "voiceWorkersDir",
+            "voiceServer": "voiceServer",
+            "voiceServerTimeout": "voiceServerTimeout",
+            "doubaoAudioModel": "doubaoAudioModel",
+            "doubaoBaseUrl": "doubaoBaseUrl",
+            "doubaoVoice": "doubaoVoice",
             "voiceTakes": "voiceTakes",
+            "voiceLibrary": "voiceLibrary",
+            "voiceSegmentMode": "voiceSegmentMode",
+            "autoVoiceCasting": "autoVoiceCasting",
+            "voiceMajorLines": "voiceMajorLines",
+            "voicePoolReuse": "voicePoolReuse",
         }
         for source, target in mapping.items():
             if source in data:

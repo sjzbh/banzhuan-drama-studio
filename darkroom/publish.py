@@ -502,7 +502,7 @@ class BilibiliPublisher:
             chunk_size = int(pre.get("chunk_size") or 10 * 1024 * 1024)
         except (TypeError, ValueError):
             chunk_size = 10 * 1024 * 1024
-        chunk_size = max(1024 * 1024, chunk_size)
+        chunk_size = 1024 * 1024  # 慢上行：1MB 分片，避免 10MB 单请求超时
         if not auth or not endpoint or not upos_uri or not biz_id:
             raise ProviderError("B 站预上传返回参数不完整。", status=502)
         path = upos_uri.replace("upos:/", "", 1)

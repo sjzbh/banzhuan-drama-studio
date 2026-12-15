@@ -379,6 +379,13 @@ class ArkClient:
         encoded = base64.b64encode(path.read_bytes()).decode("ascii")
         return f"data:{mime};base64,{encoded}"
 
+    def _video_data_url(self, path: Path) -> str:
+        mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
+        if not mime.startswith("video/"):
+            mime = "video/mp4"
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+
     def create_video_task(
         self,
         prompt: str,
@@ -387,6 +394,8 @@ class ArkClient:
         image_path: Path | None = None,
         last_frame_path: Path | None = None,
         reference_image_paths: list[Path] | None = None,
+        reference_video_paths: list[Path] | None = None,
+        reference_video_urls: list[str] | None = None,
         duration: int = 5,
         resolution: str = "720p",
         ratio: str = "adaptive",
@@ -422,8 +431,10 @@ class ArkClient:
         # Seedance 2.5：首帧/尾帧 与 参考图 不能在同一请求里混用
         # （first/last frame content cannot be mixed with reference media content）。
         # 首帧本身就是拿参考图生成的，身份已锁在图上；这里强制只发帧。
+        video_references = [path for path in (reference_video_paths or []) if path.exists()]
         if image_path is not None or last_frame_path is not None:
             references = []
+            video_references = []
         # Reference images describe identity/wardrobe and do not lock the opening frame.
         for path in references[:8]:
             content.append(
@@ -431,6 +442,19 @@ class ArkClient:
                     "type": "image_url",
                     "image_url": {"url": self._image_data_url(path)},
                     "role": "reference_image",
+                }
+            )
+        video_urls = [str(u).strip() for u in (reference_video_urls or []) if str(u).strip()]
+        if image_path is not None or last_frame_path is not None:
+            video_urls = []
+        for path in video_references[:10]:
+            video_urls.append(self._video_data_url(path))
+        for url in video_urls[:10]:
+            content.append(
+                {
+                    "type": "video_url",
+                    "video_url": {"url": url},
+                    "role": "reference_video",
                 }
             )
         if len(content) == 1:

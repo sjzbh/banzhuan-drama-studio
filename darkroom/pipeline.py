@@ -693,6 +693,69 @@ def _episode_visual(episode: dict[str, Any]) -> str:
     return text or style_visual(_episode_style_key(episode))
 
 
+def _strip_style_phrase(text: Any, phrase: str) -> Any:
+    """把已经烤进文本里的旧画风描述抠掉，避免切完画风还残留旧风格词。"""
+    if not isinstance(text, str) or not text or not phrase:
+        return text
+    if phrase not in text:
+        return text
+    cleaned = text.replace(phrase, "")
+    cleaned = re.sub(r"[；;]\s*[；;]+", "；", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip(" ；;，,、")
+
+
+def _beat_has_spoken_dialogue(beat: dict[str, Any]) -> bool:
+    """这一拍里有没有"有人在说话"的台词。
+
+    注意：分析模型经常把名词（十常侍、阿父）塞进 dialogue，speaker 是空的，
+    那不是台词。只有带 speaker 的才算有人说话，否则照旧按原文校验人物。
+    """
+    for line in beat.get("dialogue") or []:
+        if isinstance(line, dict) and str(line.get("speaker") or "").strip():
+            return True
+    return False
+
+
+def visual_asset_counts(episode: dict[str, Any]) -> dict[str, int]:
+    """数一遍这个项目里"带画风"的资产：参考图 / 关键帧 / 视频。
+
+    切画风能不能无缝，取决于这些数字，而不是"有没有节拍"——节拍是纯文本，
+    重排一次就换过来了，不会损失出图/出视频的钱。
+    """
+    scenes = [
+        item for item in (episode.get("scenes") or [])
+        if isinstance(item, dict) and not item.get("trashed")
+    ]
+    cast = [item for item in (episode.get("cast") or []) if isinstance(item, dict)]
+    beats = [item for item in (episode.get("beats") or []) if isinstance(item, dict)]
+    keyframes = sum(
+        1 for item in scenes
+        if item.get("keyframeImageId")
+        or item.get("firstFrameImageId")
+        or (item.get("keyframeImageIds") or [])
+    )
+    videos = sum(1 for item in scenes if item.get("videoFile") or item.get("primaryTakeId"))
+    cast_refs = sum(
+        1 for item in cast
+        if item.get("referenceImageId") or item.get("referenceThumbUrl")
+    )
+    directed = sum(
+        1 for item in beats
+        if item.get("director")
+        or str(item.get("status") or "") in {"directed", "expanded"}
+    )
+    return {
+        "beats": len(beats),
+        "directed": directed,
+        "cast": len(cast),
+        "castRefs": cast_refs,
+        "scenes": len(scenes),
+        "keyframes": keyframes,
+        "videos": videos,
+    }
+
+
 def reconcile_durations(
     values: list[Any],
     total: Any,
@@ -1254,6 +1317,7 @@ PLAN_SYSTEM_PROMPT = """你是中文短剧/漫剧的章节策划、选角和节�
    - 前史/背景/设定说明（前世、家世、世界观、报纸内容）如果是旁白/内心/说明文字，进人物卡/旁白，不占节拍；只有本章当下发生的动作/决定/信息揭示才成拍。需要闪回时，最多给 1 个短节拍/插入，不要把整段前史逐条拍。
    - 报纸/公告/面板等信息：如果只是信息展示，进道具卡/旁白；只有“看到信息→做出决定”才成拍；信息蒙太奇压缩在 1 个短节拍内。
    - 纯描写句子可以并入相邻事件节拍的 sentence 范围（作为 setting 来源），但不得因此增加节拍或时长。
+2b. 节拍的 characters 只能填**该节拍 sentenceStart–sentenceEnd 原文里点名、或明确在做动作**的角色；范围内没有角色（片头词、旁白、纯环境、群像过场）就填空数组 []。禁止为了让主角“露个脸”把主角塞进旁白/片头/环境拍——那会让导演凭空拍一个原文没有的人物镜头。
 3. 同一事件预计超过 40 秒或超过 4 个镜头时，按“目标/阻碍/转折/结果”拆子节拍，不要按“换场景/换焦点”拆。普通短事件合并，避免碎切。
 4. estimatedShots 估计这个节拍需要几个镜头（普通 1–4 个；长场景可到 8 个）；targetDuration 是该节拍的总秒数预算（5–60 秒，5 秒步进）：拆镜头时所有镜头秒数之和会按它归一（每镜 4–15 秒）。快切/蒙太奇节拍给短预算，重点叙述节拍给长预算。
 5. 对话密集、动作连续或情绪转折明显的地方可以多给镜头；过渡、环境交代少给。不要把同一个动作拆成很多重复镜头。逐字保留台词时，节拍必须按说话轮次/语义完整切开，不能把后面的台词塞进摘要里。
@@ -1425,6 +1489,7 @@ DIRECTOR_SYSTEM_PROMPT = """DIRECTOR_V1
 5. 新地点、新组织、新时代第一次出现时，第一个 coverage 必须是 establishing：先空间/尺度/痕迹，后人物；establishing 不完成主角动作。**内部视角（机位在角色所在空间里）必须让在场角色已经在画面里**（静止、背对、虚焦或只露局部都可以）；外部视角（航拍、建筑外壳、隔窗看不到内部）可以无人。
    - **环境不要单独占一个镜头**：单镜最少 4 秒，一个只交代"这里很好看"的镜头等于白扔 4 秒节奏。第一次出现的空间用**一个运镜镜头**吃掉它：起幅航拍/大远景（街区、尺度、人流、烟汽、光）→ 俯冲/下降，让前景（布棚、木柱、蒸汽、人群、屋檐）扫过镜头做**擦镜**→ 落幅到人物身上，落幅后带出这一拍的第一句台词。一次生成里完成「环境 + 转场 + 人物 + 台词」：观众第一帧看不到主角，也不为环境单付 4 秒。
    - **特写/插入不单独成镜**：眼睛、泪痣、铜章、面包裂口、硬币这类细节，优先并进相邻镜头的**末段**（推近或落幅），不要每个特写都占一个 4 秒镜头。只有「读图」——报纸头条、考试通告、状态面板——才值得单独一镜，因为观众要读完。
+5b. **人物只能来自本拍 characters**：本拍没有列出某个角色，画面里就绝对不能出现他/她——片头词、旁白、纯环境拍只拍空间、痕迹、道具或文字，不要把主角当“封面人物”塞进来。角色表里有、但本拍 characters 里没有的人，等于不在场。
 6. 同一节拍内所有 coverage 保持节拍 setting 的地点、时间、光线和服装；只有节拍本身换场景，才允许换空间。
 7. 每个镜头只承担一个新信息；每 5 秒只完成一个新动作；actionKey 必须短且全章唯一。coverage 的 duration 之和应等于节拍 targetDuration（服务端会按预算归一，重点段可给 10–15 秒，快切段给 4–6 秒）。
    **coverage 个数有硬上限 = targetDuration ÷ 4**（视频模型单镜最少 4 秒）：20 秒的节拍最多 5 个 coverage，10 秒最多 2 个，5 秒只能 1 个。超了不是"更多镜头"，而是把这一拍撑长、把台词挤成速读——必须把相邻的小动作并成一个连续动作链，而不是加 coverage。
@@ -1486,6 +1551,37 @@ PACING_SYSTEM_PROMPT = """PACING_V1
 {"lines": [{"scene": "s2", "index": 0, "style": "quarrel", "segments": [{"text": "两个？", "rate": 1.0}, {"text": "价格一模一样……", "rate": 1.25}]}]}
 index 是该镜 dialogue 数组里的序号。
 style 从这些里选一个：quarrel（吵架顶嘴）/ daily（日常）/ sweet（撒娇软下来）/ plead（恳求着急）/ tired（疲惫认命）/ proud（得意）/ cold（冷淡疏离）/ threat（威胁警告）。按这一句在这一场里真正要干的事选，不要按台词字面选。
+"""
+
+VOICE_CASTING_SYSTEM_PROMPT = """VOICE_CASTING_V2
+你是漫剧/影视的选角导演，负责把「声音卡」补全。
+
+给你的每个角色包含：作品题材/基调、名字、出场台词、人物表里已有的信息（people/tags/一句话/背景/性格）、
+这张卡现在**还空着哪些字段**（missing），以及已经填好的字段（current）。
+只根据给到的原文与世界观推断；推断不出的字段就留空字符串，不要编造身份、经历、口头禅或音色 ID。
+
+要补的字段：
+- gender：male / female / neutral（必须三选一；实在拿不准才 neutral，并把 confidence 写 low）
+- ageBand：child / teen / adult / middle / elder
+- archetype：一句话类型标签（道门长者 / 汉军统帅 / 市井小贩 / 旁白 …）
+- pitch：音高（低 / 中低 / 中 / 中高 / 高）
+- texture：质感（清癯略沙 / 沉实略厚 / 清亮 / 气声 …）
+- energy：能量（气定神闲 / 收着说 / 沉稳果决 / 外放 …）
+- accent：口音（普通话 / 文白夹杂 / 官腔 …）
+- voiceHint：一句给配音导演的提示（语速、重音、尾音）
+- defaultEmotion：这个角色说话时的底色（不骄不躁 / 压抑的坚决 / 带告诫感 …）
+- confidence：high / medium / low
+- reason：一句话依据（从名字、台词用词、称谓、题材里读出来的）
+
+推断原则：
+1. **身份影响的是气质与语速，不是音高**。仙人 / 道长不必"高音"或"飘"；要推的是「不骄不躁、老成、气定神闲」这类能量、语速与尾音。
+2. 世界观和题材决定语域：古装 / 三国偏文言、庄重；市井角色偏口语、松。
+3. 不要因为台词温柔就判成女性；不要给旁白编造人格；不要编造原文没有的口头禅。
+4. 拿不准的字段留空；不要用"好听""高级"这类无效词。
+5. 已经填好的字段（current）不要改。
+
+只输出 JSON：
+{"characters": [{"key": "…", "gender": "male", "ageBand": "elder", "archetype": "道门长者", "pitch": "低", "texture": "清癯略沙", "energy": "气定神闲", "accent": "文白夹杂", "voiceHint": "语速慢，重音落在关键句，句尾收住", "defaultEmotion": "不骄不躁，带告诫感", "confidence": "high", "reason": "名号与授经情节，文言措辞"}]}
 """
 
 PROP_LOCK_SYSTEM_PROMPT = """PROP_LOCK_V1
@@ -2814,10 +2910,19 @@ class EpisodeService:
             if refs else ""
         )
         if scene_ref and refs:
-            refs_note = (
-                f"第 1 张是**场景参考图**：只锁定空间结构、家具位置、陈设和光线方向，不要复制其中的人物、文字或水印；"
-                f"其余 {len(refs) - 1} 张是**角色参考图**：只锁定脸型、发型、发色、体型和固定服装。"
-            )
+            blockout = str(scene.get("blockoutImageId") or "").strip()
+            if blockout and blockout in refs:
+                refs_note = (
+                    f"第 1 张是**场景参考图**：只锁定空间结构、家具位置、陈设和光线方向，不要复制其中的人物、文字或水印；"
+                    f"第 2 张是**本镜空间构图白模**：只锁定机位、景别、物件在画面里的左右/前后关系和大小比例，"
+                    f"不要照搬它的方块造型和配色；"
+                    f"其余 {max(0, len(refs) - 2)} 张是**角色参考图**：只锁定脸型、发型、发色、体型和固定服装。"
+                )
+            else:
+                refs_note = (
+                    f"第 1 张是**场景参考图**：只锁定空间结构、家具位置、陈设和光线方向，不要复制其中的人物、文字或水印；"
+                    f"其余 {len(refs) - 1} 张是**角色参考图**：只锁定脸型、发型、发色、体型和固定服装。"
+                )
         if anchor_note and refs and not scene_ref:
             refs_note = (
                 "参考图就是本镜首帧：只锁定人物、服装、光线方向、背景陈设与机位，"
@@ -3809,14 +3914,19 @@ class EpisodeService:
     ) -> dict[str, Any]:
         """生成关键帧候选。role=first 出首帧（起幅），role=last 出尾帧（落幅）。
 
-        两者提示词不同：首帧按 entryState + 起幅景别，尾帧按 exitState + 落幅景别。
-        首帧是大远景/航拍时不会强行把角色放大成特写；尾帧按落幅给近景细节。
+        首帧按 entryState + 起幅景别，尾帧按 exitState + 落幅景别。``use_prev_last``
+        只对首帧有效：把上一镜尾帧当参考图送进去续画；要完全不花钱地首尾相连，
+        用 ``link_prev_last_frame()``。
 
-        ``use_prev_last=True``（只对首帧有效）：把上一镜的尾帧当参考图一起送进去，
-        让这一镜的首帧顺着上一镜的位置/构图/光位继续，适合长镜头分段后的接点。
-        想**完全不花钱**地首尾相连，用 ``link_prev_last_frame()`` 直接沿用那张图。
+        实现上是三段：锁内规划 → 锁外出图 → 锁内落盘。
+        出图要几十秒到几分钟，**绝不能拿着 self.lock 调接口**：否则别人删候选、
+        改镜头、切画风全被堵住，界面上就是"点了没反应"。
         """
         role = "last" if str(role or "").strip().lower() == "last" else "first"
+        plans: list[dict[str, Any]] = []
+        deferred_warnings: list[tuple[str, str]] = []
+
+        # ── 1. 规划：锁内只读，把每镜要发的 prompt / 参考图先算好 ──────────
         with self.lock:
             episode = self._load(episode_id)
             self._ensure_asset_ids(episode)
@@ -3844,7 +3954,6 @@ class EpisodeService:
                 for member in (episode.get("cast") or [])
                 if isinstance(member, dict)
             }
-            generated = 0
             ordered_scenes = sorted(
                 [scene for scene in (episode.get("scenes") or [])
                  if isinstance(scene, dict) and not scene.get("trashed")],
@@ -3865,7 +3974,12 @@ class EpisodeService:
                 if scene_image and scene_image not in refs:
                     refs = [scene_image] + refs
                     scene_ref = True
+                # 逐镜空间白模（构图参考）：位置在场景卡之后、人物参考之前。
+                blockout = str(scene.get("blockoutImageId") or "").strip()
+                if blockout and blockout not in refs:
+                    refs.insert(1 if scene_ref else 0, blockout)
                 prev_note = ""
+                chain_patch: dict[str, Any] = {}
                 if role == "first" and use_prev_last:
                     position = next(
                         (index for index, item in enumerate(ordered_scenes)
@@ -3881,16 +3995,17 @@ class EpisodeService:
                             "延续它的构图轴线、人物位置、朝向和光线方向，只把动作推进半步；"
                             "不要重新构图，也不要把它当成另一场戏的人。"
                         )
-                        scene["firstFrameSource"] = "generated_from_prev"
-                        scene["firstFrameFromSceneId"] = str(previous.get("id") or "")
-                        scene["chainFromExitState"] = str(previous.get("exitState") or "")
-                        scene["chainFromCamera"] = str(previous.get("camera") or "")
+                        chain_patch = {
+                            "firstFrameSource": "generated_from_prev",
+                            "firstFrameFromSceneId": str(previous.get("id") or ""),
+                            "chainFromExitState": str(previous.get("exitState") or ""),
+                            "chainFromCamera": str(previous.get("camera") or ""),
+                        }
                 anchor_note = ""
                 if role == "last":
                     first_id = str(scene.get("firstFrameImageId") or "").strip()
                     if first_id:
-                        # 尾帧必须以首帧为底图：两张各自文生图，脸、光、背景都会不一样，
-                        # 视频只能在中途硬变——这就是"中途变形"的来源。
+                        # 尾帧必须以首帧为底图：各自文生图，脸、光、背景都会不一样。
                         refs = [first_id]
                         scene_ref = False
                         anchor_note = (
@@ -3899,11 +4014,12 @@ class EpisodeService:
                             "不要重新构图、不要换角度、不要换光、不要换服装。"
                         )
                     else:
-                        _warn_once(
-                            episode,
-                            f"{scene.get('id')}：还没有首帧就出尾帧",
-                            f"{scene.get('id')}「{scene.get('title') or ''}」还没有首帧就出尾帧："
-                            "两张图各画各的，视频中途一定会变形。建议先锁首帧，再用它派生尾帧。",
+                        deferred_warnings.append(
+                            (
+                                f"{scene.get('id')}：还没有首帧就出尾帧",
+                                f"{scene.get('id')}「{scene.get('title') or ''}」还没有首帧就出尾帧："
+                                "两张图各画各的，视频中途一定会变形。建议先锁首帧，再用它派生尾帧。",
+                            )
                         )
                 refs = refs[:4]
                 prompt = self._keyframe_prompt(
@@ -3915,42 +4031,82 @@ class EpisodeService:
                     prev_frame_note=prev_note,
                     anchor_note=anchor_note,
                 )
-                candidate_key = "lastFrameCandidates" if role == "last" else "keyframeCandidates"
-                candidates = list(scene.get(candidate_key) or [])
-                for index in range(count):
-                    result = ImageGenerationService(self.library, self.config).generate(
-                        prompt=prompt,
-                        prompt_id=None,
-                        model=model,
-                        size=size,
-                        watermark=False,
-                        character_id=None,
-                        reference_image_ids=refs,
-                        title_suffix=f"{'尾帧' if role == 'last' else '关键帧'}·{str(scene.get('title') or '镜头')[:24]}-{index + 1}",
-                        extra_tags=["关键帧", "尾帧" if role == "last" else "首帧",
-                                    str(episode.get("id") or ""), str(scene.get("id") or "")],
-                        style_key=style_key,
+                plans.append(
+                    {
+                        "sceneId": str(scene.get("id") or ""),
+                        "title": str(scene.get("title") or "镜头")[:24],
+                        "prompt": prompt,
+                        "refs": refs,
+                        "chain": chain_patch,
+                    }
+                )
+
+        # ── 2. 出图：锁外，慢；期间别的接口可以照常删候选 / 改镜头 ──────────
+        batches: list[dict[str, Any]] = []
+        for plan in plans:
+            entries: list[dict[str, Any]] = []
+            for index in range(count):
+                result = ImageGenerationService(self.library, self.config).generate(
+                    prompt=plan["prompt"],
+                    prompt_id=None,
+                    model=model,
+                    size=size,
+                    watermark=False,
+                    character_id=None,
+                    reference_image_ids=plan["refs"],
+                    title_suffix=(
+                        f"{'尾帧' if role == 'last' else '关键帧'}·{plan['title']}-{index + 1}"
+                    ),
+                    extra_tags=[
+                        "关键帧",
+                        "尾帧" if role == "last" else "首帧",
+                        str(episode_id),
+                        plan["sceneId"],
+                    ],
+                    style_key=style_key,
+                )
+                for image in result.get("images") or []:
+                    image_id = str(image.get("id") or "")
+                    if not image_id:
+                        continue
+                    image_data = self.library.get_image(image_id)
+                    path = self.config.images_dir / image_data.file if image_data else None
+                    score, note = self._keyframe_color_score(path, palette) if path else (0.0, "评分不可用")
+                    entries.append(
+                        {
+                            "imageId": image_id,
+                            "imageUrl": image.get("imageUrl"),
+                            "thumbUrl": image.get("thumbUrl"),
+                            "score": score,
+                            "scoreNote": note,
+                            "created": now_iso(),
+                        }
                     )
-                    for image in result.get("images") or []:
-                        image_id = str(image.get("id") or "")
-                        image_data = self.library.get_image(image_id)
-                        path = self.config.images_dir / image_data.file if image_data else None
-                        score, note = self._keyframe_color_score(path, palette) if path else (0.0, "评分不可用")
-                        candidates.append(
-                            {
-                                "imageId": image_id,
-                                "imageUrl": image.get("imageUrl"),
-                                "thumbUrl": image.get("thumbUrl"),
-                                "score": score,
-                                "scoreNote": note,
-                                "created": now_iso(),
-                            }
-                        )
-                        generated += 1
+            batches.append({**plan, "entries": entries})
+
+        # ── 3. 落盘：锁内，快；重读后再"追加"，不覆盖生成期间的删除 ──────────
+        with self.lock:
+            episode = self._load(episode_id)
+            candidate_key = "lastFrameCandidates" if role == "last" else "keyframeCandidates"
+            generated = 0
+            for batch in batches:
+                scene = next(
+                    (
+                        item for item in (episode.get("scenes") or [])
+                        if isinstance(item, dict) and str(item.get("id")) == batch["sceneId"]
+                    ),
+                    None,
+                )
+                if not scene or scene.get("trashed"):
+                    continue
+                if batch["chain"]:
+                    scene.update(batch["chain"])
+                candidates = list(scene.get(candidate_key) or [])
+                candidates.extend(batch["entries"])
                 scene[candidate_key] = candidates[-16:]
                 image_ids = [item.get("imageId") for item in scene[candidate_key] if item.get("imageId")]
+                generated += len(batch["entries"])
                 if role == "last":
-                    # 尾帧单独存：不覆盖首帧候选，也不改首帧那边选的图
                     first_id = str(scene.get("firstFrameImageId") or "").strip()
                     first_image = self.library.get_image(first_id) if first_id else None
                     first_path = (
@@ -3958,7 +4114,7 @@ class EpisodeService:
                         if first_image else None
                     )
                     if first_path and first_path.exists():
-                        for entry in scene[candidate_key][-count:]:
+                        for entry in batch["entries"]:
                             candidate_image = self.library.get_image(str(entry.get("imageId") or ""))
                             candidate_path = (
                                 self.config.images_dir / getattr(candidate_image, "file", "")
@@ -3968,7 +4124,7 @@ class EpisodeService:
                                 continue
                             try:
                                 result = frame_check.compare(first_path, candidate_path)
-                            except Exception as exc:
+                            except Exception as exc:  # noqa: BLE001
                                 LOGGER.warning("首尾帧比对失败：%s", exc)
                                 continue
                             entry["similarity"] = result["score"]
@@ -3982,13 +4138,15 @@ class EpisodeService:
                                     "这种组合送进视频，中段只能靠变形过渡。建议改用首帧派生、或把这一镜拆开。",
                                 )
                     scene["lastFrameImageIds"] = image_ids
-                    scene["lastFramePrompt"] = prompt
+                    scene["lastFramePrompt"] = batch["prompt"]
                     scene["lastFrameStatus"] = "candidates" if image_ids else "none"
                 else:
                     scene["keyframeImageIds"] = image_ids
-                    scene["keyframePrompt"] = prompt
+                    scene["keyframePrompt"] = batch["prompt"]
                     scene["keyframeStatus"] = "candidates" if image_ids else "none"
                 scene["keyframeError"] = ""
+            for key, message in deferred_warnings:
+                _warn_once(episode, key, message)
             if generated:
                 self.costs.record(
                     "image",
@@ -4000,7 +4158,7 @@ class EpisodeService:
                 )
             episode["updated"] = now_iso()
             self._save(episode)
-            scene_id_list = [str(s.get("id")) for s in scenes]
+            scene_id_list = [str(item["sceneId"]) for item in batches]
             auto_picked = (
                 self._auto_pick_frames(episode_id, scene_id_list, palette)
                 if role == "first" else []
@@ -4025,7 +4183,6 @@ class EpisodeService:
                 "role": role,
                 "alerts": alerts[-1:],
             }
-
     def _auto_pick_last_frames(
         self,
         episode_id: str,
@@ -4233,6 +4390,10 @@ class EpisodeService:
         if scene_image and scene_image not in refs:
             refs = [scene_image] + refs
             scene_ref = True
+        # 逐镜空间白模（构图参考）：位置在场景卡之后、人物参考之前。
+        blockout = str(scene.get("blockoutImageId") or "").strip()
+        if blockout and blockout not in refs:
+            refs.insert(1 if scene_ref else 0, blockout)
         return refs[:4], scene_ref
 
     @staticmethod
@@ -5148,6 +5309,25 @@ class EpisodeService:
                 if image:
                     keyframe["imageUrl"] = f"/media/images/{quote(image.file)}"
                     keyframe["thumbUrl"] = f"/media/thumbs/{quote(image.thumb)}"
+            # 画风切过之后，旧关键帧要能在镜头卡上单独标出来（不然只有一条顶部横幅）。
+            stale = False
+            probes = [
+                str(scene.get("keyframeImageId") or ""),
+                str(scene.get("firstFrameImageId") or ""),
+            ] + [str(value) for value in (scene.get("keyframeImageIds") or [])]
+            for probe in probes:
+                if not probe:
+                    continue
+                probe_image = self.library.images.get(probe)
+                if not probe_image:
+                    continue
+                probe_style = (
+                    normalize_style_key(probe_image.style_key) if probe_image.style_key else current_style
+                )
+                if probe_style != current_style or probe_image.style_revision < style_revision(current_style):
+                    stale = True
+                break
+            scene["styleStale"] = stale
             # 镜头卡上直接显示几何问题，不用等到点生成才看见。
             if not scene.get("trashed"):
                 issues = validate_scene_staging(scene, data)
@@ -5184,11 +5364,18 @@ class EpisodeService:
                         if str(value).strip()
                     ]
             image = None
+            image_id = ""
             for candidate in reversed(candidates):
-                image = self.library.images.get(candidate)
-                if image:
-                    image_id = candidate
-                    break
+                probe = self.library.images.get(candidate)
+                if not probe:
+                    continue
+                probe_style = normalize_style_key(probe.style_key) if probe.style_key else ""
+                if probe_style and probe_style != current_style:
+                    # 画风切过之后，别再把旧画风的空镜自动绑回场景卡。
+                    continue
+                image = probe
+                image_id = candidate
+                break
             if image:
                 location["imageId"] = image_id
                 location["imageUrl"] = f"/media/images/{quote(image.file)}"
@@ -5476,6 +5663,79 @@ class EpisodeService:
                 self._save(episode)
                 result = self._public(episode)
         return result
+
+    def replan_in_place(self, episode_id: str, *, force: bool = False) -> dict[str, Any]:
+        """按当前画风原地重排节拍：项目 id 不变，旧的镜头进回收站。
+
+        和 replan() 的区别是"不搬家"——文本层重排不需要新建项目，
+        对只有节拍/没有出图的项目来说，切换画风就应该是这一条路径。
+        """
+        old = self._load(episode_id)
+        chapter = self.chapter_text(episode_id)
+        if len(chapter) < 80:
+            raise ValueError("这个项目没有可用的已保存章节原文")
+        live_scenes = [
+            item for item in (old.get("scenes") or [])
+            if isinstance(item, dict) and not item.get("trashed")
+        ]
+        if live_scenes and not force:
+            raise ValueError(
+                f"这一集还有 {len(live_scenes)} 个镜头，原地重排会让它们失效；确认要重排请带 force"
+            )
+        settings = old.get("settings") if isinstance(old.get("settings"), dict) else {}
+        backup = self.config.episodes_dir / (
+            f"{episode_id}.before-inplace-{time.strftime('%Y%m%d-%H%M%S')}.bak"
+        )
+        try:
+            shutil.copy2(self._path(episode_id), backup)
+        except OSError:
+            LOGGER.warning("无法备份原地重排前的项目：%s", episode_id)
+        result = self.analyze(
+            title=str(old.get("title") or "未命名章节")[:80],
+            chapter=chapter,
+            novel_title=str(old.get("novelTitle") or ""),
+            target_seconds=int(old.get("targetSeconds") or settings.get("targetSeconds") or 120),
+            duration=int(settings.get("duration") or 5),
+            ratio=str(old.get("ratio") or settings.get("ratio") or "16:9"),
+            style=str(settings.get("style") or ""),
+            style_key=str(settings.get("styleKey") or ""),
+            generate_audio=bool(old.get("audio") or settings.get("generateAudio")),
+            gag_enabled=bool(settings.get("gagEnabled")),
+            tone_key=str(settings.get("toneKey") or ""),
+            tone=old.get("tone") if isinstance(old.get("tone"), dict) else None,
+            season_context=old.get("seasonContext") if isinstance(old.get("seasonContext"), dict) else None,
+            notes=str(old.get("adaptationNotes") or ""),
+        )
+        temp_id = str(result.get("id") or "")
+        if not temp_id:
+            raise ValueError("重排没有返回可用项目")
+        fresh = self._load(temp_id)
+        with self.lock:
+            episode = self._load(episode_id)
+            for key in (
+                "summary", "sentences", "beats", "cast", "locations", "props",
+                "worldCulture", "tone", "adaptationNotes",
+            ):
+                if key in fresh:
+                    episode[key] = fresh[key]
+            episode["status"] = "plan"
+            episode["replannedAt"] = now_iso()
+            episode.pop("styleStaleSince", None)
+            episode.pop("styleStaleFrom", None)
+            for item in episode.get("scenes") or []:
+                if isinstance(item, dict) and not item.get("trashed"):
+                    item["trashed"] = True
+                    item["primaryTakeId"] = None
+                    item["videoFile"] = None
+            self._save(episode)
+            public = self._public(episode)
+        # 临时项目只是 analyze 的载体，搬完就删，别在列表里留两份。
+        for path in (self._path(temp_id), self.config.chapters_dir / f"{temp_id}.md"):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        return public
 
     # ------------------------------------------------------------------
     # 1b. one planned project -> several episodes (split by beat)
@@ -6606,7 +6866,26 @@ class EpisodeService:
                 return self._public(episode)
             settings = self.config.load_settings()
             client, text_model, provider = self._text_llm(settings)
-            cast = [_cast_brief(member) for member in episode.get("cast", [])]
+            # 本拍没角色的（片头词/旁白/纯环境）不要把人硬塞进来：
+            # 先按原文把明显不在场的名字剔掉，再只把本拍角色喂给导演。
+            beat_names = [str(n).strip() for n in (beat.get("characters") or []) if str(n).strip()]
+            source_text = str(beat.get("sourceText") or "")
+            if beat_names and source_text and not _beat_has_spoken_dialogue(beat):
+                kept = [name for name in beat_names if name in source_text]
+                if kept != beat_names:
+                    beat_names = kept
+                    beat["characters"] = kept
+            if not beat_names:
+                cast = []
+            else:
+                cast = [
+                    _cast_brief(member)
+                    for member in episode.get("cast", [])
+                    if str(member.get("name") or "") in beat_names
+                ]
+                if not cast:
+                    # 名字对不上（形态名/别名），退回全量，别让导演无卡可用。
+                    cast = [_cast_brief(member) for member in episode.get("cast", [])]
             context = self._beat_context(episode, beat_index)
             is_first = bool(context["is_first"])
             brief = _beat_brief(beat)
@@ -6629,11 +6908,17 @@ class EpisodeService:
                 if director_plan_line
                 else f"统一视觉：{_episode_visual(episode)}\n"
             )
+            empty_cast_line = (
+                "本拍没有出场角色：只允许空镜/环境/道具/字幕旁白，画面里不要出现任何人物。\n"
+                if not cast
+                else ""
+            )
             instruction = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
                 f"目标成片：{episode.get('targetSeconds') or 120} 秒\n"
                 f"{visual_line}"
                 f"角色：{json.dumps(cast, ensure_ascii=False)}\n"
+                f"{empty_cast_line}"
                 f"节拍上下文：{json.dumps(neighbors, ensure_ascii=False)}\n"
                 f"当前节拍：{json.dumps(brief, ensure_ascii=False)}\n"
                 f"{shot_budget_line(*_prompt_budget(beat))}\n"
@@ -6664,6 +6949,15 @@ class EpisodeService:
             if not beat:
                 raise ValueError("节拍不存在")
             director = self._normalize_director(raw, beat, is_first)
+            # 重读后的节拍再修一次人物表：模型把不在原文里的角色塞进来的，落盘时剔掉。
+            beat_names_after = [
+                str(name).strip() for name in (beat.get("characters") or []) if str(name).strip()
+            ]
+            source_after = str(beat.get("sourceText") or "")
+            if beat_names_after and source_after and not _beat_has_spoken_dialogue(beat):
+                kept_after = [name for name in beat_names_after if name in source_after]
+                if kept_after != beat_names_after:
+                    beat["characters"] = kept_after
             if action_plan:
                 beat["actionPlan"] = action_plan
                 director["actionPattern"] = action_plan["id"]
@@ -7135,6 +7429,25 @@ class EpisodeService:
             for position, scene in enumerate(scenes, start=1):
                 scene["index"] = position
             episode["scenes"] = scenes
+            # force 重拆：这一拍的旧镜头要从流水线撤下（进回收站），否则新旧同时挂在
+            # 页面上，看起来就像"重拆没生效"，而且越拆越多。
+            old_ids = {
+                str(value) for value in (beat.get("sceneIds") or [])
+            } - set(created_ids)
+            if old_ids:
+                for old_scene in scenes:
+                    if isinstance(old_scene, dict) and str(old_scene.get("id")) in old_ids:
+                        old_scene["trashed"] = True
+                        old_scene["primaryTakeId"] = None
+                        old_scene["videoFile"] = None
+                for take in episode.get("takes") or []:
+                    if not isinstance(take, dict):
+                        continue
+                    if str(take.get("sceneId") or "") in old_ids:
+                        if str(take.get("status") or "") == "active":
+                            take["status"] = "trash"
+                            take["trashedFromSceneId"] = take.get("sceneId")
+                            take["sceneId"] = None
             beat["status"] = "expanded"
             beat["sceneIds"] = created_ids
             beat["error"] = ""
@@ -8375,7 +8688,13 @@ class EpisodeService:
         with self.lock:
             return self.validate_scenes(self._load(episode_id), scene_ids)
 
-    def generate_scenes(self, episode_id: str, scene_ids: list[str] | None = None, force: bool = False) -> dict[str, Any]:
+    def generate_scenes(
+        self,
+        episode_id: str,
+        scene_ids: list[str] | None = None,
+        force: bool = False,
+        allow_missing_frames: bool = False,
+    ) -> dict[str, Any]:
         """给分镜建 Seedance 任务。
 
         建任务的 HTTP 调用要几秒到几十秒，**不能占着 self.lock**：占着的话，
@@ -8401,6 +8720,36 @@ class EpisodeService:
             cast_by_name = {member["name"]: member for member in episode.get("cast", [])}
             selected = set(scene_ids or [])
             scenes = [scene for scene in episode.get("scenes", []) if not scene.get("trashed")]
+            # 主线硬闸：视频要靠首帧图驱动。没有首帧的镜头直接拦住，并点名是哪几镜。
+            if not allow_missing_frames:
+                pending: list[dict[str, Any]] = []
+                for scene in scenes:
+                    if selected and scene["id"] not in selected:
+                        continue
+                    if not scene.get("selected", True) and not selected:
+                        continue
+                    if scene.get("chainId"):
+                        continue
+                    if scene.get("status") in {"queued", "running"}:
+                        continue
+                    if scene.get("status") == "succeeded" and not force:
+                        continue
+                    has_frame = bool(
+                        str(scene.get("firstFrameImageId") or "").strip()
+                        or str(scene.get("keyframeImageId") or "").strip()
+                    )
+                    if not has_frame:
+                        pending.append(scene)
+                if pending:
+                    labels = "、".join(
+                        f"S.{int(float(item.get('index') or 0)):02d}「{item.get('title') or '未命名'}」"
+                        for item in pending[:6]
+                    )
+                    more = f" 等 {len(pending)} 个镜头" if len(pending) > 6 else ""
+                    raise ValueError(
+                        f"生成前检查未通过：{labels}{more}还没有锁首帧。"
+                        "先到「05 分镜」给这些镜头锁一张关键帧（或关掉「视频」卡的直出），再回来生成视频。"
+                    )
             for scene in scenes:
                 if selected and scene["id"] not in selected:
                     continue
@@ -9345,11 +9694,21 @@ class EpisodeService:
         return has_audio, duration
 
     def voice_plan(self, episode_id: str) -> dict[str, Any]:
+        # 内化：缺性别/缺声线的角色先让模型补一次，再建计划（失败也不挡计划）。
+        auto = self._auto_casting(episode_id, self.config.load_settings())
         with self.lock:
             episode = self._load(episode_id)
             episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            # 计划一变，旧的 QC 就是错的（面板会显示「就绪 1/1」但其实有 25 句）。
+            voice_layer.qc(episode, self.config)
+            episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
             self._save(episode)
-            return self._public(episode)
+            payload = self._public(episode)
+        if auto["inferred"]:
+            payload["autoInferred"] = auto["inferred"]
+        if auto["error"]:
+            payload.setdefault("warnings", []).append(f"自动推断声线失败：{auto['error']}")
+        return payload
 
     def voice_performance(self, episode_id: str, lines: list[dict[str, Any]]) -> dict[str, Any]:
         """Update acting notes on existing voice-plan lines and mirror them to scenes."""
@@ -9385,6 +9744,27 @@ class EpisodeService:
                 line["pauseBefore"] = normalized["pauseBefore"]
                 line["pauseAfter"] = normalized["pauseAfter"]
                 line["overlap"] = normalized["overlap"]
+                # 句内语速分段：只接受能拼回原句的方案（speech.normalize_segments 把关）
+                if "segments" in patch:
+                    raw_segments = patch.get("segments")
+                    segments = speech_layer.normalize_segments(str(line.get("text") or ""), raw_segments)
+                    line["segments"] = segments
+                    direction = str(normalized.get("direction") or "")
+                    line["estimate"] = {
+                        "seconds": round(
+                            sum(
+                                row["seconds"]
+                                for row in speech_layer.segment_durations(
+                                    str(line.get("text") or ""), direction, segments
+                                )
+                            ),
+                            2,
+                        ),
+                        "cps": round(speech_layer.cps_for(direction), 2),
+                        "segments": speech_layer.segment_durations(
+                            str(line.get("text") or ""), direction, segments
+                        ),
+                    }
                 selected_id = str(patch.get("selectedTakeId") or "")
                 if selected_id:
                     selected = next(
@@ -9404,11 +9784,667 @@ class EpisodeService:
                     line_index = int(raw_index) if raw_index is not None else -1
                     if 0 <= line_index < len(scene["dialogue"]) and isinstance(scene["dialogue"][line_index], dict):
                         scene["dialogue"][line_index]["performance"] = normalized
+                        if "segments" in patch:
+                            scene["dialogue"][line_index]["segments"] = line.get("segments") or []
+                            scene["dialogue"][line_index]["pacingSource"] = "manual"
             plan["lines"] = plan_lines
             plan["updated"] = now_iso()
+            # 改了表演/分段就不再算定稿：合成前要重新确认。
+            plan["locked"] = False
+            plan["lockedAt"] = ""
             episode["voicePlan"] = plan
+            plan["checks"] = voice_layer.plan_checks(episode)
             self._save(episode)
             return self._public(episode)
+
+    def voice_pacing(
+        self,
+        episode_id: str,
+        *,
+        scene_ids: list[str] | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """让文本模型给台词分句 + 配速，然后重建计划。
+
+        写的是 ``scene.dialogue[].segments``（和 Seedance 原生配音那条路共用），
+        重建计划后每句就带上分段倍率与预计时长。
+        """
+        # 内化：先补缺性别/缺声线的角色，再排语速（推断失败不挡排语速）。
+        auto = self._auto_casting(episode_id, self.config.load_settings())
+        result = self.plan_line_pacing(episode_id, scene_ids=scene_ids, force=force)
+        with self.lock:
+            episode = self._load(episode_id)
+            episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            voice_layer.qc(episode, self.config)
+            episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
+            self._save(episode)
+            payload = self._public(episode)
+        if auto["inferred"]:
+            payload["autoInferred"] = auto["inferred"]
+        if auto["error"]:
+            payload.setdefault("warnings", []).append(f"自动推断声线失败：{auto['error']}")
+        warnings = result.get("warnings") if isinstance(result, dict) else None
+        if warnings:
+            payload.setdefault("warnings", []).extend(warnings)
+        return payload
+
+    def voice_lock(self, episode_id: str, locked: bool = True, *, force: bool = False) -> dict[str, Any]:
+        """定稿闸门：定稿之后才允许整集配音。
+
+        硬拦项（缺声音/性别不符）没解决时拒绝定稿；``force=True`` 可以强行定稿。
+        定稿前会先跑一次自动推断（缺性别的角色），人不用再手动去查。
+        """
+        auto = {"inferred": [], "error": ""}
+        if locked:
+            auto = self._auto_casting(episode_id, self.config.load_settings())
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            if locked and (not plan.get("lines") or auto["inferred"]):
+                episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                voice_layer.qc(episode, self.config)
+                plan = episode["voicePlan"]
+            checks = voice_layer.plan_checks(episode)
+            if locked and checks["blockers"] and not force:
+                raise ValueError("还有没解决的声音问题：" + "；".join(checks["blockers"][:3]))
+            plan["locked"] = bool(locked)
+            plan["lockedAt"] = now_iso() if locked else ""
+            plan["checks"] = checks
+            episode["voicePlan"] = plan
+            self._save(episode)
+            payload = self._public(episode)
+        if auto["inferred"]:
+            payload["autoInferred"] = auto["inferred"]
+        if auto["error"]:
+            payload.setdefault("warnings", []).append(f"自动推断声线失败：{auto['error']}")
+        return payload
+
+    def voice_infer(
+        self,
+        episode_id: str,
+        *,
+        names: list[str] | None = None,
+        force: bool = False,
+        rebuild: bool = True,
+    ) -> dict[str, Any]:
+        """把声音卡里**还空着的字段**交给文本模型推断（性别/年龄/类型/声线/默认情绪）。
+
+        只补空字段，不覆盖人工填过的内容；只写声音卡，不动 cast。
+        推断不出的字段留空——音色 ID、参考音频、口头禅不会被编造。
+        角色多的时候按 6 个一批调用，避免一次输出被截断。
+        """
+        settings = self.config.load_settings()
+        wanted = {str(item).strip() for item in (names or []) if str(item).strip()}
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            lines = [line for line in plan.get("lines") or [] if isinstance(line, dict)]
+            if not lines:
+                episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                lines = [line for line in episode["voicePlan"].get("lines") or [] if isinstance(line, dict)]
+            targets: dict[str, dict[str, Any]] = {}
+            for line in lines:
+                speaker = str(line.get("speaker") or "").strip()
+                if not speaker:
+                    continue
+                character_id = str(line.get("characterId") or speaker)
+                if wanted and speaker not in wanted and character_id not in wanted:
+                    continue
+                member = voice_layer._character_for_speaker(episode, speaker)
+                existing = voice_layer.load_card(self.config, character_id, speaker)
+                card = existing or voice_layer.default_card(
+                    character_id,
+                    speaker,
+                    engine=str(settings.get("voiceEngine") or voice_layer.DEFAULT_ENGINE),
+                )
+                missing_fields = voice_layer.missing_card_fields(card)
+                if not missing_fields:
+                    continue
+                inference = card.get("voiceInference") if isinstance(card.get("voiceInference"), dict) else {}
+                if inference.get("version") == voice_layer.VOICE_INFER_VERSION and not force:
+                    continue
+                entry = targets.setdefault(
+                    character_id,
+                    {
+                        "key": character_id,
+                        "name": speaker,
+                        "lines": [],
+                        "member": member or {},
+                        "hasCard": bool(existing),
+                        "missing": missing_fields,
+                        "current": {
+                            key: card.get(key)
+                            for key in ("voiceGender", "voiceAgeBand", "voiceType", "defaultEmotion")
+                            if str(card.get(key) or "").strip()
+                        },
+                        "currentProfile": {
+                            key: value
+                            for key, value in (card.get("voiceProfile") or {}).items()
+                            if key != "baseRate" and str(value or "").strip()
+                        },
+                    },
+                )
+                text = str(line.get("text") or "").strip()
+                if text and text not in entry["lines"] and len(entry["lines"]) < 5:
+                    entry["lines"].append(text)
+            if not targets:
+                return {"episode": self._public(episode), "inferred": [], "unresolved": [], "model": ""}
+            tone = episode.get("toneSummary") if isinstance(episode.get("toneSummary"), dict) else {}
+            work_payload = {
+                "title": str(episode.get("title") or ""),
+                "novel": str(episode.get("novelTitle") or ""),
+                "style": str((episode.get("settings") or {}).get("styleKey") or ""),
+                "tone": str(tone.get("label") or ""),
+            }
+            character_payloads = [
+                {
+                    "key": item["key"],
+                    "name": item["name"],
+                    "lines": item["lines"],
+                    "tags": (item["member"].get("tags") or [])[:8],
+                    "people": item["member"].get("people") or [],
+                    "oneLiner": str(item["member"].get("oneLiner") or ""),
+                    "background": str(item["member"].get("background") or "")[:200],
+                    "personality": str(item["member"].get("personality") or "")[:200],
+                    "missing": item["missing"],
+                    "current": {**item["current"], **item["currentProfile"]},
+                }
+                for item in targets.values()
+            ]
+        client, text_model, _provider = self._text_llm(settings)
+        raw_characters: list[dict[str, Any]] = []
+        for start in range(0, len(character_payloads), 6):
+            chunk = character_payloads[start : start + 6]
+            try:
+                raw = client.chat_json(
+                    [
+                        {"role": "system", "content": VOICE_CASTING_SYSTEM_PROMPT},
+                        {"role": "user", "content": json.dumps({"work": work_payload, "characters": chunk}, ensure_ascii=False)},
+                    ],
+                    model=text_model,
+                    temperature=0.2,
+                    max_tokens=2400,
+                )
+            except Exception:  # noqa: BLE001 - 一批失败不影响其它批
+                continue
+            raw_characters.extend(item for item in (raw.get("characters") or []) if isinstance(item, dict))
+        inferred: list[dict[str, Any]] = []
+        with self.lock:
+            episode = self._load(episode_id)
+            known = {str(item.get("name") or ""): item for item in targets.values()}
+            for item in raw_characters:
+                key = str(item.get("key") or "").strip()
+                target = targets.get(key) or known.get(str(item.get("name") or "").strip())
+                if not target:
+                    continue
+                card = voice_layer.load_card(self.config, target["key"], target["name"]) or voice_layer.default_card(
+                    target["key"],
+                    target["name"],
+                    engine=str(settings.get("voiceEngine") or voice_layer.DEFAULT_ENGINE),
+                )
+                previous = card.get("voiceInference") if isinstance(card.get("voiceInference"), dict) else {}
+                filled: list[str] = []
+                gender = str(item.get("gender") or "").strip().lower()
+                if gender in {"male", "female", "neutral"} and not str(card.get("voiceGender") or "").strip():
+                    card["voiceGender"] = gender
+                    filled.append("voiceGender")
+                age_band = str(item.get("ageBand") or "").strip().lower()
+                if age_band in {"child", "teen", "adult", "middle", "elder"} and not str(
+                    card.get("voiceAgeBand") or ""
+                ).strip():
+                    card["voiceAgeBand"] = age_band
+                    filled.append("voiceAgeBand")
+                archetype = clip_text(item.get("archetype"), 40)
+                if archetype and not str(card.get("voiceType") or "").strip():
+                    card["voiceType"] = archetype
+                    filled.append("voiceType")
+                profile = dict(card.get("voiceProfile") or {})
+                for field in ("pitch", "texture", "energy", "accent"):
+                    value = clip_text(item.get(field), 40)
+                    if value and not str(profile.get(field) or "").strip():
+                        profile[field] = value
+                        filled.append(f"voiceProfile.{field}")
+                card["voiceProfile"] = profile
+                default_emotion = clip_text(item.get("defaultEmotion"), 80)
+                if default_emotion and not str(card.get("defaultEmotion") or "").strip():
+                    card["defaultEmotion"] = default_emotion
+                    filled.append("defaultEmotion")
+                # 上一轮的提示/原因不丢：新结果为空时沿用旧的。
+                voice_hint = clip_text(item.get("voiceHint"), 200) or str(previous.get("voiceHint") or "")
+                reason = clip_text(item.get("reason"), 300) or str(previous.get("reason") or "")
+                confidence = clip_text(item.get("confidence"), 20) or str(previous.get("confidence") or "")
+                card["voiceInference"] = {
+                    "source": "ai",
+                    "version": voice_layer.VOICE_INFER_VERSION,
+                    "at": now_iso(),
+                    "model": text_model,
+                    "confidence": confidence,
+                    "reason": reason,
+                    "voiceHint": voice_hint,
+                    "fields": sorted(set(list(previous.get("fields") or []) + filled)),
+                }
+                preset = voice_layer.detect_voice_preset(
+                    target["name"],
+                    card.get("voiceType"),
+                    " ".join(target["member"].get("tags") or []),
+                    str(target["member"].get("oneLiner") or ""),
+                    gender=str(card.get("voiceGender") or voice_layer.character_gender(target["member"], card) or ""),
+                )
+                if preset and not card.get("voicePreset"):
+                    # 首次套用（AI 刚推断出来的）时允许覆盖：把「低/气定神闲」这类泛值
+                    # 升成原型的「中低/气声/收着说」，避免越配越像退休大爷。
+                    # 只覆盖这次推断补过的字段，人工填过的保持不动。
+                    voice_layer.apply_voice_preset(
+                        card,
+                        preset,
+                        overwrite_fields=set(filled) | set(target["missing"]),
+                    )
+                if not card.get("voiceVariant"):
+                    # 原型决定「像哪一类」，个体差异决定「这一类里的哪一个人」。
+                    voice_layer.apply_voice_variant(
+                        card, voice_layer.voice_variant(target["key"], preset)
+                    )
+                voice_layer.save_card(self.config, target["key"], card)
+                if filled:
+                    inferred.append(
+                        {
+                            "key": target["key"],
+                            "name": target["name"],
+                            "fields": filled,
+                            "gender": str(card.get("voiceGender") or ""),
+                            "ageBand": str(card.get("voiceAgeBand") or ""),
+                            "archetype": str(card.get("voiceType") or ""),
+                            "confidence": confidence,
+                            "voiceHint": voice_hint,
+                            "reason": reason,
+                        }
+                    )
+            if rebuild:
+                episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                voice_layer.qc(episode, self.config)
+                episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
+            self._save(episode)
+            public = self._public(episode)
+        by_name = {str(row["name"]): row for row in inferred}
+        unresolved: list[str] = []
+        if rebuild:
+            for line in (public.get("voicePlan") or {}).get("lines") or []:
+                if not isinstance(line, dict):
+                    continue
+                row = by_name.get(str(line.get("speaker") or ""))
+                if not row:
+                    continue
+                row["needsVoice"] = bool(line.get("status") == "missing_voice" and not line.get("voiceId"))
+                if row["needsVoice"]:
+                    unresolved.append(str(row["name"]))
+        return {
+            "episode": public,
+            "inferred": inferred,
+            "unresolved": list(dict.fromkeys(unresolved)),
+            "model": text_model,
+        }
+
+
+    def voice_design(self, episode_id: str, character_id: str, *, sample_text: str = "") -> dict[str, Any]:
+        """用提示词设计一把音色，落成 WAV 作为自建音色资产，写回声音卡。
+
+        方舟没有「注册新 speaker ID」的接口，但文生语音可以按角色画像生成一段声音；
+        把这段 WAV 存进 vault，之后每句都用它做参考音频（模仿 @音频1 的音色和说话方式），
+        就不再依赖官方的 ``speaker://`` 列表。
+        """
+        settings = self.config.load_settings()
+        character = str(character_id or "").strip()
+        if not character:
+            raise ValueError("缺少角色")
+        # 卡上空着的字段先让模型补齐（性别/年龄/声线描述决定设计提示词）。
+        try:
+            self.voice_infer(episode_id, names=[character], rebuild=False)
+        except Exception:  # noqa: BLE001 - 推断失败不挡设计，用现有信息
+            pass
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            lines = [line for line in plan.get("lines") or [] if isinstance(line, dict)]
+            mine = [
+                line for line in lines
+                if str(line.get("characterId") or "") == character or str(line.get("speaker") or "") == character
+            ]
+            name = str(mine[0].get("speaker") or character) if mine else character
+            member = voice_layer._character_for_speaker(episode, name)
+            card = voice_layer.load_card(self.config, character, name) or voice_layer.default_card(
+                character, name, engine="doubao-api"
+            )
+            hint = voice_layer.card_voice_hint(card)
+            tone = episode.get("toneSummary") if isinstance(episode.get("toneSummary"), dict) else {}
+            world = "，".join(
+                part for part in (
+                    str(episode.get("novelTitle") or "").strip(),
+                    str((episode.get("settings") or {}).get("styleKey") or "").strip(),
+                    str(tone.get("label") or "").strip(),
+                )
+                # styleKey 常是 "realistic" 这类内部代号，对音色设计没意义，只送中文语境。
+                if part and any("\u4e00" <= ch <= "\u9fff" for ch in part)
+            )
+            preset = voice_layer.preset_by_label(card.get("voicePreset")) or voice_layer.detect_voice_preset(
+                name,
+                card.get("voiceType"),
+                " ".join(member.get("tags") or []) if isinstance(member, dict) else "",
+                gender=str(
+                    card.get("voiceGender")
+                    or voice_layer.character_gender(member if isinstance(member, dict) else {}, card)
+                    or ""
+                ),
+            )
+            if preset:
+                voice_layer.apply_voice_preset(
+                    card,
+                    preset,
+                    overwrite=str((card.get("voiceInference") or {}).get("source") or "") == "ai"
+                    and not card.get("voicePreset"),
+                )
+            if not card.get("voiceVariant"):
+                voice_layer.apply_voice_variant(
+                    card, voice_layer.voice_variant(character, preset)
+                )
+            voice_layer.save_card(self.config, character, card)
+            hint = voice_layer.voice_design_prompt(card, preset, world)
+            if not preset and not voice_layer.card_voice_hint(card):
+                # 只有个体差异、没有可描述的音色：不能拿去设计，先补卡。
+                raise ValueError("声音卡还没有可用于设计的描述：先补性别/声线，或让模型推断一次")
+            chosen = str(sample_text or "").strip()
+            if not chosen:
+                candidates = [str(line.get("text") or "").strip() for line in mine]
+                candidates = [text for text in candidates if text]
+                chosen = max(candidates, key=len) if candidates else ""
+            if not chosen:
+                chosen = "此名太平要术。汝得之，当代天宣化，普救世人。"
+            chosen = chosen[:60]
+            preset_key = voice_layer.preset_id_of(preset)
+            pool_key = voice_layer.pool_key(
+                preset_key, str(card.get("voiceGender") or ""), str(card.get("voiceAgeBand") or "")
+            )
+            major = len(mine) >= int(settings.get("voiceMajorLines") or 8)
+            reuse = int(settings.get("voicePoolReuse") or 3)
+            # 主要角色独立设计；次要/龙套优先复用群演音色池，避免几千人各生成一把。
+            pooled = None if major else voice_layer.assign_pool_voice(self.config, pool_key, character, reuse)
+        if pooled:
+            ref_value = str(pooled.get("wav") or "")
+            with self.lock:
+                episode = self._load(episode_id)
+                card = voice_layer.load_card(self.config, character, name) or voice_layer.default_card(
+                    character, name, engine="doubao-api"
+                )
+                card["engine"] = "doubao-api"
+                card["doubaoVoice"] = ""
+                card["refAudio"] = ref_value
+                card["voicePool"] = {
+                    "key": pool_key,
+                    "wav": ref_value,
+                    "users": list(pooled.get("users") or [character]),
+                }
+                voice_layer.save_card(self.config, character, card)
+                episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                voice_layer.qc(episode, self.config)
+                episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
+                self._save(episode)
+                payload = self._public(episode)
+            return {
+                "episode": payload,
+                "design": {
+                    "characterId": character,
+                    "name": name,
+                    "wav": ref_value,
+                    "seconds": pooled.get("seconds") or 0,
+                    "hint": hint,
+                    "sampleText": chosen,
+                    "shared": True,
+                    "pool": {
+                        "key": pool_key,
+                        "users": list(pooled.get("users") or [character]),
+                    },
+                },
+            }
+        from .seed_audio import SeedAudioClient
+
+        designs_dir = self.config.voices_dir / "refs" / "designs"
+        designs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out_path = designs_dir / f"{voice_layer._safe_id(character)}-{stamp}.wav"
+        SeedAudioClient(self.config).generate(
+            text=chosen,
+            out_path=out_path,
+            voice_hint=hint,
+            style_hint=str((preset or {}).get("styleHint") or card.get("defaultEmotion") or "")[:200],
+            speech_rate=0,
+        )
+        voice_layer.normalize_wav(out_path)
+        seconds = voice_layer.audio_duration(out_path)
+        try:
+            ref_value = str(out_path.relative_to(self.config.vault_dir))
+        except ValueError:
+            ref_value = str(out_path)
+        with self.lock:
+            episode = self._load(episode_id)
+            card = voice_layer.load_card(self.config, character, name) or voice_layer.default_card(
+                character, name, engine="doubao-api"
+            )
+            card["engine"] = "doubao-api"
+            previous_speaker = str(card.get("doubaoVoice") or "")
+            if previous_speaker:
+                card["voiceDesign"] = {"previousSpeaker": previous_speaker}
+            card["doubaoVoice"] = ""
+            card["refAudio"] = ref_value
+            design_meta = {
+                "at": now_iso(),
+                "wav": ref_value,
+                "seconds": round(seconds, 2),
+                "hint": clip_text(hint, 300),
+                "sampleText": chosen,
+                "model": str(settings.get("doubaoAudioModel") or "doubao-seed-audio-1-5-261128"),
+            }
+            card["voiceDesign"] = {**card.get("voiceDesign", {}), **design_meta}
+            if major:
+                card["voicePool"] = {}
+            else:
+                asset = voice_layer.register_pool_voice(
+                    self.config, pool_key, ref_value, character, seconds
+                )
+                card["voicePool"] = {
+                    "key": pool_key,
+                    "wav": ref_value,
+                    "users": list(asset.get("users") or [character]),
+                }
+            voice_layer.save_card(self.config, character, card)
+            episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            voice_layer.qc(episode, self.config)
+            episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
+            self._save(episode)
+            payload = self._public(episode)
+        return {
+            "episode": payload,
+            "design": {
+                "characterId": character,
+                "name": name,
+                "wav": ref_value,
+                "seconds": round(seconds, 2),
+                "hint": hint,
+                "sampleText": chosen,
+                "shared": False,
+                "pool": card.get("voicePool") or {},
+            },
+        }
+
+    def voice_apply_preset(self, episode_id: str, character_id: str, preset_id: str) -> dict[str, Any]:
+        """把一张音色卡（帝王/武将/少女…）套到某个角色声音卡上。
+
+        只改声线设定（类型/音高/质感/能量/口音/情绪/语速基线），不动性别、年龄、
+        已选的 speaker ID 或参考音频；套完要重新「设计音色」才会换掉自建音色的音质。
+        """
+        character = str(character_id or "").strip()
+        if not character:
+            raise ValueError("缺少角色")
+        preset = voice_layer.preset_by_id(preset_id)
+        if not preset:
+            raise ValueError("没有这张音色卡")
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            lines = [line for line in plan.get("lines") or [] if isinstance(line, dict)]
+            mine = [
+                line for line in lines
+                if str(line.get("characterId") or "") == character or str(line.get("speaker") or "") == character
+            ]
+            name = str(mine[0].get("speaker") or character) if mine else character
+            card = voice_layer.load_card(self.config, character, name) or voice_layer.default_card(
+                character,
+                name,
+                engine=str(self.config.load_settings().get("voiceEngine") or voice_layer.DEFAULT_ENGINE),
+            )
+            applied = voice_layer.apply_voice_preset(card, preset, overwrite=True)
+            # 套新卡要重新算个体差异：原型变了解释也不同，旧的「偏低半档」不能留着。
+            applied += voice_layer.apply_voice_variant(
+                card, voice_layer.voice_variant(character, preset)
+            )
+            voice_layer.save_card(self.config, character, card)
+            episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            voice_layer.qc(episode, self.config)
+            episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
+            self._save(episode)
+            payload = self._public(episode)
+        return {
+            "episode": payload,
+            "card": card,
+            "applied": applied,
+            "preset": {
+                "id": str(preset_id),
+                "label": preset["label"],
+                "summary": preset.get("summary") or "",
+                "baseRate": preset.get("baseRate"),
+            },
+        }
+
+    def voice_cast_plan(self, episode_id: str) -> dict[str, Any]:
+        """给整集每个说话角色分配：「原型 + 个体差异」，主要角色独立、次要进群演池。
+
+        不生成音频、不花钱：只算层级、分配现成池资产、把个体差异写进卡。
+        """
+        settings = self.config.load_settings()
+        major_lines = int(settings.get("voiceMajorLines") or 8)
+        reuse = int(settings.get("voicePoolReuse") or 3)
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+            lines = [line for line in plan.get("lines") or [] if isinstance(line, dict)]
+            groups: dict[str, dict[str, Any]] = {}
+            for line in lines:
+                speaker = str(line.get("speaker") or "").strip()
+                if not speaker:
+                    continue
+                character = str(line.get("characterId") or speaker)
+                entry = groups.setdefault(
+                    character,
+                    {"characterId": character, "name": speaker, "count": 0},
+                )
+                entry["count"] += 1
+            rows: list[dict[str, Any]] = []
+            for character, info in groups.items():
+                name = info["name"]
+                count = int(info["count"])
+                member = voice_layer._character_for_speaker(episode, name)
+                card = voice_layer.load_card(self.config, character, name) or voice_layer.default_card(
+                    character,
+                    name,
+                    engine=str(settings.get("voiceEngine") or voice_layer.DEFAULT_ENGINE),
+                )
+                gender = voice_layer.character_gender(member, card)
+                age_band = voice_layer.character_age_band(member, card)
+                preset = voice_layer.preset_by_label(card.get("voicePreset")) or voice_layer.detect_voice_preset(
+                    name,
+                    card.get("voiceType"),
+                    " ".join((member or {}).get("tags") or []),
+                    str((member or {}).get("oneLiner") or ""),
+                    gender=gender,
+                )
+                if preset and not card.get("voicePreset"):
+                    voice_layer.apply_voice_preset(card, preset, overwrite_fields=set())
+                if not card.get("voiceVariant"):
+                    voice_layer.apply_voice_variant(card, voice_layer.voice_variant(character, preset))
+                pkey = voice_layer.pool_key(
+                    voice_layer.preset_id_of(preset), gender, age_band
+                )
+                major = count >= major_lines
+                designed = bool((card.get("voiceDesign") or {}).get("wav"))
+                status = "unique"
+                if major or designed:
+                    status = "unique"
+                elif card.get("voicePool", {}).get("wav") and card.get("refAudio") == card["voicePool"]["wav"]:
+                    status = "pool"
+                else:
+                    pooled = voice_layer.assign_pool_voice(self.config, pkey, character, reuse)
+                    if pooled:
+                        card["engine"] = "doubao-api"
+                        card["refAudio"] = str(pooled.get("wav") or "")
+                        card["voicePool"] = {
+                            "key": pkey,
+                            "wav": str(pooled.get("wav") or ""),
+                            "users": list(pooled.get("users") or [character]),
+                        }
+                        status = "pool"
+                    else:
+                        status = "pool-new"
+                card = voice_layer.save_card(self.config, character, card)
+                rows.append(
+                    {
+                        "characterId": character,
+                        "name": name,
+                        "lines": count,
+                        "tier": "主要" if major else "次要",
+                        "preset": card.get("voicePreset") or "",
+                        "variant": voice_layer.voice_variant_prompt(card),
+                        "status": status,
+                        "poolUsers": list((card.get("voicePool") or {}).get("users") or []),
+                        "card": card,
+                    }
+                )
+            episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+            voice_layer.qc(episode, self.config)
+            episode["voicePlan"]["checks"] = voice_layer.plan_checks(episode)
+            self._save(episode)
+            payload = self._public(episode)
+        summary = {
+            "total": len(rows),
+            "major": sum(1 for row in rows if row["tier"] == "主要"),
+            "pool": sum(1 for row in rows if row["status"] == "pool"),
+            "poolNew": sum(1 for row in rows if row["status"] == "pool-new"),
+            "unique": sum(1 for row in rows if row["status"] == "unique"),
+            "majorLines": major_lines,
+            "poolReuse": reuse,
+        }
+        return {"episode": payload, "rows": rows, "summary": summary}
+
+    def _auto_casting(self, episode_id: str, settings: dict[str, Any]) -> dict[str, Any]:
+        """开写计划前先把「没有性别的角色」交给文本模型推断一次。
+
+        内化进流程：不需要人手动点。已经推断过的角色有卡/有性别，会直接跳过；
+        推断失败不阻塞计划生成，只把原因挂到 warnings 上。
+        """
+        if not bool(settings.get("autoVoiceCasting", True)):
+            return {"inferred": [], "error": ""}
+        # 没有文本模型 Key 时静默跳过：不要为了推断去发一个注定失败的请求。
+        try:
+            provider = str(settings.get("text_provider") or "deepseek")
+            has_key = (
+                bool(self.config.api_key()[0]) if provider == "ark" else bool(self.config.deepseek_api_key()[0])
+            )
+        except Exception:  # noqa: BLE001
+            has_key = False
+        if not has_key:
+            return {"inferred": [], "error": ""}
+        try:
+            result = self.voice_infer(episode_id, rebuild=False)
+            return {"inferred": result.get("inferred") or [], "error": ""}
+        except Exception as exc:  # noqa: BLE001 - 推断失败不能连累计划
+            return {"inferred": [], "error": clip_text(str(exc), 300)}
 
     def voice_synthesize(
         self,
@@ -9426,8 +10462,11 @@ class EpisodeService:
             plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
             if not plan.get("lines"):
                 episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                voice_layer.qc(episode, self.config)
                 self._save(episode)
-                plan = episode["voicePlan"]
+                raise ValueError("还没有声音计划：先「生成计划」→「重排语速」→「确认定稿」，再整集配音")
+            if not plan.get("locked"):
+                raise ValueError("声音计划还没定稿：到「定稿」页确认后再整集配音（单句试配不受限制）")
             total = len([line for line in plan.get("lines") or [] if isinstance(line, dict)])
             job = {
                 "status": "running",
@@ -9435,8 +10474,13 @@ class EpisodeService:
                 "total": total,
                 "engine": engine or str((self.config.load_settings().get("voiceEngine") or "")),
                 "started": now_iso(),
+                "startedTs": time.time(),
                 "updated": now_iso(),
                 "error": "",
+                "stop": False,
+                "stopped": False,
+                "lineId": "",
+                "speaker": "",
             }
             self._voice_jobs[episode_id] = job
         threading.Thread(
@@ -9447,31 +10491,48 @@ class EpisodeService:
         ).start()
         return dict(job)
 
+    def voice_stop(self, episode_id: str) -> dict[str, Any]:
+        """「跑完这一句就停」：不再开新句，正在合成的那句照常收尾。"""
+        with self.lock:
+            job = self._voice_jobs.get(episode_id)
+            if not job or job.get("status") != "running":
+                return dict(job or {"status": "idle"})
+            job["stop"] = True
+            job["updated"] = now_iso()
+            return dict(job)
+
     def _voice_run(self, episode_id: str, engine: str, only_missing: bool) -> None:
         job = self._voice_jobs.setdefault(episode_id, {})
+
+        def progress(info: dict[str, Any]) -> None:
+            for key in ("done", "total"):
+                if key in info:
+                    job[key] = info[key]
+            job["lineId"] = info.get("lineId") or ""
+            job["speaker"] = info.get("speaker") or ""
+            job["updated"] = now_iso()
+
+        def should_stop() -> bool:
+            return bool(job.get("stop"))
+
         try:
             episode = self._load(episode_id)
             selected = voice_layer.get_engine(self.config, engine) if engine else None
-
-            def progress(info: dict[str, Any]) -> None:
-                for key in ("done", "total"):
-                    if key in info:
-                        job[key] = info[key]
-                job["lineId"] = info.get("lineId") or ""
-                job["speaker"] = info.get("speaker") or ""
-                job["updated"] = now_iso()
-
             plan = voice_layer.synthesize_plan(
                 episode,
                 self.config,
                 engine=selected,
                 only_missing=only_missing,
                 progress=progress,
+                should_stop=should_stop,
             )
             with self.lock:
                 episode["voicePlan"] = plan
+                voice_layer.qc(episode, self.config)
                 self._save(episode)
-            job["status"] = "done"
+            stopped = bool(plan.get("stopped"))
+            job["stopped"] = stopped
+            job["status"] = "stopped" if stopped else "done"
             job["summary"] = voice_layer.plan_summary(episode)
             job["warnings"] = list(episode.get("voiceTimingWarnings") or [])[:8]
         except Exception as exc:  # noqa: BLE001 - surface it in the job, not as a crash
@@ -9487,6 +10548,7 @@ class EpisodeService:
         episode = self._load(episode_id)
         payload["plan"] = voice_layer.plan_summary(episode)
         payload["qc"] = episode.get("voiceQc") or {}
+        payload["checks"] = voice_layer.plan_checks(episode)
         payload["fit"] = {
             key: (episode.get("voiceFit") or {}).get(key)
             for key in ("overflow", "speedMax", "updated")
@@ -9584,8 +10646,12 @@ class EpisodeService:
             "failed": failed[:12],
         }
 
-    def voice_audio(self, episode_id: str, line_id: str) -> Path | None:
-        """The WAV a line currently uses (fitted copy first), for preview."""
+    def voice_audio(self, episode_id: str, line_id: str, *, take_id: str = "", raw: bool = False) -> Path | None:
+        """The WAV a line currently uses (fitted copy first), for preview.
+
+        ``take_id`` picks one specific take (A/B without changing what the mix
+        uses); ``raw=True`` returns the take before the atempo fit.
+        """
         episode = self._load(episode_id)
         plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
         line = next(
@@ -9594,7 +10660,28 @@ class EpisodeService:
         )
         if not line:
             return None
-        path = voice_layer.line_wav(line, self.config)
+        path: Path | None
+        if take_id:
+            take = next(
+                (
+                    item for item in line.get("takes") or []
+                    if isinstance(item, dict) and str(item.get("id")) == str(take_id)
+                ),
+                None,
+            )
+            value = str((take or {}).get("wav") or "")
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = self.config.vault_dir / candidate
+            path = candidate if value and candidate.is_file() else None
+        elif raw:
+            value = str(line.get("wav") or "")
+            candidate = Path(value)
+            if not candidate.is_absolute():
+                candidate = self.config.vault_dir / candidate
+            path = candidate if value and candidate.is_file() else None
+        else:
+            path = voice_layer.line_wav(line, self.config)
         if path is None:
             return None
         try:
@@ -9602,6 +10689,46 @@ class EpisodeService:
         except ValueError:
             return None
         return path
+
+    def voice_preview_line(self, episode_id: str, line_id: str) -> dict[str, Any]:
+        """只合成这一句，用来试听音色；不跑整集，也不改别的句子。"""
+        with self.lock:
+            episode = self._load(episode_id)
+            plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else None
+            if not plan or not plan.get("lines"):
+                episode["voicePlan"] = voice_layer.build_plan(episode, self.config)
+                plan = episode["voicePlan"]
+            line = next(
+                (
+                    item
+                    for item in plan.get("lines") or []
+                    if isinstance(item, dict) and str(item.get("id")) == str(line_id)
+                ),
+                None,
+            )
+            if not line:
+                raise KeyError("这句台词不在声音计划里")
+            engine_name = str(line.get("engine") or self.config.load_settings().get("voiceEngine") or "")
+        selected_engine = voice_layer.get_engine(self.config, engine_name) if engine_name else None
+        plan = voice_layer.synthesize_plan(
+            episode,
+            self.config,
+            engine=selected_engine,
+            only_missing=False,
+            line_ids=[str(line_id)],
+        )
+        with self.lock:
+            fresh = self._load(episode_id)
+            fresh["voicePlan"] = plan
+            # 试配完就要刷新 QC：否则面板还挂着上一版时长/超镜头数。
+            voice_layer.qc(fresh, self.config)
+            self._save(fresh)
+            public = self._public(fresh)
+        return {
+            "episode": public,
+            "lineId": str(line_id),
+            "audioUrl": f"/api/episodes/{episode_id}/voice/audio?line={line_id}",
+        }
 
     def voice_fit(self, episode_id: str) -> dict[str, Any]:
         """Re-run the picture-fit pass (cheap: ffprobe + atempo only)."""
@@ -10156,6 +11283,146 @@ class EpisodeService:
     # ------------------------------------------------------------------
     # update / delete
     # ------------------------------------------------------------------
+    def restyle_impact(self, episode_id: str, style_key: str) -> dict[str, Any]:
+        """切画风之前先算账：哪些资产能留、哪些要重做、大概多少量。只读不写。"""
+        with self.lock:
+            episode = self._load(episode_id)
+        current = _episode_style_key(episode)
+        target = normalize_style_key(style_key or current)
+        counts = visual_asset_counts(episode)
+        levels = [
+            {
+                "key": "text",
+                "label": "节拍 / 导演计划 / 镜头提示词",
+                "count": counts["beats"],
+                "reusable": True,
+                "note": "纯文本，重排一次就换过来，不花钱",
+            },
+            {
+                "key": "cast",
+                "label": "人物卡参考图",
+                "count": counts["castRefs"],
+                "reusable": counts["castRefs"] == 0,
+                "note": "每张都要按新画风重出，不然人物会是旧画风的脸",
+            },
+            {
+                "key": "keyframe",
+                "label": "分镜关键帧",
+                "count": counts["keyframes"],
+                "reusable": counts["keyframes"] == 0,
+                "note": "每镜一张图，重出才跟新画风一致",
+            },
+            {
+                "key": "video",
+                "label": "已生成视频",
+                "count": counts["videos"],
+                "reusable": counts["videos"] == 0,
+                "note": "最贵的一层，重做等于重新生成",
+            },
+        ]
+        seamless = not (counts["castRefs"] or counts["keyframes"] or counts["videos"])
+        return {
+            "episodeId": episode_id,
+            "current": current,
+            "target": target,
+            "identical": bool(current) and current == target,
+            "seamless": seamless,
+            "counts": counts,
+            "levels": levels,
+            "staleSince": str(episode.get("styleStaleSince") or ""),
+            "staleFrom": str(episode.get("styleStaleFrom") or ""),
+        }
+
+    def restyle_apply(self, episode_id: str, style_key: str) -> dict[str, Any]:
+        """一键切画风：文本层抠掉旧风格词，视觉层全部撤下，回到"没出图"的状态。
+
+        这是唯一应该被用来换画风的入口——避免出现"前面换了、后面还用旧画风"。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            previous = _episode_style_key(episode)
+            target = normalize_style_key(style_key)
+            if target == previous:
+                return {"episode": self._public(episode), "identical": True, "dropped": {}}
+            old_visual = str(episode.get("visualStyle") or "") or style_visual(previous)
+            dropped = {"director": 0, "castRefs": 0, "keyframes": 0, "videos": 0, "scenes": 0, "locations": 0}
+            for beat in episode.get("beats") or []:
+                if not isinstance(beat, dict):
+                    continue
+                if beat.get("director"):
+                    beat["director"] = None
+                    beat["status"] = "planned"
+                    dropped["director"] += 1
+                for key in ("setting", "summary", "intent", "visualDetail"):
+                    if beat.get(key):
+                        beat[key] = _strip_style_phrase(beat[key], old_visual)
+                for shot in beat.get("shots") or []:
+                    if isinstance(shot, dict) and shot.get("prompt"):
+                        shot["prompt"] = _strip_style_phrase(shot["prompt"], old_visual)
+            for scene in episode.get("scenes") or []:
+                if not isinstance(scene, dict) or scene.get("trashed"):
+                    continue
+                dropped["scenes"] += 1
+                for key in ("prompt", "script", "videoPrompt", "keyframePrompt", "setting"):
+                    if scene.get(key):
+                        scene[key] = _strip_style_phrase(scene[key], old_visual)
+                if scene.get("keyframeImageId") or (scene.get("keyframeImageIds") or []) or (scene.get("keyframes") or []):
+                    dropped["keyframes"] += 1
+                if scene.get("videoFile") or scene.get("primaryTakeId"):
+                    dropped["videos"] += 1
+                scene["keyframeImageId"] = ""
+                scene["keyframeImageIds"] = []
+                scene["keyframes"] = []
+                scene["firstFrameImageId"] = ""
+                scene["lastFrameImageId"] = ""
+                scene["lastFrameImageIds"] = []
+                scene["firstFrameKind"] = ""
+                scene["autoPickedFrame"] = ""
+                scene["videoFile"] = None
+                scene["primaryTakeId"] = None
+                scene["keyframeStatus"] = ""
+                scene["lastFrameStatus"] = ""
+                scene["status"] = "draft"
+                scene["styleStale"] = False
+                scene["error"] = ""
+                # 镜头本身是按旧画风设计的：整条撤下（JSON 还在，可还原），
+                # 让导演计划→拆镜重新长出新画风的镜头。
+                scene["trashed"] = True
+                scene["primaryTakeId"] = None
+                scene["videoFile"] = None
+            for member in episode.get("cast") or []:
+                if not isinstance(member, dict):
+                    continue
+                if member.get("referenceImageId") or member.get("referenceThumbUrl"):
+                    dropped["castRefs"] += 1
+                member["referenceImageId"] = ""
+                member["referenceThumbUrl"] = ""
+                member["referenceImageUrl"] = ""
+                member["styleKey"] = ""
+                member["styleStale"] = False
+                member["status"] = "draft"
+            for take in episode.get("takes") or []:
+                if isinstance(take, dict) and take.get("status") == "active":
+                    take["status"] = "trash"
+            for location in episode.get("locations") or []:
+                if not isinstance(location, dict):
+                    continue
+                if location.get("imageIds") or location.get("imageId"):
+                    dropped["locations"] += 1
+                location["imageIds"] = []
+                location["imageId"] = ""
+            settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+            settings["styleKey"] = target
+            episode["settings"] = settings
+            episode["visualStyle"] = style_visual(target)
+            episode["status"] = "plan"
+            episode["styleSwitchedAt"] = now_iso()
+            episode.pop("styleStaleSince", None)
+            episode.pop("styleStaleFrom", None)
+            self._save(episode)
+            public = self._public(episode)
+        return {"episode": public, "identical": False, "dropped": dropped, "from": previous, "to": target}
+
     def update(self, episode_id: str, data: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
             episode = self._load(episode_id)
@@ -10177,9 +11444,19 @@ class EpisodeService:
             if "styleKey" in data:
                 key = normalize_style_key(data.get("styleKey"))
                 settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
+                previous = str(settings.get("styleKey") or "") or _episode_style_key(episode)
                 settings["styleKey"] = key
                 episode["settings"] = settings
                 episode["visualStyle"] = style_visual(key)
+                if key and key != previous:
+                    counts = visual_asset_counts(episode)
+                    if counts["castRefs"] or counts["keyframes"] or counts["videos"]:
+                        # 有视觉资产按旧画风出货：记下来，刷新页面也还在，直到逐项重做。
+                        episode["styleStaleSince"] = now_iso()
+                        episode["styleStaleFrom"] = previous
+                    else:
+                        episode.pop("styleStaleSince", None)
+                        episode.pop("styleStaleFrom", None)
             if "directorStyle" in data:
                 raw_key = str(data.get("directorStyle") or "").strip()
                 style = director_style_layer.style_for(self.config, raw_key) if raw_key else None
@@ -10191,6 +11468,16 @@ class EpisodeService:
                 settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
                 settings["gagEnabled"] = coerce_enabled(value)
                 episode["settings"] = settings
+            if "branchFlags" in data:
+                # 增强支线的开关：关掉只是"不参与"，不影响主线出片。
+                raw_flags = data.get("branchFlags")
+                if isinstance(raw_flags, dict):
+                    allowed = {"director", "cast", "world", "voice"}
+                    episode["branchFlags"] = {
+                        str(key): bool(value)
+                        for key, value in raw_flags.items()
+                        if str(key) in allowed
+                    }
             if "tone" in data or "toneKey" in data:
                 settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
                 raw = data.get("tone") if "tone" in data else data.get("toneKey")
