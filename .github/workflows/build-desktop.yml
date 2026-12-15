@@ -137,7 +137,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest      # Apple Silicon（macos-14 已停用）
+          # macos-latest 现在指向 macOS 26（arm64）；新镜像池容量紧张，
+          # arm64 构建固定到 GA 的 macos-15，避免排队十几分钟拿不到机器。
+          - runner: macos-15          # Apple Silicon
             arch: arm64
           - runner: macos-15-intel    # Intel（拿不到这个 runner 就跳过，不影响 arm64）
             arch: x64
