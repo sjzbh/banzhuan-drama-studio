@@ -59,6 +59,9 @@ def atomic_write_text(path: Path, text: str) -> None:
     then fall back to a direct write; if both are denied, raise a short,
     actionable error instead of looping.
     """
+    path = Path(path)
+    if path.exists() and path.is_dir():
+        raise OSError(f"无法写入 {path}：目标是一个目录，请换一个文件路径。")
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = str(text)
     last_error: OSError | None = None

@@ -318,6 +318,10 @@ class MeasureFrameTests(unittest.TestCase):
 
     def test_box_to_head_math(self):
         from PIL import Image
+        try:
+            import cv2  # noqa: F401
+        except Exception:
+            self.skipTest("cv2 不可用（可选重依赖）")
         from darkroom import scoring
 
         config = Config(vault_dir=Path(tempfile.mkdtemp(prefix="darkroom-measure-")))
