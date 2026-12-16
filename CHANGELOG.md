@@ -35,8 +35,9 @@
 - 重写 README 为 3 分钟最小 Demo；长版说明移至 `docs/README-FULL.md`。
 
 ### 已知未完成 / 未验证
-- 60–90 秒真实演示视频：镜头脚本与录制检查已写（`docs/DEMO.md`），尚未录制上传。
+- 60–90 秒演示视频：已录制并上传 Release（75 秒，真实已完成项目走查 + 真实成片片段；
+  详细的“未实时重生成”边界见 `docs/DEMO.md`）。
 - `awesome-*` 收录 PR：需要 GitHub 账号与已发布的 v0.3.0，尚未提交。
-- 真实付费 API 冒烟：本轮只跑 Fake Ark/DeepSeek 测试；Agent Plan 新额度需在
-  12-24 之后用真实 Key 验证。
+- 真实付费 API 冒烟：已用真实 Key 验证 DeepSeek 直连与主备路由（文本/生图）；
+  Agent Plan 新额度仍以 12-24 之后复测为准。
 - 本地未跑浏览器自动化；前端以 `node --check` + ESM 图链接/求值测试验证。

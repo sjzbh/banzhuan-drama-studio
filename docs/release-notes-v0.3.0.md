@@ -21,7 +21,10 @@
 ## 测试与限制
 
 - Linux CI 运行 compileall、unittest、JS 语法/模块图与 API 文档漂移检查。
-- 测试使用 Fake Ark / Fake DeepSeek；本轮未用真实付费 API 做回归。
-- 60–90 秒演示视频的脚本在 `docs/DEMO.md`，待录制后作为 Release Asset 上传。
+- 单元测试使用 Fake Ark / Fake DeepSeek；另做了真实 Key 冒烟：
+  DeepSeek 直连、失效主 Key 后自动切换 Ark 文本、ComfyUI 不可达时自动切换
+  Seedream 生图。
+- 75 秒全流程演示视频已上传 Release Asset，可直接在 README 播放；
+  镜头表与录制边界见 `docs/DEMO.md`。
 
 完整变更见 [CHANGELOG.md](../CHANGELOG.md)。

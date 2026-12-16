@@ -48,9 +48,12 @@ API Key（或把文本供应商切到方舟）。Agent Plan Key 可选，主通�
 
 ## 演示视频与下载
 
-- 60–90 秒真实全流程演示：分镜与旁白脚本在 [docs/DEMO.md](docs/DEMO.md)；
-  成片按计划放在 Release Assets（`banzhuan-demo-v0.3.0.mp4`），不放进 Git 主历史。
-  仓库里只保留可复核的镜头表；录制完成前请不要把资产链接当作已存在。
+- 75 秒真实全流程演示视频：[点击播放](https://github.com/sjzbh/banzhuan-drama-studio/releases/download/v0.3.0/banzhuan-demo-v0.3.0.mp4)；
+  镜头表与录制说明在 [docs/DEMO.md](docs/DEMO.md)。演示项目是真实已完成项目
+  「长兄赠我余温 · 重制」，从章节到质量门禁再到真实成片的界面与成片都来自实际数据。
+
+  [![75 秒演示视频](docs/demo-poster.jpg)](https://github.com/sjzbh/banzhuan-drama-studio/releases/download/v0.3.0/banzhuan-demo-v0.3.0.mp4)
+
 - Windows / macOS 便携版：[全部 Release](https://github.com/sjzbh/banzhuan-drama-studio/releases/latest)。
   Windows 包内置 ffmpeg；许可证与源码获取说明见
   [packaging/FFMPEG-NOTICE.txt](packaging/FFMPEG-NOTICE.txt)。
@@ -130,7 +133,7 @@ python tools/check_api_docs.py          # 改了路由后加 --write 更新 mani
 - [HTTP API 与自动生成的索引](docs/API.md)
 - [整体架构与任务队列](docs/ARCHITECTURE.md)
 - [配音边界与口型路线](docs/LIPSYNC.md)
-- [60–90 秒演示脚本](docs/DEMO.md)
+- [75 秒演示视频脚本与录制说明](docs/DEMO.md)
 - [长版功能说明](docs/README-FULL.md)
 
 ## License
