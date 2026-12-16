@@ -40,7 +40,8 @@
 - `awesome-*` 收录 PR：已提交三份，等待维护者审核（awesome-ai-drama #5、
   awesome-ai-short-drama #9、awesome-manyu #5）。
 - 真实付费 API 冒烟：已用真实 Key 验证 DeepSeek 直连与主备路由（文本/生图）；
-  Agent Plan 新额度仍以 12-24 之后复测为准。
+  据 2026-12-16 账户状态，Agent Plan 的图像/视频额度已耗尽，语言模型及其他模型
+  仍有额度；后续真实生图/视频需恢复额度，或配置普通方舟 Key 走主备回退。
 - 浏览器自动化：演示录制已用 Chrome headless + CDP 跑通；前端回归仍保留
   `node --check` + ESM 图链接/求值测试，UI 自动化未纳入默认 CI。
 
