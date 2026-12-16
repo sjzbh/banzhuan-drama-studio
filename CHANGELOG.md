@@ -41,4 +41,10 @@
   awesome-ai-short-drama #9、awesome-manyu #5）。
 - 真实付费 API 冒烟：已用真实 Key 验证 DeepSeek 直连与主备路由（文本/生图）；
   Agent Plan 新额度仍以 12-24 之后复测为准。
-- 本地未跑浏览器自动化；前端以 `node --check` + ESM 图链接/求值测试验证。
+- 浏览器自动化：演示录制已用 Chrome headless + CDP 跑通；前端回归仍保留
+  `node --check` + ESM 图链接/求值测试，UI 自动化未纳入默认 CI。
+
+### 仓库历史
+- 2026-12-16：用 `git filter-repo` 从所有 refs 移除 27 个已不再使用的历史媒体路径
+  （各路径最大版本合计约 29 MB），保留当前文档/演示仍在引用的资产；随后强推
+  `main` 与 `v0.1.0` / `v0.2.0` / `v0.3.0` 标签。旧克隆需重新 fetch/rebase。
