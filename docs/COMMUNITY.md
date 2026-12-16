@@ -1,10 +1,15 @@
 # 冷启动与收录 PR 清单
 
-当前状态（本地整改完成时）：
+当前状态（2026-12-16）：
 
-- 演示视频：脚本已写好（[DEMO.md](DEMO.md)），**尚未录制上传**；
-- 公开仓库推送：本地改动尚未 push，需要作者在有权限的机器上推送并创建 v0.3.0；
-- 外部收录 PR：未提交（需要 GitHub 账号与上述发布物就绪）。
+- 演示视频：75 秒成片已上传 Release（`banzhuan-demo-v0.3.0.mp4`），录制说明见
+  [DEMO.md](DEMO.md)；
+- 公开仓库：`main` 与 `v0.3.0` tag 已推送，Release 三平台资产齐全，CI 通过；
+- About / topics：已补 `manju`、`comic-drama`、`ai-short-drama`、`mcp`；
+- 外部收录 PR（等待维护者审核）：
+  - [awesome-ai-drama #5](https://github.com/DU8866-nice/awesome-ai-drama/pull/5)
+  - [awesome-ai-short-drama #9](https://github.com/PAMPAS-Lab/awesome-ai-short-drama/pull/9)
+  - [awesome-manyu #5](https://github.com/TWO-ICE/awesome-manyu/pull/5)
 
 ## 推荐顺序
 
@@ -20,11 +25,11 @@
 > ffmpeg 合成 → 质量门禁；数据是 Markdown + JSON，带持久化 SQLite 任务队列与
 > 轻量 stdio MCP Server。附 Windows/macOS 便携包与 60–90 秒演示。
 
-待投递目标：
+已投递目标：
 
 - `DU8866-nice/awesome-ai-drama`
 - `PAMPAS-Lab/awesome-ai-short-drama`
-- `awesome-manyu`（确认仓库所有者后按同样文案提交）
+- `TWO-ICE/awesome-manyu`
 
 ## 反馈循环
 
