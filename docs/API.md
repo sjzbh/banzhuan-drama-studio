@@ -58,6 +58,8 @@
 | POST | `/api/episodes/{id}/chains/{chainId}/generate` |
 | GET | `/api/episodes/{id}/chapter` |
 | POST | `/api/episodes/{id}/compose` |
+| GET | `/api/episodes/{id}/contracts` |
+| POST | `/api/episodes/{id}/contracts/validate` |
 | GET | `/api/episodes/{id}/costs` |
 | POST | `/api/episodes/{id}/delivery` |
 | GET | `/api/episodes/{id}/keyframes` |
@@ -80,6 +82,7 @@
 | POST | `/api/episodes/{id}/scenes/poll` |
 | POST | `/api/episodes/{id}/scenes/reorder` |
 | POST | `/api/episodes/{id}/scenes/validate` |
+| POST/PUT/DELETE | `/api/episodes/{id}/scenes/{sceneId}/contract` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/first-frame/from-prev-last` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/frame-candidates/clear` |
 | DELETE | `/api/episodes/{id}/scenes/{sceneId}/frame-candidates/{role}/{imageId}` |
@@ -988,6 +991,31 @@ PUT /api/episodes/{id}   {"directorStyle": "ang-lee"}
 - 调色 / 其他脚本：`python -m darkroom.director_styles compose <key> --stage grade`。
 - 详见 `docs/DIRECTOR_STYLES.md`。
 
+## 镜头契约 / 连续性账本
+
+```http
+GET    /api/episodes/{id}/contracts?stage=preflight|postflight|both
+POST   /api/episodes/{id}/contracts/validate
+PUT    /api/episodes/{id}/scenes/{sceneId}/contract
+POST   /api/episodes/{id}/scenes/{sceneId}/contract
+DELETE /api/episodes/{id}/scenes/{sceneId}/contract
+```
+
+- `GET /contracts` 返回只读审计 `{"state": ...}`：`summary`（sceneCount / declaredContracts /
+  explicitContracts / generatedContracts / inferredContracts / contractErrors / contractWarnings /
+  continuityErrors / continuityWarnings / timeJumps / wardrobeChanges / propChanges / axisFlips /
+  locationJumps / anchorDrifts / frameDrifts 等）、`scenes[]`、`ledger[]`、`issues[]`、
+  `preflight`、`postflight`（`stage=both` 时）与 `savedLedgerUpdatedAt`。
+- `POST /contracts/validate` body `{"stage": "preflight"|"postflight"|"both", "refreshLedger": true}`：
+  `refreshLedger=true` 把账本写回 `episode.continuityLedger`；`summary.errors == 0` 返回 200，
+  否则 422（响应体仍含完整 state）。
+- `PUT/POST .../contract` body 直接是契约对象，或包一层 `{"contract": {...}}`；保存前校验原始契约，
+  非法枚举/结构返回 400（含「镜头契约校验未通过」），成功后规整为 `source=explicit` 并刷新账本，
+  返回 `{"episode": ...}`。
+- `DELETE .../contract` 清除契约，回到从镜头字段自动推导（`source=inferred`）。
+- 契约字段、连续性规则、preflight/postflight 问题码与豁免条件详见
+  [SHOT_CONTRACT.md](SHOT_CONTRACT.md)。
+
 ## 质量门禁 / 交付 / 成本（P5）
 
 ```http
@@ -1004,9 +1032,11 @@ GET  /api/episodes/{id}/costs
 {"mode": "preflight"}
 ```
 
-- `preflight`：生成前的身份/资产/画风/许可/连续性/时长检查；错误阻断，警告可见。
+- `preflight`：生成前的身份/资产/画风/镜头契约/许可/连续性/时长检查；错误阻断，警告可见。
 - `delivery`：额外要求每个分镜已有视频、最终成片存在、无未知许可、无 `profile=private`。
-- 返回 `ready`、`errors`、`warnings`、`gates[]`、`issues[]`。有错误时 HTTP 422（报告仍在响应体）。
+- 返回 `ready`、`errors`、`warnings`、`gates[]`、`issues[]`，以及 `shotContractChecks`
+  （契约检查摘要/问题）与 `continuityChecks`（连续性账本/各类跳变计数/问题）。有错误时 HTTP 422
+  （报告仍在响应体）。
 - `gag3d` 剧集在 **开启喜剧变形能力**（`settings.gagEnabled=true`）后，preflight 时多跑一道
   **表情软检查**（门禁 `expression`）：挑有梗、有关键帧的镜头让视觉模型读一遍，只出 warning；
   最多 4 镜、按 `(imageId, mtime)` 缓存、需要 `vision_audit=true` 和 DeepSeek Key。

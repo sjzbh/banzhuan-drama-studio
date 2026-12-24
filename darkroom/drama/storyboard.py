@@ -28,6 +28,7 @@ from .. import timing as timing_layer
 from .. import keyframe_chain
 from .. import situation as situation_layer
 from .. import semantic as semantic_layer
+from .. import shot_contract as shot_contract_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -355,6 +356,9 @@ class StoryboardMixin:
         prop_locks, prop_banned = prop_lock_lines(episode, scene)
         if prop_banned:
             negative = "；".join(part for part in (negative, "；".join(prop_banned)) if part)
+        contract_block = shot_contract_layer.prompt_block(
+            shot_contract_layer.contract_of(scene, episode)
+        )
         return "\n".join(
             part for part in (
                 "单帧关键画面，电影级构图，画面只表现一个瞬间，不要多格/分镜排版/漫画格。",
@@ -364,6 +368,7 @@ class StoryboardMixin:
                 frame_content,
                 timing_lock,
                 framing_lock,
+                contract_block,
                 tone_lock,
                 f"场景：{scene.get('setting') or ''}",
                 *prop_locks,
@@ -647,6 +652,22 @@ class StoryboardMixin:
                 key=lambda item: int(item.get("index") or 0),
             )
             for scene in scenes:
+                contract_check = shot_contract_layer.preflight_scene(
+                    scene, episode, include_staging=False
+                )
+                if contract_check["errors"]:
+                    raise ValueError(
+                        shot_contract_layer.blocking_message(
+                            contract_check["issues"], "生成关键帧"
+                        )
+                    )
+                for warning in contract_check["warnings"]:
+                    deferred_warnings.append(
+                        (
+                            f"{scene.get('id')}：{warning['message']}",
+                            f"{scene.get('id')}「{scene.get('title') or ''}」：{warning['message']}",
+                        )
+                    )
                 refs: list[str] = []
                 for name in scene.get("characters") or []:
                     member = cast_by_name.get(str(name))
@@ -1616,6 +1637,16 @@ class StoryboardMixin:
             scene["keyframeStatus"] = "selected"
             scene["updated"] = now_iso()
             self._sync_scene_keyframe_fields(scene)
+            contract_post = shot_contract_layer.postflight_scene(
+                scene, episode, config=self.config, library=self.library
+            )
+            scene["contractCheck"] = {
+                "stage": "postflight",
+                "checkedAt": now_iso(),
+                "ok": contract_post["ok"],
+                "source": contract_post["contract"].get("source"),
+                "issues": contract_post["issues"],
+            }
             if source == "auto":
                 scene["autoPickedFrame"] = str(image_id)
             self._save(episode)
@@ -2038,6 +2069,12 @@ class StoryboardMixin:
                 f"场景一致性（所有镜头必须保持）：{brief['setting'] or '按节拍 summary 推导'}\n"
                 f"{shot_budget_line(*_prompt_budget(beat))}\n"
                 f"导演计划（必须遵守）：{json.dumps(beat.get('director') or {}, ensure_ascii=False)}\n"
+                "镜头契约（可选）：每镜可写 contract 字段锁定 cameraAngle / focalLengthMm / cameraMove / "
+                "axis.screenDirection / lighting.timeOfDay / lighting.sources / lighting.direction / "
+                "location.anchors / cast[name,wardrobe,screenSide,facing] / props[name,state,holder] / "
+                "action{entry,exit,main} / dialogue[speaker,delivery,emotion]；程序会自动从 shotSize/camera/"
+                "action/entryState/exitState 推导其余字段，只在需要额外锁定站位、服装、道具归属、时段光线或轴线时写 contract，"
+                "且不能与已有字段矛盾。\n"
                 f"前后节拍与上一镜：{json.dumps(neighbors, ensure_ascii=False)}\n"
                 f"已使用动作：{json.dumps(context['usedActions'], ensure_ascii=False)}\n"
                 f"已用过的手部母题（本镜不要再用，通用小动作全章最多一次）：{('、'.join(used_motifs) if used_motifs else '无')}\n"
@@ -2298,6 +2335,17 @@ class StoryboardMixin:
                     "error": "",
                     "created": created_at,
                 }
+                scene["contract"] = shot_contract_layer.build_contract(scene, episode, shot=item)
+                contract_check = shot_contract_layer.preflight_scene(scene, episode)
+                if contract_check["issues"]:
+                    scene["contractIssues"] = [
+                        {
+                            "level": issue["level"],
+                            "code": issue["code"],
+                            "message": issue["message"],
+                        }
+                        for issue in contract_check["issues"]
+                    ]
                 scenes.append(scene)
                 created_ids.append(scene_id)
                 created_seconds += shot_duration
@@ -2442,6 +2490,7 @@ class StoryboardMixin:
             episode["updated"] = now_iso()
             self._auto_link_cast(episode)
             self._normalize_scene_cast(episode)
+            episode["continuityLedger"] = shot_contract_layer.ledger_payload(episode)
             self._save(episode)
             new_scene_ids = list(created_ids)
             has_dialogue = any(
@@ -2528,6 +2577,9 @@ class StoryboardMixin:
                     "beatIntent": brief.get("intent") or "",
                     "beatDialogue": brief.get("dialogue") or [],
                     "setting": brief.get("setting") or "",
+                    "contract": shot_contract_layer.prompt_block(
+                        shot_contract_layer.contract_of(scene, episode)
+                    ),
                 }
                 for scene in batch
             ]
@@ -2546,7 +2598,8 @@ class StoryboardMixin:
                 + (f"{situation_line}\n" if situation_line else "")
                 + (f"{narration_block}\n" if narration_block else "")
                 + "只输出本批这几个 SCENE ID 的结果，按 SCENE ID 逐场输出剧本和 videoPrompt。"
-                "videoPrompt 要表达节拍 intent，不要把 summary 逐句翻译成画面；台词只能来自输入 dialogue。只输出 JSON。\n"
+                "videoPrompt 要表达节拍 intent，不要把 summary 逐句翻译成画面；台词只能来自输入 dialogue。\n"
+                "每个镜头的 contract 是硬约束：景别/机位/运镜、轴线方向、角色站位与服装、道具归属、时段光线、动作起止必须遵守，不要在 videoPrompt 里改掉。只输出 JSON。\n"
                 "叙述规则（硬约束）：\n"
                 "1. 剧本里不许出现【旁白】/画外音/OS 段落；没有输入台词就只写【动作】【表演】【镜头】。\n"
                 "2. 画面内文字（招牌/报纸/告示/票根）每场最多 1 条、每条 ≤12 字，写进【镜头】或【动作】，不要写成台词。\n"

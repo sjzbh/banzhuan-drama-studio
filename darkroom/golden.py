@@ -1,12 +1,14 @@
 """离线黄金集回归：固定夹具 → 稳定指标报告。
 
-覆盖四类可量化信号（全部本地只读、零付费 API）：
+覆盖五类可量化信号（全部本地只读、零付费 API）：
 
 - 成本：账本花费、生成/可用秒数、元/可用秒、每分钟成片、重抽与返工率；
 - 质量门：preflight / delivery 的 ready、errors、各门状态与问题码计数；
 - 身份命中：镜头评级（A/B/C/F）、身份可用线、景别与镜头语言是否一致；
 - 可用窗口：运动曲线 → 动作起点、有效占比、建议 use 窗口；
-- 关键帧：首尾帧一致性分数/结论与画风色板接近度。
+- 关键帧：首尾帧一致性分数/结论与画风色板接近度；
+- 镜头契约与连续性账本：每镜契约摘要（来源/景别/焦段/运镜/时段/问题码）、
+  连续性账本与时段跳/换装/道具/轴线/锚点/首尾帧漂移计数。
 
 夹具目录（默认 ``tests/golden``）包含一个最小 vault、固定 PNG 样本、
 ``scoring.json / motion.json / keyframes.json`` 等输入与 ``expected.json``。
@@ -27,6 +29,7 @@ from typing import Any
 from .config import Config
 from .frame_check import compare as compare_frames
 from .motion import analyze_curve
+from . import shot_contract as shot_contract_layer
 from .pipeline import EpisodeService
 from .quality import QualityGateService
 from .scoring import (
@@ -231,10 +234,16 @@ def run_regression(golden_dir: Path | str = DEFAULT_GOLDEN_DIR) -> dict[str, Any
         for mode in quality_cfg.get("modes") or ["preflight", "delivery"]:
             quality[str(mode)] = _quality_metrics(quality_service.audit(episode_id, str(mode)))
 
+        contract_episode = episodes.get(episode_id)
+        contracts = shot_contract_layer.golden_metrics(
+            contract_episode, config=config, library=library
+        )
+
     return {
         "schemaVersion": 1,
         "costs": costs,
         "quality": quality,
+        "contracts": contracts,
         "scoring": _scoring_metrics(scoring_cfg),
         "motion": _motion_metrics(motion_cfg),
         "keyframes": _keyframe_metrics(golden, keyframe_cfg),
@@ -396,6 +405,21 @@ def format_report(report: dict[str, Any]) -> str:
         lines.append(
             f"[质量门] {mode} ready={item.get('ready')} errors={item.get('errors')} "
             f"warnings={item.get('warnings')} issues={issue_text}"
+        )
+
+    contracts = report.get("contracts") or {}
+    contract_summary = contracts.get("summary") or {}
+    if contract_summary:
+        lines.append(
+            f"[镜头契约] {contract_summary.get('sceneCount', 0)} 镜：声明 "
+            f"{contract_summary.get('declaredContracts', 0)}"
+            f"（显式 {contract_summary.get('explicitContracts', 0)} / 生成 {contract_summary.get('generatedContracts', 0)}）"
+            f" / 推导 {contract_summary.get('inferredContracts', 0)}；"
+            f"错误 {contract_summary.get('errors', 0)} 警告 {contract_summary.get('warnings', 0)}；"
+            f"账本 {len(contracts.get('ledger') or [])} 行；"
+            f"时段跳 {contract_summary.get('timeJumps', 0)} / 换装 {contract_summary.get('wardrobeChanges', 0)}"
+            f" / 道具 {contract_summary.get('propChanges', 0)} / 轴线 {contract_summary.get('axisFlips', 0)}"
+            f" / 锚点 {contract_summary.get('anchorDrifts', 0)}"
         )
 
     scoring = report.get("scoring") or {}

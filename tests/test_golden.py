@@ -116,6 +116,38 @@ class GoldenRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(palette["matches"], 90.0)
         self.assertLessEqual(palette["mismatch"], 60.0)
 
+        contracts = report["contracts"]
+        self.assertEqual(contracts["episodeId"], "ep-golden")
+        self.assertEqual(contracts["issues"], [])
+        csummary = contracts["summary"]
+        self.assertEqual(csummary["sceneCount"], 2)
+        self.assertEqual(csummary["inferredContracts"], 2)
+        self.assertEqual(csummary["declaredContracts"], 0)
+        self.assertEqual(csummary["errors"], 0)
+        self.assertEqual(csummary["warnings"], 0)
+        for key in (
+            "timeJumps",
+            "wardrobeChanges",
+            "propChanges",
+            "axisFlips",
+            "locationJumps",
+            "anchorDrifts",
+            "frameDrifts",
+        ):
+            self.assertEqual(csummary[key], 0)
+        contract_scenes = {row["id"]: row for row in contracts["scenes"]}
+        self.assertEqual(contract_scenes["s1"]["source"], "inferred")
+        self.assertEqual(contract_scenes["s1"]["shotSize"], "中景")
+        self.assertEqual(contract_scenes["s1"]["focalLengthMm"], 35)
+        self.assertEqual(contract_scenes["s1"]["cameraMove"], "push_in")
+        self.assertEqual(contract_scenes["s1"]["timeOfDay"], "night")
+        self.assertEqual(contract_scenes["s2"]["shotSize"], "中近景")
+        self.assertEqual(contract_scenes["s2"]["focalLengthMm"], 50)
+        self.assertEqual(contract_scenes["s2"]["timeOfDay"], "unknown")
+        self.assertEqual([row["id"] for row in contracts["ledger"]], ["s1", "s2"])
+        self.assertEqual(contracts["ledger"][0]["locationId"], "SCN-0001")
+        self.assertEqual(contracts["ledger"][0]["cast"][0]["name"], "织雪")
+
     def test_fixture_directory_stays_read_only(self):
         before = _snapshot(DEFAULT_GOLDEN_DIR)
         run_regression(DEFAULT_GOLDEN_DIR)
@@ -144,6 +176,7 @@ class GoldenRegressionTests(unittest.TestCase):
         self.assertEqual(human.returncode, 0, human.stderr)
         self.assertIn("结果：PASS", human.stdout)
         self.assertIn("元/可用秒", human.stdout)
+        self.assertIn("[镜头契约]", human.stdout)
         self.assertIn("[身份/评级]", human.stdout)
         self.assertIn("[可用窗口]", human.stdout)
 

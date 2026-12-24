@@ -27,6 +27,7 @@ from .. import speech as speech_layer
 from .. import timing as timing_layer
 from .. import frame_check
 from .. import voice_style
+from .. import shot_contract as shot_contract_layer
 from ..seed_audio import SeedAudioClient, extract_audio
 from .. import composite as composite_layer
 from .. import graphic as graphic_layer
@@ -311,6 +312,11 @@ class QaMixin:
             # 镜头语言的几何检查：距离/间距/遮挡/画幅与景别是否自洽。
             # 拆镜模型显式给了 staging 就按 error 拦住；靠文字推断的只报警告。
             for item in validate_scene_staging(scene, episode):
+                add(item["level"], scene_id, item["code"], item["message"])
+            # 镜头契约结构校验（staging 已在上一行单独检查，不重复报几何问题）。
+            for item in shot_contract_layer.preflight_scene(
+                scene, episode, include_staging=False
+            )["issues"]:
                 add(item["level"], scene_id, item["code"], item["message"])
             beat = beats_by_id.get(str(scene.get("beatId") or ""))
             if beat is not None and not str(beat.get("sourceText") or "").strip():

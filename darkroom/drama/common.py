@@ -1664,6 +1664,9 @@ BREAKDOWN_SYSTEM_PROMPT = """BREAKDOWN_V1
     - 两人相距 2.5m 以上（长桌两端、隔着房间）→ 不许写中近景同框；改 ①低机位沿轴长焦压缩 ②反打单人 ③沿轴推轨；
     - 9:16 竖屏双人不要并置，改前后纵深、上下站位或过肩；
     - 中间物只吃画面下缘预算，不会让人物变小：桌子保留、头高不变。
+16. 可选 contract（镜头契约，服务端会规范化并写入分镜，用于连续性与生成前后校验）：只在需要额外锁定站位/服装/道具归属/时段光线/轴线时给；其余字段程序会从 shotSize/camera/action/entryState/exitState 自动推导。给了就必须与上面字段自洽。
+    contract 可用字段：cameraAngle（eye_level/high_angle/low_angle/over_shoulder/pov/side/back/top_down）、focalLengthMm（12–300）、cameraMove（fixed/push_in/pull_out/pan_left/pan_right/tilt_up/tilt_down/track/handheld）、axis{screenDirection,line}、lighting{timeOfDay,sources,direction}、location{sceneAssetId,name,anchors}、cast[{name,wardrobe,lookId,screenSide,facing}]、props[{name,state,holder}]、action{entry,exit,main}、dialogue[{speaker,delivery,emotion}]。
+    screenSide 用 left/right/center；facing 用 left/right/toward/away/three_quarter；timeOfDay 用 dawn/morning/noon/afternoon/dusk/night/unknown；props.state 用 held/on_table/worn/carried/present/missing/unknown。没有把握的字段直接省略，不要瞎填。
 
 JSON schema：
 {
@@ -1679,6 +1682,15 @@ JSON schema：
       "readableText": ["逍遥"],
       "shotSize": "大远景转全景",
       "staging": {"distance": 1.5, "separation": 1.5, "between": "table", "angle": "three_quarter"},
+      "contract": {
+        "cameraAngle": "high_angle",
+        "cameraMove": "tilt_down",
+        "axis": {"screenDirection": "toward_camera"},
+        "lighting": {"timeOfDay": "dusk", "sources": ["夕阳"], "direction": "back"},
+        "location": {"anchors": ["山门", "石碑"]},
+        "cast": [],
+        "props": []
+      },
       "camera": "航拍缓慢下压 + 前推，末段停稳",
       "action": "外部航拍：机位在云海上侧后方，只看到飞行器外壳与舷窗，看不到舱内，允许无人",
       "performance": "无人出镜（外部视角，看不到舱内）；云絮被尾部喷流推散，浮尘在逆光中缓慢漂移",
@@ -1759,6 +1771,7 @@ SCRIPT_SYSTEM_PROMPT = """SCRIPTIFY_V1
 4. 严格复用给定的角色名和身份码，不新增角色，不改变身份、年龄、发型和固定服装；如果剧情需要换装，先保持现有造型，不要自行发明。
 5. 不引用真实影视作品、演员、品牌、标志性台词或可识别 IP；不写露骨性内容、血腥细节和仇恨内容。
 6. 输出必须覆盖输入中的每个 scene id；script 不超过 2000 字，videoPrompt 不低于 180 字、不超过 1200 字。
+7. 每个镜头输入里可能带 contract（镜头契约）：景别/机位/运镜、轴线方向、角色站位与服装、道具归属、时段光线、动作起止都要照它写进 videoPrompt 和 script，不要改写或遗漏；contract 为空时按现有分镜字段写。
 
 JSON schema：
 {

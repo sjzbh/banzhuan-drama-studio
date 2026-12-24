@@ -27,6 +27,8 @@ from . import voice as voice_layer
 from . import speech as speech_layer
 from . import timing as timing_layer
 from . import situation as situation_layer
+from . import shot_contract as shot_contract_layer
+from .shot_contract import ShotContractMixin
 from .situation import SituationMixin
 from . import keyframe_chain
 from .keyframe_chain import KeyframeChainMixin
@@ -111,6 +113,7 @@ class EpisodeService(
     CastingMixin,
     RenderMixin,
     QaMixin,
+    ShotContractMixin,
     SituationMixin,
     KeyframeChainMixin,
 ):
@@ -1117,6 +1120,14 @@ class EpisodeService(
                         {"level": item["level"], "code": item["code"], "message": item["message"]}
                         for item in issues
                     ]
+                contract_issues = shot_contract_layer.preflight_scene(scene, data)["issues"]
+                if contract_issues:
+                    scene["contractIssues"] = [
+                        {"level": item["level"], "code": item["code"], "message": item["message"]}
+                        for item in contract_issues
+                    ]
+                else:
+                    scene.pop("contractIssues", None)
         for location in data.get("locations", []):
             if not isinstance(location, dict):
                 continue
@@ -1339,6 +1350,7 @@ class EpisodeService(
             if "props" in data:
                 episode["props"] = _normalize_props(data.get("props"))
             raw_scenes = data.get("scenes")
+            contract_touched = False
             if isinstance(raw_scenes, list):
                 by_id = {scene.get("id"): scene for scene in episode.get("scenes", [])}
                 for patch in raw_scenes:
@@ -1349,6 +1361,24 @@ class EpisodeService(
                         continue
                     if "prompt" in patch:
                         scene["prompt"] = str(patch.get("prompt") or "").strip()[:2400]
+                    if "contract" in patch:
+                        raw_contract = patch.get("contract")
+                        if raw_contract in (None, "", {}):
+                            scene.pop("contract", None)
+                        elif isinstance(raw_contract, dict):
+                            contract_errors = shot_contract_layer.raw_contract_errors(
+                                scene, raw_contract, episode
+                            )
+                            if contract_errors:
+                                raise ValueError(
+                                    shot_contract_layer.blocking_message(contract_errors, "保存")
+                                )
+                            scene["contract"] = shot_contract_layer.normalize_contract(
+                                raw_contract, scene, episode, source="explicit"
+                            )
+                        else:
+                            raise ValueError("镜头契约必须是 JSON 对象")
+                        contract_touched = True
                     if "videoPrompt" in patch:
                         scene["videoPrompt"] = str(patch.get("videoPrompt") or "").strip()[:2200]
                     if "script" in patch:
@@ -1454,5 +1484,7 @@ class EpisodeService(
                         scene["dialogue"] = dialogue[:8]
                     if "selected" in patch:
                         scene["selected"] = bool(patch.get("selected"))
+            if contract_touched:
+                episode["continuityLedger"] = shot_contract_layer.ledger_payload(episode)
             self._save(episode)
             return self._public(episode)

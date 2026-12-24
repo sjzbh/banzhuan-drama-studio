@@ -116,7 +116,7 @@
 | `web/assets/modules/store.js` | `state.film.animatic` / `state.film.animaticBusy` |
 | `web/assets/modules/events.js` | 预演卡事件绑定：生成/确认/撤销/要求确认、时间线 change 委托、批注增删、审看结论与重新导出 |
 | `web/assets/modules/library.js` | 设置弹窗「付费生成前要求确认预演」`#setting-require-animatic-confirm` |
-| `web/assets/modules/voice.js` | `saveFilmStoryboard` 保存分镜后同步刷新预演状态；质量门弹窗说明十道门 |
+| `web/assets/modules/voice.js` | `saveFilmStoryboard` 保存分镜后同步刷新预演状态；质量门弹窗说明十一道门（含镜头契约与连续性） |
 | `web/assets/styles.css` | 文件末尾「流程桌面 · FLOW DESKTOP」段：`.flow-desktop`、`.flow-tile*`（6 列网格）、`.flow-links`、`.flow-window*`、`.flow-snap-*`；预演卡 `.film-animatic-*` |
 | `darkroom/animatic.py` | 预演生成、`content_digest`、`state`、`confirmation_record`、`require_confirmed`、`merge_edits`、`plan_audio`、`_build_audio_track`、`comment_record`/`delete_comment`、`review_record`、`export_otio`/`export_fcpxml`/`export_edl`/`export_shotlist_csv`/`write_exports`、2.5D HTML/ffmpeg 渲染 |
 | `darkroom/pipeline.py` | `animatic` / `animatic_state` / `confirm_animatic` / `clear_animatic_confirm` / `guard_animatic` / `update_animatic_timeline` / `add_animatic_comment` / `delete_animatic_comment` / `review_animatic` / `export_animatic`、`update` 接受 `requireAnimaticConfirm` |

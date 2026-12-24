@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import animatic as animatic_layer
+from . import shot_contract as shot_contract_layer
 from .config import Config
 from .gag import GAG_MOVES, check_expression, gag_enabled, moves_in
 from .registry import Registry
@@ -31,6 +32,7 @@ GATE_LABELS = {
     "cast_identity": "角色身份 / IDENTITY",
     "scene_assets": "资产 / ASSETS",
     "style": "风格 / STYLE",
+    "shot_contract": "镜头契约 / SHOT CONTRACT",
     "license": "许可 / LICENSE",
     "continuity": "连续性 / CONTINUITY",
     "duration": "时长 / DURATION",
@@ -356,6 +358,28 @@ class QualityGateService:
                         f"分镜总时长 {total_duration:.0f}s 与目标 {target:.0f}s 偏差 {drift * 100:.0f}%",
                     )
 
+            # 镜头契约 + 连续性账本：结构/几何/服装/道具/轴线/时段/首尾帧漂移。
+            # 只读计算，不把账本写回 episode；需要落盘用 EpisodeService.refresh_continuity_ledger。
+            postflight_results = {
+                str(scene.get("id") or ""): shot_contract_layer.postflight_scene(
+                    scene, episode, config=self.config, library=self.library
+                )
+                for scene in scenes
+            }
+            contract_audit = shot_contract_layer.audit_episode(
+                episode, include_staging=True, postflight=postflight_results
+            )
+            for item in contract_audit["issues"]:
+                gate = "continuity" if item.get("kind") == "continuity" else "shot_contract"
+                self._add(
+                    gates,
+                    gate,
+                    str(item.get("level") or "warning"),
+                    str(item.get("code") or "contract"),
+                    str(item.get("message") or ""),
+                    str(item.get("sceneId") or ""),
+                )
+
             # Animatic 闸门：开启 requireAnimaticConfirm 时要求预演与当前分镜一致且已确认；
             # 未开启时只对“已生成但过期/未确认”的预演给可见警告，不阻断。
             animatic_state = animatic_layer.state(
@@ -406,6 +430,51 @@ class QualityGateService:
                 if profile in {"private", "internal", "私用"}:
                     self._add(gates, "delivery", "error", "private_blocked", "私用项目不能生成交付包")
 
+            contract_summary = contract_audit.get("summary") or {}
+            contract_items = []
+            for entry in contract_audit.get("scenes") or []:
+                contract = entry.get("contract") or {}
+                contract_items.append(
+                    {
+                        "sceneId": entry.get("sceneId"),
+                        "title": entry.get("title"),
+                        "source": entry.get("source"),
+                        "shotSize": contract.get("shotSize"),
+                        "cameraAngle": contract.get("cameraAngle"),
+                        "focalLengthMm": contract.get("focalLengthMm"),
+                        "cameraMove": contract.get("cameraMove"),
+                        "timeOfDay": (contract.get("lighting") or {}).get("timeOfDay"),
+                        "castCount": len(contract.get("cast") or []),
+                        "propCount": len(contract.get("props") or []),
+                        "issues": entry.get("issues") or [],
+                    }
+                )
+            shot_contract_checks = {
+                "checked": int(contract_summary.get("sceneCount") or 0),
+                "declared": int(contract_summary.get("declaredContracts") or 0),
+                "explicit": int(contract_summary.get("explicitContracts") or 0),
+                "generated": int(contract_summary.get("generatedContracts") or 0),
+                "inferred": int(contract_summary.get("inferredContracts") or 0),
+                "errors": int(contract_summary.get("contractErrors") or 0),
+                "warnings": int(contract_summary.get("contractWarnings") or 0),
+                "items": contract_items,
+                "issues": contract_audit.get("contractIssues") or [],
+            }
+            continuity_checks = {
+                "entries": len(contract_audit.get("ledger") or []),
+                "errors": int(contract_summary.get("continuityErrors") or 0),
+                "warnings": int(contract_summary.get("continuityWarnings") or 0),
+                "timeJumps": int(contract_summary.get("timeJumps") or 0),
+                "wardrobeChanges": int(contract_summary.get("wardrobeChanges") or 0),
+                "propChanges": int(contract_summary.get("propChanges") or 0),
+                "axisFlips": int(contract_summary.get("axisFlips") or 0),
+                "locationJumps": int(contract_summary.get("locationJumps") or 0),
+                "anchorDrifts": int(contract_summary.get("anchorDrifts") or 0),
+                "frameDrifts": int(contract_summary.get("frameDrifts") or 0),
+                "ledger": contract_audit.get("ledger") or [],
+                "issues": contract_audit.get("continuityIssues") or [],
+            }
+
             gate_list = list(gates.values())
             errors = sum(item["errors"] for item in gate_list)
             warnings = sum(item["warnings"] for item in gate_list)
@@ -423,6 +492,8 @@ class QualityGateService:
                 "gates": gate_list,
                 "issues": [issue | {"gate": gate["id"]} for gate in gate_list for issue in gate["issues"]],
                 "expressionChecks": expression_checks,
+                "shotContractChecks": shot_contract_checks,
+                "continuityChecks": continuity_checks,
             }
             atomic_write_json(self.dir / f"{re.sub(r'[^A-Za-z0-9_-]', '', episode_id)}.json", report)
             return report

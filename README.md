@@ -131,6 +131,7 @@ python tools/check_api_docs.py          # 改了路由后加 --write 更新 mani
 ## 更多文档
 
 - [HTTP API 与自动生成的索引](docs/API.md)
+- [镜头契约与连续性账本](docs/SHOT_CONTRACT.md)
 - [整体架构与任务队列](docs/ARCHITECTURE.md)
 - [配音边界与口型路线](docs/LIPSYNC.md)
 - [75 秒演示视频脚本与录制说明](docs/DEMO.md)

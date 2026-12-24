@@ -2749,7 +2749,7 @@ export async function openQualityModal() {
   openModal({
     kicker: "QUALITY / P5",
     title: `质量门禁 · ${episode.title || episode.id}`,
-    lede: "身份、项目、资产、画风、许可、连续性、时长、预演、表情、交付十道门。错误阻断，警告可见但不拦。",
+    lede: "身份、项目、资产、画风、镜头契约、许可、连续性、时长、预演、表情、交付十一道门。错误阻断，警告可见但不拦。",
     body: `<div id="quality-root"><p class="field-hint">正在体检…</p></div>`,
     wide: true,
     footer: `<span class="foot-note">交付包只包含成片/字幕/manifest；私用项目和未知许可会被拦截</span><div class="modal-foot-actions"><button type="button" class="button button-ghost" data-modal-close="1">关闭</button><button type="button" class="button button-accent" id="quality-deliver"${report?.ready && mode === "delivery" ? "" : " disabled"}>生成交付包</button></div>`,

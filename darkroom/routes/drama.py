@@ -303,6 +303,46 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
             self._json({"report": report}, status=200 if report["ready"] else 422)
             return True
 
+    if len(route) == 3 and route[0] == "episodes" and route[2] == "contracts" and method == "GET":
+        stage = str((query.get("stage") or ["preflight"])[0] or "preflight")
+        self._json({"state": self.app.episodes.shot_contract_state(route[1], stage=stage)})
+        return True
+
+    if (
+        len(route) == 4
+        and route[0] == "episodes"
+        and route[2] == "contracts"
+        and route[3] == "validate"
+        and method == "POST"
+    ):
+        data = self._read_json()
+        state = self.app.episodes.validate_shot_contracts(
+            route[1],
+            stage=str(data.get("stage") or "preflight"),
+            refresh_ledger=bool(data.get("refreshLedger")),
+        )
+        summary = state.get("summary") or {}
+        self._json(
+            {"state": state},
+            status=200 if int(summary.get("errors") or 0) == 0 else 422,
+        )
+        return True
+
+    if (
+        len(route) == 5
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "contract"
+        and method in {"PUT", "POST", "DELETE"}
+    ):
+        if method == "DELETE":
+            episode = self.app.episodes.update_scene_contract(route[1], route[3], None)
+        else:
+            data = self._read_json()
+            episode = self.app.episodes.update_scene_contract(route[1], route[3], data)
+        self._json({"episode": episode})
+        return True
+
     if len(route) == 3 and route[0] == "episodes" and route[2] == "delivery" and method == "POST":
         self._read_json()
         result = self.app.delivery.build(route[1])

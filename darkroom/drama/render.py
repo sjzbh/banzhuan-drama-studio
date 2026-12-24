@@ -27,6 +27,7 @@ from .. import speech as speech_layer
 from .. import timing as timing_layer
 from .. import motion as motion_layer
 from .. import keyframe_chain
+from .. import shot_contract as shot_contract_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -1039,6 +1040,11 @@ class RenderMixin:
         body = str(scene.get("videoPrompt") or scene.get("prompt") or "").strip()
         if body:
             lines.append("本镜：" + _inline_offscreen(body, names))
+        contract_block = shot_contract_layer.prompt_block(
+            shot_contract_layer.contract_of(scene, episode)
+        )
+        if contract_block:
+            lines.append(contract_block)
         # 道具必须写死外形：lean 模式以前完全不带道具卡，模型只看到"面包"两个字，
         # 就按常识画成金黄法棍——中世纪黑面包在它的先验里不存在。
         prop_locks, prop_banned = prop_lock_lines(episode, scene)
@@ -1166,6 +1172,11 @@ class RenderMixin:
         scene_names = [str(n) for n in scene.get("characters") or []]
         shot_body = _inline_offscreen(scene.get("videoPrompt") or scene.get("prompt") or "", scene_names)
         lines.append(f"新场景与动作：{shot_body}")
+        contract_block = shot_contract_layer.prompt_block(
+            shot_contract_layer.contract_of(scene, episode)
+        )
+        if contract_block:
+            lines.append(contract_block)
         if has_first_frame:
             lines.append(
                 "首帧锁：画面里的人、位置、坐站关系、朝向和机位必须与首帧一致；只允许首帧里已经出现的动作继续推进。"
@@ -1365,6 +1376,13 @@ class RenderMixin:
         settings: dict[str, Any],
         client: ArkClient,
     ) -> dict[str, Any]:
+        contract_check = shot_contract_layer.preflight_scene(
+            scene, episode, include_staging=False
+        )
+        if contract_check["errors"]:
+            raise ValueError(
+                shot_contract_layer.blocking_message(contract_check["issues"], "生成视频")
+            )
         cast_by_name = {member["name"]: member for member in episode.get("cast", [])}
         references: list[Path] = []
         bindings: list[str] = []
@@ -1628,6 +1646,13 @@ class RenderMixin:
                 raise KeyError("分镜不存在")
             if scene.get("trashed"):
                 raise ValueError("分镜已删除，不能生成")
+            contract_check = shot_contract_layer.preflight_scene(
+                scene, episode, include_staging=False
+            )
+            if contract_check["errors"]:
+                raise ValueError(
+                    shot_contract_layer.blocking_message(contract_check["issues"], "生成分段视频")
+                )
             raw_segments = [item for item in (scene.get("segments") or []) if isinstance(item, dict)]
             if not raw_segments:
                 raise ValueError("这一镜还没有关键帧链分段，先配置 segments（fromKeyframeId/toKeyframeId）")

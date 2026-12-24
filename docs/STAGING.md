@@ -2,6 +2,9 @@
 
 > 代码：`darkroom/staging.py`　测试：`tests/test_staging_geometry.py`
 > 入口：拆镜 schema 的 `staging` 字段 → `validate_scenes` 的生成前检查 → 首帧提示词的构图锁定
+> 与镜头契约联动：质量门的镜头契约 preflight 会附带 staging 几何错误（`include_staging`），
+> postflight 会用 `staging_derive(staging).feasible` 检查显式 staging 与契约景别是否矛盾
+> （`contract_staging_drift`，见 [SHOT_CONTRACT.md](SHOT_CONTRACT.md)）。
 
 ## 它解决什么问题
 

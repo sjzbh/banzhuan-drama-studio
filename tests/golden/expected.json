@@ -41,7 +41,9 @@
         "license": "fail",
         "project": "pass",
         "scene_assets": "pass",
-        "style": "pass"
+        "style": "pass",
+        "animatic": "pass",
+        "shot_contract": "pass"
       },
       "issueCounts": {
         "missing_final": 1,
@@ -65,7 +67,9 @@
         "license": "warn",
         "project": "pass",
         "scene_assets": "pass",
-        "style": "pass"
+        "style": "pass",
+        "animatic": "pass",
+        "shot_contract": "pass"
       },
       "issueCounts": {
         "unknown_license": 1
@@ -310,5 +314,89 @@
         }
       }
     ]
+  },
+  "contracts": {
+    "episodeId": "ep-golden",
+    "issues": [],
+    "ledger": [
+      {
+        "axisDirection": "unknown",
+        "cast": [
+          {
+            "name": "织雪",
+            "screenSide": "center",
+            "wardrobe": "固定造型 · i0001"
+          }
+        ],
+        "id": "s1",
+        "locationId": "SCN-0001",
+        "order": 1,
+        "props": [],
+        "timeOfDay": "night"
+      },
+      {
+        "axisDirection": "unknown",
+        "cast": [
+          {
+            "name": "织雪",
+            "screenSide": "center",
+            "wardrobe": "固定造型 · i0001"
+          }
+        ],
+        "id": "s2",
+        "locationId": "SCN-0001",
+        "order": 2,
+        "props": [],
+        "timeOfDay": "unknown"
+      }
+    ],
+    "scenes": [
+      {
+        "cameraAngle": "eye_level",
+        "cameraMove": "push_in",
+        "castCount": 1,
+        "focalLengthMm": 35,
+        "id": "s1",
+        "issueCodes": [],
+        "order": 1,
+        "propCount": 0,
+        "shotSize": "中景",
+        "source": "inferred",
+        "timeOfDay": "night"
+      },
+      {
+        "cameraAngle": "eye_level",
+        "cameraMove": "push_in",
+        "castCount": 1,
+        "focalLengthMm": 50,
+        "id": "s2",
+        "issueCodes": [],
+        "order": 2,
+        "propCount": 0,
+        "shotSize": "中近景",
+        "source": "inferred",
+        "timeOfDay": "unknown"
+      }
+    ],
+    "summary": {
+      "anchorDrifts": 0,
+      "axisFlips": 0,
+      "continuityErrors": 0,
+      "continuityWarnings": 0,
+      "contractErrors": 0,
+      "contractWarnings": 0,
+      "declaredContracts": 0,
+      "errors": 0,
+      "explicitContracts": 0,
+      "frameDrifts": 0,
+      "generatedContracts": 0,
+      "inferredContracts": 2,
+      "locationJumps": 0,
+      "propChanges": 0,
+      "sceneCount": 2,
+      "timeJumps": 0,
+      "wardrobeChanges": 0,
+      "warnings": 0
+    }
   }
 }

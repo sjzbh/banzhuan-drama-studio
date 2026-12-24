@@ -266,7 +266,7 @@ CLI 退出码：`0` 成功（包括无 ffmpeg 的 HTML 回退）；`2` 找不到
   - 自动化阶段 `keyframes` / `video`（动作「自动化阶段 ...」，仅在 `allowPaid=true` 时预检）
 - 闸门只拦付费的图片/视频入口；`prepare_cast`、场景/道具空镜、本地免费 `compose`
   不拦（避免本地合成和资产准备被误伤）。
-- 质量门（[P5_QUALITY_HEADLESS.md](P5_QUALITY_HEADLESS.md)）新增第 10 道门「预演 / ANIMATIC」：
+- 质量门（[P5_QUALITY_HEADLESS.md](P5_QUALITY_HEADLESS.md)）新增「预演 / ANIMATIC」门（现质量门共 11 道，含镜头契约与连续性账本）：
   - 该集强制确认时：`none → animatic_missing`、`stale → animatic_stale`、
     `ready → animatic_unconfirmed`（均为 error，阻断 preflight/delivery）；`confirmed` 通过。
   - 未强制确认时：`stale` 与 `ready` 只产生 warning，`none` 不产生 issue。
@@ -311,7 +311,7 @@ CLI 退出码：`0` 成功（包括无 ffmpeg 的 HTML 回退）；`2` 找不到
   CLI/工具包装器、无图片占位卡与元数据规整、空集。
 - `tests/test_animatic_flow.py`：digest 排除视觉字段、`none → ready → confirmed →
   stale → ready → confirmed` 生命周期、错误 digest / 空分镜 / 缺 manifest 校验、
-  全局设置与单集覆盖、付费生成入口闸门（不创建任务、不写账本）、质量门 10 道门状态、
+  全局设置与单集覆盖、付费生成入口闸门（不创建任务、不写账本）、质量门 11 道门状态、
   自动化付费阶段闸门，以及 HTTP 路由、`/animatic-media/` 预览/CSP/路径越权防护与
   设置/单集覆盖接口。
 - `tests/test_animatic2.py`：运镜/转场推断、时间线覆盖校验与清除、手调使确认/审看过期、

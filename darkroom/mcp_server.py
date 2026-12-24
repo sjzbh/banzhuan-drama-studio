@@ -146,7 +146,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "run_quality_gate",
-        "description": "对漫剧项目跑 9 道质量门禁，返回问题清单与是否可交付。",
+        "description": "对漫剧项目跑质量门禁（含镜头契约/连续性），返回问题清单与是否可交付。",
         "inputSchema": _schema(
             {
                 "id": {"type": "string"},
