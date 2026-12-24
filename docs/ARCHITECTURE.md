@@ -1,5 +1,8 @@
 # 架构（v0.3.0 整改后）
 
+> 流程口径以 [`docs/PIPELINE_CONSOLIDATION.md`](PIPELINE_CONSOLIDATION.md) 为准：
+> 生成时长与剪辑时长（`scene.useWindow`）解耦；事件 beat 与语义 beat 两级；关键帧链是主流程正式阶段。
+
 ## 1. 目录与职责
 
 ```text
