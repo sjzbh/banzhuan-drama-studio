@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from . import animatic as animatic_layer
 from .config import Config
 from .gag import GAG_MOVES, check_expression, gag_enabled, moves_in
 from .registry import Registry
@@ -33,6 +34,7 @@ GATE_LABELS = {
     "license": "许可 / LICENSE",
     "continuity": "连续性 / CONTINUITY",
     "duration": "时长 / DURATION",
+    "animatic": "预演 / ANIMATIC",
     "expression": "表情 / EXPRESSION",
     "delivery": "交付 / DELIVERY",
 }
@@ -353,6 +355,39 @@ class QualityGateService:
                         gates, "duration", "warning", "duration_drift",
                         f"分镜总时长 {total_duration:.0f}s 与目标 {target:.0f}s 偏差 {drift * 100:.0f}%",
                     )
+
+            # Animatic 闸门：开启 requireAnimaticConfirm 时要求预演与当前分镜一致且已确认；
+            # 未开启时只对“已生成但过期/未确认”的预演给可见警告，不阻断。
+            animatic_state = animatic_layer.state(
+                self.config, episode, library=self.library
+            )
+            animatic_status = str(animatic_state.get("status") or "none")
+            if animatic_state.get("required"):
+                if animatic_status == "none":
+                    self._add(
+                        gates, "animatic", "error", "animatic_missing",
+                        "已开启「生成前要求确认预演」，但还没有生成 Animatic 预演。",
+                    )
+                elif animatic_status == "stale":
+                    self._add(
+                        gates, "animatic", "error", "animatic_stale",
+                        "分镜已改动，Animatic 预演已过期；请重新生成并确认预演。",
+                    )
+                elif animatic_status == "ready":
+                    self._add(
+                        gates, "animatic", "error", "animatic_unconfirmed",
+                        "Animatic 预演还没有人工确认。",
+                    )
+            elif animatic_status == "stale":
+                self._add(
+                    gates, "animatic", "warning", "animatic_stale",
+                    "分镜已改动，Animatic 预演已过期；建议重新生成预演后再生成。",
+                )
+            elif animatic_status == "ready":
+                self._add(
+                    gates, "animatic", "warning", "animatic_unconfirmed",
+                    "已生成 Animatic 预演但尚未确认；建议先确认节奏/景别/时长。",
+                )
 
             # 表情复核只在体检（preflight）跑：交付模式复用上一份报告即可，别重复花钱。
             expression_checks = (

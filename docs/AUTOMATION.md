@@ -61,6 +61,10 @@ python -m darkroom.automation --vault <vault> --episode ep0001 \
 - `compose`：合成成片；要求所有选中分镜已完成。
 - `delivery`：质量门禁通过后生成交付包。
 
+开启 `requireAnimaticConfirm`（全局设置或单集覆盖）时，`keyframes` / `video` 阶段会在
+创建任何任务/产生任何费用之前做 Animatic 预检：没有与当前分镜一致且已确认的预演会直接
+`ValueError`（HTTP 400），提示去「06 预演」生成并确认。`prepare_cast`、`compose` 不受此闸门限制。
+
 `maxPaidActions` 是事后计数保护；真正的硬预算还需要在调用前预检。当前文档如实说明。
 
 ## 人工保留项

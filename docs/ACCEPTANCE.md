@@ -12,7 +12,7 @@
 - [x] P2 Style Bible + LUT：风格板/色板/负面库/合成 LUT
 - [x] P3 资产 ID 分镜：SCN/PRP/CAST/LOOK/STYLE/LUT 快照
 - [x] P4 关键帧候选：评分/首帧/尾帧/首帧注入
-- [x] P5 质量门禁：9 道门/交付包/成本/headless
+- [x] P5 质量门禁：10 道门/交付包/成本/headless
 - [x] P6/P7 交付 profile 标记、首次打开向导、包校验
 - [x] 全套测试通过（以最后一次 `Ran ... OK` 为准）
 

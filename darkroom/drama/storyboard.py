@@ -615,6 +615,7 @@ class StoryboardMixin:
         # ── 1. 规划：锁内只读，把每镜要发的 prompt / 参考图先算好 ──────────
         with self.lock:
             episode = self._load(episode_id)
+            self.guard_animatic(episode, action="生成关键帧")
             self._ensure_asset_ids(episode)
             selected = {str(value) for value in (scene_ids or []) if str(value).strip()}
             scenes = [
@@ -1230,6 +1231,7 @@ class StoryboardMixin:
         """给单个关键帧出图，并把结果写回该 keyframe 的 imageId。"""
         with self.lock:
             episode = self._load(episode_id)
+            self.guard_animatic(episode, action="生成关键帧")
             self._migrate_keyframes(episode)
             scene, item = self._find_keyframe(episode, keyframe_id)
             if not item:

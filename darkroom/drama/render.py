@@ -748,6 +748,7 @@ class RenderMixin:
         prep_errors: list[str] = []
         with self.lock:
             episode = self._load(episode_id)
+            self.guard_animatic(episode, action="生成视频")
             report = self.validate_scenes(episode, scene_ids or None)
             errors = [
                 str(item["message"]) for item in report["issues"] if item["level"] == "error"
@@ -1535,6 +1536,7 @@ class RenderMixin:
     def generate_chain(self, episode_id: str, chain_id: str) -> dict[str, Any]:
         with self.lock:
             episode = self._load(episode_id)
+            self.guard_animatic(episode, action="生成长镜头视频")
             settings = self.config.load_settings()
             client = _pipeline_live().ArkClient(self.config)
             chain = sorted(
@@ -1613,6 +1615,7 @@ class RenderMixin:
 
         with self.lock:
             episode = self._load(episode_id)
+            self.guard_animatic(episode, action="生成分段视频")
             scene = next(
                 (
                     item

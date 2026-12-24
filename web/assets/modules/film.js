@@ -2304,6 +2304,13 @@ export async function setFilmResolution(resolution) {
   }
 }
 
+export function filmAnimaticInfo(episode) {
+  const current = state.film.animatic;
+  if (!current || !episode) return null;
+  if (String(current.episodeId || "") !== String(episode.id || "")) return null;
+  return current;
+}
+
 export function chooseFilmStage(episode) {
   if (!episode) return "chapter";
   if (episode.finalVideoUrl) return "final";
@@ -2314,6 +2321,12 @@ export function chooseFilmStage(episode) {
   if (!beats.length) return "plan";
   if (missingDirector) return "director";
   if (!scenes.length || missingShots) return "shots";
+  const animatic = filmAnimaticInfo(episode);
+  const animaticRequired = animatic ? Boolean(animatic.required) : Boolean(episode.requireAnimaticConfirm);
+  if (!animatic) return animaticRequired ? "animatic" : "video";
+  if (!animatic.confirmed && (animaticRequired || ["ready", "stale"].includes(animatic.status))) {
+    return "animatic";
+  }
   return "video";
 }
 
@@ -2324,9 +2337,10 @@ export const FLOW_CARDS = [
   { id: "cast", stage: "cast", name: "角色资产", sub: "CAST · 身份码与定妆参考图", seq: "03" },
   { id: "world", stage: "world", name: "世界资产", sub: "WORLD · 场景卡 / 道具卡 / 空镜底图", seq: "04" },
   { id: "shots", stage: "shots", name: "分镜", sub: "SHOTS · 镜头语言、提示词与关键帧", seq: "05" },
-  { id: "voice", stage: "voice", name: "声音", sub: "VOICE · 台词时长 / TTS 预演", seq: "06" },
-  { id: "video", stage: "video", name: "视频", sub: "VIDEO · Seedance 生成与成片条", seq: "07" },
-  { id: "final", stage: "final", name: "成片", sub: "FINAL · 本地合成与质量门禁", seq: "08" },
+  { id: "animatic", stage: "animatic", name: "预演", sub: "ANIMATIC · 零成本分镜预演与付费前确认", seq: "06" },
+  { id: "voice", stage: "voice", name: "声音", sub: "VOICE · 台词时长 / TTS 预演", seq: "07" },
+  { id: "video", stage: "video", name: "视频", sub: "VIDEO · Seedance 生成与成片条", seq: "08" },
+  { id: "final", stage: "final", name: "成片", sub: "FINAL · 本地合成与质量门禁", seq: "09" },
 ];
 
 export const FLOW_CARD_BY_STAGE = FLOW_CARDS.reduce((map, card) => {
@@ -2334,7 +2348,7 @@ export const FLOW_CARD_BY_STAGE = FLOW_CARDS.reduce((map, card) => {
   return map;
 }, {});
 
-export const FLOW_STAGES = ["chapter", "plan", "director", "cast", "world", "shots", "voice", "video", "final"];
+export const FLOW_STAGES = ["chapter", "plan", "director", "cast", "world", "shots", "animatic", "voice", "video", "final"];
 
 export const FLOW_SNAP_LAYOUTS = {
   left: { x: 0, y: 0, w: 0.5, h: 1, label: "左半屏" },
@@ -2477,6 +2491,7 @@ export function openFlowWindow(cardId) {
   const def = flowCardDef(cardId);
   const body = flowBodyNode(cardId);
   if (!desktop || !layer || !def || !body) return;
+  if (cardId === "animatic") refreshFilmAnimatic();
   const existing = flowWindowNode(cardId);
   if (existing) {
     bringFlowWindowToFront(cardId);
@@ -2793,9 +2808,9 @@ export function drawFlowLinks() {
     .join("")}`;
 }
 
-export const FLOW_SLOT_KEY = "flowTileSlots.v2";
+export const FLOW_SLOT_KEY = "flowTileSlots.v3";
 
-export const FLOW_MAIN_IDS = ["chapter", "beats", "shots", "video", "final"];
+export const FLOW_MAIN_IDS = ["chapter", "beats", "shots", "animatic", "video", "final"];
 
 export const FLOW_BRANCH_IDS = ["director", "cast", "world", "voice"];
 
@@ -2806,15 +2821,17 @@ export const FLOW_DEFAULT_SLOTS = {
   chapter: { row: 2, col: 1 },
   beats: { row: 2, col: 2 },
   shots: { row: 2, col: 3 },
-  video: { row: 2, col: 4 },
-  final: { row: 2, col: 5 },
+  animatic: { row: 2, col: 4 },
+  video: { row: 2, col: 5 },
+  final: { row: 2, col: 6 },
   voice: { row: 3, col: 3 },
 };
 
 export const FLOW_EDGES = [
   { from: "chapter", to: "beats", kind: "main" },
   { from: "beats", to: "shots", kind: "main" },
-  { from: "shots", to: "video", kind: "main" },
+  { from: "shots", to: "animatic", kind: "main" },
+  { from: "animatic", to: "video", kind: "main" },
   { from: "video", to: "final", kind: "main" },
   { from: "beats", to: "director", kind: "branch" },
   { from: "shots", to: "cast", kind: "branch" },
@@ -3105,6 +3122,14 @@ export function filmFlowFrontier(episode, stats) {
   if (stats.directedBeats < stats.beats.length) return "director";
   if (!stats.cast.length || stats.castReady < stats.cast.length || stats.castStale) return "cast";
   if (!stats.scenes.length) return "shots";
+  const animatic = filmAnimaticInfo(episode);
+  const animaticRequired = animatic ? Boolean(animatic.required) : Boolean(episode.requireAnimaticConfirm);
+  if (!animatic?.confirmed) {
+    if (animaticRequired) return "animatic";
+    if (animatic && ["ready", "stale"].includes(animatic.status) && stats.succeeded === 0 && !stats.pending) {
+      return "animatic";
+    }
+  }
   if (stats.succeeded < stats.scenes.length) return "video";
   if (!episode.finalVideoUrl) return "final";
   return "";
@@ -3139,6 +3164,26 @@ export function renderFlowCards(episode) {
 
   setFlowCount("shots", `${stats.scenes.length} 镜`);
   setFlowPill("shots", stats.scenes.length ? `${stats.selected} 镜已勾选` : "待拆", stats.scenes.length ? "ok" : "");
+
+  // 预演卡：分镜之后、付费生成之前的零成本确认闸门
+  const animatic = filmAnimaticInfo(episode);
+  if (!stats.scenes.length) {
+    setFlowCount("animatic", "—");
+    setFlowPill("animatic", "等分镜", "");
+  } else if (!animatic || animatic.status === "none") {
+    setFlowCount("animatic", `${animatic?.plannedCardCount ?? stats.selected} 镜`);
+    setFlowPill("animatic", animatic?.required ? "待预演（阻断）" : "可预演", animatic?.required ? "warn" : "");
+  } else if (animatic.status === "stale") {
+    setFlowCount("animatic", `${animatic.cardCount} 镜 · ${Number(animatic.totalSeconds || 0).toFixed(2)}s`);
+    setFlowPill("animatic", "分镜已变", "warn");
+  } else if (animatic.status === "confirmed") {
+    setFlowCount("animatic", `${animatic.cardCount} 镜 · ${Number(animatic.totalSeconds || 0).toFixed(2)}s`);
+    setFlowPill("animatic", "已确认", "ok");
+  } else {
+    setFlowCount("animatic", `${animatic.cardCount} 镜 · ${Number(animatic.totalSeconds || 0).toFixed(2)}s`);
+    setFlowPill("animatic", animatic.required ? "待确认（阻断）" : "待确认", "warn");
+  }
+  renderFilmAnimatic(episode);
 
   // 声音卡：有声音计划就报计划，没有就报台词量和预估时长（只读，不逼你走这条支线）
   const voiceSummary = episode.voiceSummary || null;
@@ -3207,6 +3252,270 @@ export function renderFlowCards(episode) {
     updateFlowWindowMeta(card.id);
   }
   requestAnimationFrame(drawFlowLinks);
+}
+
+export function renderFilmAnimatic(episode) {
+  const summary = $("#flow-animatic-summary");
+  if (!summary) return;
+  const current = filmAnimaticInfo(episode);
+  const scenes = (episode?.scenes || []).filter((scene) => !scene.trashed);
+  const selected = scenes.filter((scene) => scene.selected).length;
+  const generateBtn = $("#film-animatic-generate");
+  const confirmBtn = $("#film-animatic-confirm");
+  const unconfirmBtn = $("#film-animatic-unconfirm");
+  const htmlLink = $("#film-animatic-open-html");
+  const videoLink = $("#film-animatic-open-video");
+  const requireBox = $("#film-animatic-require");
+  const preview = $("#film-animatic-preview");
+  const busy = Boolean(state.film.animaticBusy);
+  const status = current?.status || "none";
+  const fresh = ["ready", "confirmed"].includes(status);
+  const cardCount = Number(current?.cardCount || 0);
+  const totalSeconds = Number(current?.totalSeconds || 0);
+  const plannedCount = Number(current?.plannedCardCount ?? selected);
+  const plannedSeconds = Number(current?.plannedTotalSeconds || 0);
+  const secondsLabel = `${totalSeconds.toFixed(2)}s`;
+  const digest = current?.digest || current?.currentDigest || "";
+  const htmlUrl = current?.urls?.html ? `${current.urls.html}?v=${encodeURIComponent(digest || "0")}` : "";
+  const videoUrl = current?.urls?.video ? `${current.urls.video}?v=${encodeURIComponent(digest || "0")}` : "";
+  const outputDir = current?.outputDir || "";
+
+  if (requireBox) requireBox.checked = Boolean(current ? current.required : episode?.requireAnimaticConfirm);
+
+  let text = "";
+  if (!episode) {
+    text = "还没有打开项目。";
+  } else if (!scenes.length) {
+    text = "还没有分镜。先到「05 分镜」拆出镜头，再来预演节奏。";
+  } else if (!current) {
+    text = `当前 ${plannedCount} 镜（已勾选 ${selected} 镜）。正在读取预演状态；展开本卡会重新刷新。`;
+  } else if (status === "none") {
+    text = `还没有生成预演：当前计划 ${plannedCount} 镜 · ${plannedSeconds.toFixed(2)}s`
+      + `${current.required ? "（本集要求付费前确认，先生成并确认才能出关键帧/视频）" : ""}。`
+      + `产出路径：${outputDir || "—"}`;
+  } else if (status === "stale") {
+    text = `分镜已改动，上次预演（${cardCount} 镜 · ${secondsLabel}）已过期；请重新生成后再确认。`
+      + `${current.confirmedDigest ? "旧确认已失效。" : ""}产出路径：${outputDir || "—"}`;
+  } else {
+    const mode = current.preview?.mode === "video" ? "MP4 + HTML" : "HTML 回退";
+    const confirmedAt = current.confirmedAt ? String(current.confirmedAt).slice(0, 16).replace("T", " ") : "";
+    const warnings = (current.warnings || []).slice(0, 3);
+    const parts = [];
+    if (status === "confirmed") {
+      parts.push(`已确认（${cardCount} 镜 · ${secondsLabel}${confirmedAt ? ` · ${confirmedAt}` : ""}）`);
+    } else {
+      parts.push(`预演待确认（${cardCount} 镜 · ${secondsLabel}，${mode}）${current.required ? " · 本集强制付费前确认" : ""}`);
+    }
+    parts.push(`产出路径：${outputDir || "—"}`);
+    if (current.preview?.fallbackReason) parts.push(`回退原因：${current.preview.fallbackReason}`);
+    if (warnings.length) parts.push(`⚠ ${warnings.join("；")}`);
+    text = parts.join("｜");
+  }
+  if (summary.textContent !== text) summary.textContent = text;
+
+  if (generateBtn) {
+    generateBtn.disabled = busy || !episode || !scenes.length;
+    generateBtn.textContent = busy ? "生成中…" : (status === "none" || !current ? "生成预演（零成本）↗" : "重新生成预演（零成本）↗");
+  }
+  if (confirmBtn) {
+    confirmBtn.hidden = status !== "ready";
+    confirmBtn.disabled = busy || status !== "ready";
+    confirmBtn.textContent = busy ? "确认中…" : "确认预演";
+  }
+  if (unconfirmBtn) {
+    unconfirmBtn.hidden = status !== "confirmed";
+    unconfirmBtn.disabled = busy;
+  }
+  if (htmlLink) {
+    htmlLink.hidden = !(fresh && htmlUrl);
+    if (fresh && htmlUrl) htmlLink.href = htmlUrl;
+    else htmlLink.removeAttribute("href");
+  }
+  if (videoLink) {
+    videoLink.hidden = !(fresh && videoUrl);
+    if (fresh && videoUrl) videoLink.href = videoUrl;
+    else videoLink.removeAttribute("href");
+  }
+  if (!preview) return;
+  const signature = `${status}|${digest}|${current?.preview?.mode || ""}|${current?.preview?.video || ""}|${current?.preview?.html || ""}`;
+  if (preview.dataset.signature === signature) return;
+  preview.dataset.signature = signature;
+  if (!episode || !scenes.length) {
+    preview.innerHTML = `<p class="flow-card-note">拆出分镜后可以在这里预览整集节奏。</p>`;
+  } else if (!fresh) {
+    preview.innerHTML = `<p class="flow-card-note">${status === "stale" ? "分镜已改动，旧预览已隐藏；重新生成后会显示新预览。" : "生成后在这里直接预览整集节奏；没有 ffmpeg 时会回退为离线 HTML 幻灯片。"}</p>`;
+  } else if (current.preview?.mode === "video" && videoUrl) {
+    preview.innerHTML = `<video class="film-animatic-player" controls preload="metadata" src="${escapeAttr(videoUrl)}"></video>`
+      + `<p class="film-animatic-meta">${cardCount} 镜 · ${secondsLabel} · ${Number(current.preview?.fps || 24)}fps · 点播放看整集节奏</p>`;
+  } else if (htmlUrl) {
+    preview.innerHTML = `<iframe class="film-animatic-frame" src="${escapeAttr(htmlUrl)}" title="Animatic 预演" loading="lazy"></iframe>`
+      + `<p class="film-animatic-meta">${cardCount} 镜 · ${secondsLabel} · 离线 HTML 幻灯片 · 空格播放/暂停，←/→ 切镜</p>`;
+  } else {
+    preview.innerHTML = `<p class="flow-card-note">没有可用的预览文件，请重新生成预演。</p>`;
+  }
+}
+
+export async function syncFilmAnimaticState(episodeId) {
+  if (!episodeId) return null;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic`);
+    const currentId = String(state.film.episode?.id || "");
+    if (!currentId || currentId === String(episodeId)) {
+      state.film.animatic = data.animatic || null;
+    }
+    return data.animatic || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshFilmAnimatic(episodeId) {
+  const targetId = episodeId || state.film.episode?.id;
+  if (!targetId) return null;
+  const info = await syncFilmAnimaticState(targetId);
+  if (state.film.episode && String(state.film.episode.id) === String(targetId)) {
+    renderFlowCards(state.film.episode);
+  }
+  return info;
+}
+
+function filmAnimaticBusyRender(episodeId) {
+  state.film.animaticBusy = false;
+  if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+    renderFilmAnimatic(state.film.episode);
+    renderFlowCards(state.film.episode);
+  }
+}
+
+export async function generateFilmAnimatic() {
+  if (!state.film.episode || state.film.animaticBusy) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+  }
+  const episodeId = state.film.episode.id;
+  state.film.animaticBusy = true;
+  renderFilmAnimatic(state.film.episode);
+  renderFlowCards(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic`, {
+      method: "POST",
+      body: { noVideo: false },
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.animatic = data.animatic || null;
+    }
+    const result = data.result || {};
+    toast(
+      `Animatic 预演已生成：${Number(result.cardCount || 0)} 镜 · ${Number(result.totalSeconds || 0).toFixed(2)}s（零成本，未调用付费 API）`,
+      "success",
+      6000,
+    );
+  } catch (error) {
+    toast(error.message, "error", 7000);
+  } finally {
+    filmAnimaticBusyRender(episodeId);
+  }
+}
+
+export async function confirmFilmAnimatic() {
+  if (!state.film.episode || state.film.animaticBusy) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+    await syncFilmAnimaticState(state.film.episode.id);
+  }
+  const current = filmAnimaticInfo(state.film.episode);
+  if (!current || current.status !== "ready") {
+    toast(
+      current?.status === "stale"
+        ? "分镜已改动，请重新生成预演后再确认。"
+        : "请先生成最新的预演，再确认。",
+      "info",
+      5000,
+    );
+    renderFilmAnimatic(state.film.episode);
+    return;
+  }
+  const episodeId = state.film.episode.id;
+  state.film.animaticBusy = true;
+  renderFilmAnimatic(state.film.episode);
+  renderFlowCards(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic/confirm`, {
+      method: "POST",
+      body: { digest: current.digest || "" },
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.animatic = data.animatic || null;
+    }
+    toast("已确认预演：节奏/景别/时长已锁定；之后再改分镜，确认会自动失效。", "success", 6000);
+  } catch (error) {
+    toast(error.message, "error", 7000);
+  } finally {
+    filmAnimaticBusyRender(episodeId);
+  }
+}
+
+export async function clearFilmAnimaticConfirm() {
+  if (!state.film.episode || state.film.animaticBusy) return;
+  const episodeId = state.film.episode.id;
+  state.film.animaticBusy = true;
+  renderFilmAnimatic(state.film.episode);
+  renderFlowCards(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic/confirm`, {
+      method: "DELETE",
+      body: {},
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.animatic = data.animatic || null;
+    }
+    toast("已撤销预演确认；生成前的阻断解除。", "info", 4500);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  } finally {
+    filmAnimaticBusyRender(episodeId);
+  }
+}
+
+export async function setFilmAnimaticRequire(enabled) {
+  if (!state.film.episode || state.film.animaticBusy) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) {
+      renderFilmAnimatic(state.film.episode);
+      return;
+    }
+  }
+  const episodeId = state.film.episode.id;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}`, {
+      method: "PUT",
+      body: { requireAnimaticConfirm: Boolean(enabled) },
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.episode = data.episode;
+      if (state.film.animatic) {
+        state.film.animatic = {
+          ...state.film.animatic,
+          required: Boolean(enabled),
+          blocked: Boolean(enabled) && !state.film.animatic.confirmed,
+        };
+      }
+      renderFilm();
+    }
+    toast(
+      enabled
+        ? "已开启本集闸门：生成关键帧/视频前必须先确认预演。"
+        : "已关闭本集闸门：生成不再要求先确认预演（已生成的预演与确认保留）。",
+      "info",
+      5000,
+    );
+  } catch (error) {
+    toast(error.message, "error", 5000);
+    renderFilm();
+  }
 }
 
 export function renderFilmChapter(episode) {
@@ -3545,6 +3854,8 @@ export async function openFilmEpisode(episodeId) {
   try {
     const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}`);
     state.film.episode = data.episode;
+    state.film.animatic = null;
+    await syncFilmAnimaticState(data.episode.id);
     state.film.dirty = false;
     state.film.styleDirty = false;
     state.film.busyLabel = "";

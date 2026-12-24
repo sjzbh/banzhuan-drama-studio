@@ -37,6 +37,8 @@
 | GET | `/api/episodes` |
 | POST | `/api/episodes/analyze` |
 | GET/PUT | `/api/episodes/{id}` |
+| GET/POST | `/api/episodes/{id}/animatic` |
+| POST/DELETE | `/api/episodes/{id}/animatic/confirm` |
 | GET | `/api/episodes/{id}/assets` |
 | PUT | `/api/episodes/{id}/beats/{index}` |
 | GET | `/api/episodes/{id}/beats/{index}/action-plan` |

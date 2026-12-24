@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -31,7 +32,7 @@ from typing import Any
 from . import keyframe_chain, timing
 from .config import Config
 from .store import Library
-from .utils import atomic_write_json, atomic_write_text
+from .utils import atomic_write_json, atomic_write_text, read_json, now_iso
 
 try:  # 允许在没有 Pillow 的环境里 import 本模块做纯元数据规划
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -44,6 +45,10 @@ except Exception:  # pragma: no cover
 CARD_WIDTH = 1280
 CARD_HEIGHT = 720
 CARD_FPS = 24
+
+# 预演确认用 digest：只覆盖节奏/景别/台词等“人审过的内容”，
+# 不含预览图片与卡片文件名——否则先确认预演、后补关键帧会让确认无故失效。
+DIGEST_EXCLUDED_KEYS = {"card", "previewSource", "previewImageId"}
 
 # 和成片/交付的暗色界面一致的预演配色
 BG = (18, 22, 28)
@@ -266,6 +271,238 @@ def _timing_meta(scene: dict[str, Any], duration: float) -> tuple[float, dict[st
 def _episode_slug(episode_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_-]", "", episode_id)[:60]
     return safe or "episode"
+
+
+def _public_cards(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in card.items() if not str(key).startswith("_")}
+        for card in cards
+    ]
+
+
+def content_digest(cards: list[dict[str, Any]]) -> str:
+    """分镜预演内容摘要（稳定、无时间戳，16 位十六进制）。
+
+    覆盖每镜的时长、景别、机位/运镜、人物、场景、动作、对白、转场与声音；
+    忽略 ``previewSource`` / ``previewImageId`` / ``card`` 与以下划线开头的私有字段，
+    因此生成/替换关键帧不会让已确认的预演失效，而改分镜时长/镜头语言则会。
+    """
+    payload: list[dict[str, Any]] = []
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        row = {
+            key: value
+            for key, value in card.items()
+            if not str(key).startswith("_") and key not in DIGEST_EXCLUDED_KEYS
+        }
+        payload.append(row)
+    raw = json.dumps(
+        {"v": 1, "cards": payload},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def animatic_dir_for(config: Config, episode_id: str) -> Path:
+    return config.animatic_dir / _episode_slug(episode_id)
+
+
+def _episode_requires_confirm(
+    config: Config,
+    episode: dict[str, Any],
+    settings: dict[str, Any] | None = None,
+) -> bool:
+    """单集显式开关优先；没写时跟随全局设置 ``requireAnimaticConfirm``。"""
+    saved = episode.get("requireAnimaticConfirm") if isinstance(episode, dict) else None
+    if isinstance(saved, bool):
+        return saved
+    if settings is None:
+        settings = config.load_settings()
+    return bool(settings.get("requireAnimaticConfirm", False))
+
+
+def _normalize_manifest_preview(preview: Any) -> dict[str, Any]:
+    raw = preview if isinstance(preview, dict) else {}
+    try:
+        fps = int(raw.get("fps") or CARD_FPS)
+    except (TypeError, ValueError):
+        fps = CARD_FPS
+    return {
+        "mode": "video" if str(raw.get("mode") or "") == "video" else "html",
+        "video": str(raw.get("video") or ""),
+        "html": str(raw.get("html") or ""),
+        "fps": fps,
+        "fallbackReason": str(raw.get("fallbackReason") or ""),
+    }
+
+
+def state(
+    config: Config,
+    episode: dict[str, Any],
+    *,
+    library: Library | None = None,
+    out_dir: str | Path | None = None,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """返回某集 Animatic 预演的状态（只读，不落盘、不花钱）。
+
+    status:
+      - ``none``：还没生成过预演
+      - ``ready``：预演与当前分镜一致，等待人工确认
+      - ``confirmed``：预演与当前分镜一致，且已确认
+      - ``stale``：分镜已改动（或 manifest 属于别的剧集），需要重新生成预演
+    """
+    if not isinstance(episode, dict):
+        raise ValueError("episode 必须是对象")
+    episode_id = str(episode.get("id") or "").strip() or "episode"
+    if out_dir is not None and str(out_dir).strip():
+        out_path = Path(str(out_dir)).expanduser()
+        if not out_path.is_absolute():
+            out_path = out_path.resolve()
+    else:
+        out_path = animatic_dir_for(config, episode_id)
+    manifest_path = out_path / "animatic.json"
+    raw_manifest = read_json(manifest_path, None)
+    manifest = raw_manifest if isinstance(raw_manifest, dict) else None
+    if manifest is not None and not isinstance(manifest.get("cards"), list):
+        manifest = None
+
+    if library is None:
+        library = Library(config)
+    planned_cards, _, _ = plan_cards(config, episode, library=library)
+    public_planned = _public_cards(planned_cards)
+    current_digest = content_digest(public_planned)
+    planned_count = len(public_planned)
+    planned_total = round(
+        sum(float(card.get("duration") or 0) for card in public_planned),
+        3,
+    )
+
+    saved = episode.get("animatic") if isinstance(episode.get("animatic"), dict) else {}
+    confirmed_digest = str(saved.get("digest") or "")
+    confirmed_at = str(saved.get("confirmedAt") or "")
+
+    manifest_digest = ""
+    status = "none"
+    card_count = planned_count
+    total_seconds = planned_total
+    preview: dict[str, Any] | None = None
+    warnings: list[str] = []
+    urls: dict[str, str] = {}
+    if manifest is not None:
+        manifest_cards = [card for card in (manifest.get("cards") or []) if isinstance(card, dict)]
+        manifest_digest = str(manifest.get("contentDigest") or "").strip() or content_digest(manifest_cards)
+        card_count = int(manifest.get("cardCount") or len(manifest_cards))
+        try:
+            total_seconds = round(float(manifest.get("totalSeconds") or 0), 3)
+        except (TypeError, ValueError):
+            total_seconds = 0.0
+        preview = _normalize_manifest_preview(manifest.get("preview"))
+        warnings = [str(item) for item in (manifest.get("warnings") or []) if str(item).strip()]
+        manifest_episode = str(manifest.get("episodeId") or "")
+        if (manifest_episode and manifest_episode != episode_id) or manifest_digest != current_digest:
+            status = "stale"
+        elif confirmed_digest and confirmed_digest == manifest_digest:
+            status = "confirmed"
+        else:
+            status = "ready"
+        slug = _episode_slug(episode_id)
+        if preview.get("html"):
+            urls["html"] = f"/animatic-media/{slug}/{preview['html'].lstrip('/')}"
+        if preview.get("video"):
+            urls["video"] = f"/animatic-media/{slug}/{preview['video'].lstrip('/')}"
+
+    confirmed = status == "confirmed"
+    required = _episode_requires_confirm(config, episode, settings)
+    return {
+        "episodeId": episode_id,
+        "status": status,
+        "required": required,
+        "confirmed": confirmed,
+        "blocked": required and not confirmed,
+        "cardCount": card_count,
+        "totalSeconds": total_seconds,
+        "plannedCardCount": planned_count,
+        "plannedTotalSeconds": planned_total,
+        "digest": manifest_digest,
+        "currentDigest": current_digest,
+        "confirmedDigest": confirmed_digest,
+        "confirmedAt": confirmed_at if confirmed else "",
+        "outputDir": str(out_path),
+        "manifestPath": str(manifest_path),
+        "preview": preview,
+        "urls": urls,
+        "warnings": warnings,
+    }
+
+
+def confirmation_record(
+    current: dict[str, Any],
+    confirmed_at: str | None = None,
+    *,
+    digest: str | None = None,
+) -> dict[str, Any]:
+    """校验并构造写入 episode 的确认记录。"""
+    status = str(current.get("status") or "none")
+    if status == "none":
+        raise ValueError("还没有 Animatic 预演，请先在「06 预演」卡生成预演")
+    if status == "stale":
+        raise ValueError("分镜已改动，Animatic 预演已过期；请重新生成预演后再确认")
+    if int(current.get("cardCount") or 0) <= 0:
+        raise ValueError("预演没有可确认的分镜（场景为空、已隐藏或已移入回收站）")
+    expected = str(current.get("digest") or "")
+    if digest is not None and str(digest).strip() and str(digest).strip() != expected:
+        raise ValueError("Animatic 预演已更新（digest 不一致），请刷新预演状态后重新确认")
+    if not expected:
+        raise ValueError("Animatic 预演缺少内容摘要，请重新生成预演")
+    return {
+        "digest": expected,
+        "confirmedAt": confirmed_at or now_iso(),
+        "cardCount": int(current.get("cardCount") or 0),
+        "totalSeconds": float(current.get("totalSeconds") or 0),
+        "outputDir": str(current.get("outputDir") or ""),
+    }
+
+
+def require_confirmed(
+    config: Config,
+    episode: dict[str, Any],
+    *,
+    library: Library | None = None,
+    action: str = "付费生成",
+    out_dir: str | Path | None = None,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """付费/生成闸门：开启 ``requireAnimaticConfirm`` 时要求最新预演已被确认。
+
+    没开启时直接返回当前状态（不抛错）；返回状态供调用方记录。
+    """
+    current = state(
+        config,
+        episode,
+        library=library,
+        out_dir=out_dir,
+        settings=settings,
+    )
+    if not current.get("required") or current.get("confirmed"):
+        return current
+    status = current.get("status")
+    if status == "none":
+        reason = "还没有生成 Animatic 预演"
+    elif status == "stale":
+        reason = "分镜已改动，Animatic 预演已过期"
+    elif status == "ready":
+        reason = "Animatic 预演还没有确认"
+    else:
+        reason = "Animatic 预演状态异常"
+    raise ValueError(
+        f"生成前需要已确认的 Animatic 预演（{action}）：{reason}。"
+        "请到「06 预演」卡生成并确认节奏/景别/时长，"
+        "或在设置里关闭「生成前要求确认预演」。"
+    )
 
 
 def plan_cards(
@@ -1035,10 +1272,8 @@ def generate_animatic(
         sum(float(card.get("duration") or 0) for card in cards),
         3,
     )
-    public_cards = [
-        {key: value for key, value in card.items() if not str(key).startswith("_")}
-        for card in cards
-    ]
+    public_cards = _public_cards(cards)
+    digest = content_digest(public_cards)
     for card in cards:
         image = render_card(
             episode,
@@ -1084,6 +1319,7 @@ def generate_animatic(
         "cardCount": len(public_cards),
         "fps": CARD_FPS,
         "preview": preview,
+        "contentDigest": digest,
         "cards": public_cards,
         "warnings": warnings,
     }

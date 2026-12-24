@@ -1,6 +1,7 @@
 # 漫剧流水线 · 流程桌面
 
-> 2026-11-28。工作台从「四个阶段标签页」改成「八张流程卡的桌面」，当天又改成 16:9 磁贴 + 可拖动/吸附的浮动窗口。
+> 2026-11-28 起：工作台从「四个阶段标签页」改成流程卡桌面（16:9 磁贴 + 可拖动/吸附的浮动窗口）；
+> 2026-12-24 加入「06 预演」后共十张卡，主线六张：`原文 → 节拍 → 分镜 → 预演 → 视频 → 成片`。
 > 目标一直是一个：**每一步的产物都能单独摊开看、就地改、单独重跑**，不用在阶段之间来回跳着找。
 
 ---
@@ -9,8 +10,14 @@
 
 右侧工作台是一块**桌面**（`.flow-desktop`），规则如下：
 
-- **八张卡 = 八个 16:9 圆角磁贴**，顺序固定，编号即工序顺序。
-- 磁贴之间画**单向箭头**：同一行是短横箭头，换行是一条绕到下一行首张卡上方再落下的折线。箭头由 JS 在布局后按实际坐标画在 SVG 上（`drawFlowLinks`），窗口缩放会重算。
+- **十张卡 = 十个 16:9 圆角磁贴**，顺序固定，编号即工序顺序。
+- 默认排布是 **6 列网格**（`.flow-tiles-inner`），槽位存在 `localStorage` 的 `flowTileSlots.v3`：
+  - 第 1 行支线：`导演 02`(1,2)、`角色 03`(1,3)、`世界 04`(1,4)
+  - 第 2 行主线：`原文 00`(2,1)、`拆节拍 01`(2,2)、`分镜 05`(2,3)、`预演 06`(2,4)、`视频 08`(2,5)、`成片 09`(2,6)
+  - 第 3 行支线：`声音 07`(3,3)
+- 磁贴之间画**单向箭头**：主线实线 `原文 → 拆节拍 → 分镜 → 预演 → 视频 → 成片`；支线虚线
+  `拆节拍 → 导演`、`分镜 → 角色/世界/声音`，以及 `声音 → 视频` 箭头；非主线区域的连线自动变淡。
+  箭头由 JS 在布局后按实际坐标画在 SVG 上（`drawFlowLinks`），窗口缩放会重算。
 - 磁贴面上：编号、状态灯、名称、一行说明、这一步的产物数量；右上角是状态，左上角浮一个「下一步」小标签。
 - **点磁贴 → 放大成独立浮动窗口**（`.flow-window`）。产物 DOM 是搬进窗口的，不是复制的，所以窗口里改的就是原来那份。
 - 窗口可以**拖动**、**贴边吸附**、**全屏**、**收起**；关掉后产物 DOM 搬回磁贴，不丢数据。
@@ -27,8 +34,10 @@
 | 角色资产 | `03` | `cast` + 定妆参考图 | 手动加角色、准备/重做参考图、进人物卡 |
 | 世界资产 | `04` | `locations` / `props` + 空镜 | 出场景图、编辑场景卡与道具卡 |
 | 分镜 | `05` | `scenes`：镜头语言、提示词、剧本、关键帧、成片条、对白 | 拆镜头、逐页改、勾选、排序、拖回收站、重拆 |
-| 视频 | `06` | 每镜生成状态、成片条、错误 | 生成待生成、单条重试/重生、切主成片、刷新状态、点开预览 |
-| 成片 | `07` | `final.mp4`、质量摘要 | 质量门禁/成本、合成、下载 |
+| 预演 | `06` | `vault/animatic/<episodeId>/`：`cards/*.png`、`preview.html` / `preview.mp4`、`animatic.json` | 生成/重新生成零成本预演、内嵌播放或另开预览、确认/撤销确认、勾选单集「付费生成前要求确认预演」 |
+| 声音 | `07` | 每镜台词时长 / TTS 预演 | 配音与声音预演 |
+| 视频 | `08` | 每镜生成状态、成片条、错误 | 生成待生成、单条重试/重生、切主成片、刷新状态、点开预览 |
+| 成片 | `09` | `final.mp4`、质量摘要 | 质量门禁/成本、合成、下载 |
 
 ---
 
@@ -36,9 +45,18 @@
 
 - **数量**：`4 拍`、`4/4`、`1/2`、`9 镜`、`0/9`、`约 45 秒` 这类。
 - **状态灯**：待开始 / 待补 / 就绪 / 生成中 / 失败（灰 / 金 / 绿 / 橙 / 红）。口径见 `renderFlowCards`。
-- **「下一步」小标签**：`filmFlowFrontier` 按 原文 → 节拍 → 导演 → 角色 → 分镜 → 视频 → 成片 找第一个没过的门槛；世界资产不参与判定（很多项目本来就没有独立场景卡）。
+- **「下一步」小标签**：`filmFlowFrontier` 按 原文 → 节拍 → 导演 → 角色 → 分镜 → 预演 → 视频 → 成片 找第一个没过的门槛；世界资产不参与判定（很多项目本来就没有独立场景卡）。
+  - 有分镜后先看预演：本集强制确认（单集 `requireAnimaticConfirm` 或全局设置，或还没拉到状态但单集标记为真）且预演未确认时，「下一步」停在 `预演`；
+  - 未强制时，若已有与当前分镜一致的预演（`ready`）或已过期（`stale`），且还没有任何视频成功、也没有视频任务在跑，也会先指向 `预演` 提示确认/重做；已有视频或任务在跑则不打扰。
+- **预演卡（06）**：摘要显示状态（待预演/待确认/已确认/分镜已变）、镜数、总时长、产出路径 `outputDir`、回退原因与警告；分镜改动后状态变 `stale` 时隐藏旧预览，需重新生成。卡片内按钮：
+  - 「生成预演（零成本）↗」/「重新生成预演（零成本）↗」→ `POST /api/episodes/{id}/animatic`（有未保存分镜改动会先保存）；
+  - 「确认预演」→ `POST /api/episodes/{id}/animatic/confirm`（带当前 `digest`）；
+  - 「撤销确认」→ `DELETE /api/episodes/{id}/animatic/confirm`；
+  - 「付费生成前要求确认本集预演」勾选框 → `PUT /api/episodes/{id}` `{requireAnimaticConfirm}`；
+  - 预览区：有 `preview.mp4` 时内嵌 `<video>`，否则嵌入 `preview.html` iframe；另有新窗口打开 HTML/视频的链接（带 `?v=<digest>` 防缓存）。
+  - 付费闸门：开启后，关键帧/视频/分段视频生成与自动化 `keyframes`/`video` 阶段会在建任务前被 400 拦住。详见 [ANIMATIC.md](ANIMATIC.md)。
 
-打开旧项目时，会自动把「下一步」那张卡展开成窗口，省一次点击。
+打开旧项目时，会自动把「下一步」那张卡展开成窗口，省一次点击；换项目或保存分镜后会同步刷新预演状态。
 
 ---
 
@@ -75,9 +93,11 @@
 | 重拆某一拍 | 该拍镜头 | 文本 | 旧镜头与成片进回收站，可还原 |
 | 重做角色参考图 | 单角色当前画风 | 图片 | 旧画风图保留 |
 | 重试/重生一场视频 | 单镜 | 视频 | 重生会替换该镜主成片，旧片进回收站 |
+| 生成/重新生成预演 | 整集 | 不调（本地 Pillow/ffmpeg） | 重建 `vault/animatic/<episodeId>/`；分镜改动后旧预演变 `stale`，需重新生成并确认 |
+| 确认/撤销预演 | 整集 | 不调 | 写/删 `episode.animatic`（绑定 `contentDigest`） |
 | 合成漫剧 | 选中且已完成镜头 | 不调（本地 ffmpeg） | 覆盖 `final.mp4` |
 
-服务端对应：`POST /api/episodes/{id}/replan`、`POST .../beats/{i}/direct`（`force` 重做）、`PUT .../beats/{i}`（带 `director` 手改）、`POST .../beats/{i}/breakdown`（`force` 重拆）、`POST .../cast/{i}/prepare`、`POST .../scenes/generate`、`POST .../compose`。细节见 [API.md](API.md)。
+服务端对应：`POST /api/episodes/{id}/replan`、`POST .../beats/{i}/direct`（`force` 重做）、`PUT .../beats/{i}`（带 `director` 手改）、`POST .../beats/{i}/breakdown`（`force` 重拆）、`POST .../cast/{i}/prepare`、`GET/POST .../animatic`、`POST/DELETE .../animatic/confirm`、`POST .../scenes/generate`、`POST .../compose`。细节见 [API.md](API.md)。
 
 ---
 
@@ -85,11 +105,17 @@
 
 | 位置 | 内容 |
 |---|---|
-| `web/index.html` | `.flow-desktop` → `.flow-tiles`（8 个 `.flow-tile`，每个含 `.flow-tile-face` + `.flow-tile-body`）+ `.flow-window-layer` + 吸附预览层 |
-| `web/assets/app.js` | `FLOW_CARDS` / `openFlowWindow` / `closeFlowWindow` / `startFlowWindowDrag` / `applyFlowSnap` / `flowSnapZone` / `drawFlowLinks` / `renderFlowCards`；以及各卡产物的 `renderFilm*` |
-| `web/assets/styles.css` | 文件末尾「流程桌面 · FLOW DESKTOP」段：`.flow-desktop`、`.flow-tile*`、`.flow-links`、`.flow-window*`、`.flow-snap-*` |
-| `darkroom/pipeline.py` | `direct_beat(force=)`、`update_beat` 里的 `_patch_director` |
-| `darkroom/http_api.py` | `POST .../beats/{i}/direct` 透传 `force` |
+| `web/index.html` | `.flow-desktop` → `.flow-tiles`（10 个 `.flow-tile`，每个含 `.flow-tile-face` + `.flow-tile-body`）+ `.flow-window-layer` + 吸附预览层 |
+| `web/assets/modules/film.js` | `FLOW_CARDS` / `FLOW_DEFAULT_SLOTS`（`FLOW_SLOT_KEY="flowTileSlots.v3"`）/ `FLOW_EDGES` / `openFlowWindow` / `closeFlowWindow` / `startFlowWindowDrag` / `applyFlowSnap` / `flowSnapZone` / `drawFlowLinks` / `renderFlowCards` / `filmFlowFrontier`；预演卡 `filmAnimaticInfo` / `renderFilmAnimatic` / `syncFilmAnimaticState` / `refreshFilmAnimatic` / `generateFilmAnimatic` / `confirmFilmAnimatic` / `clearFilmAnimaticConfirm` / `setFilmAnimaticRequire`；以及各卡产物的 `renderFilm*` |
+| `web/assets/modules/store.js` | `state.film.animatic` / `state.film.animaticBusy` |
+| `web/assets/modules/events.js` | 预演卡按钮（生成/确认/撤销/要求确认）事件绑定 |
+| `web/assets/modules/library.js` | 设置弹窗「付费生成前要求确认预演」`#setting-require-animatic-confirm` |
+| `web/assets/modules/voice.js` | `saveFilmStoryboard` 保存分镜后同步刷新预演状态；质量门弹窗说明十道门 |
+| `web/assets/styles.css` | 文件末尾「流程桌面 · FLOW DESKTOP」段：`.flow-desktop`、`.flow-tile*`（6 列网格）、`.flow-links`、`.flow-window*`、`.flow-snap-*`；预演卡 `.film-animatic-*` |
+| `darkroom/animatic.py` | 预演生成、`content_digest`、`state`、`confirmation_record`、`require_confirmed` |
+| `darkroom/pipeline.py` | `animatic` / `animatic_state` / `confirm_animatic` / `clear_animatic_confirm` / `guard_animatic`、`update` 接受 `requireAnimaticConfirm` |
+| `darkroom/routes/drama.py` | `GET/POST /api/episodes/{id}/animatic`、`POST/DELETE /api/episodes/{id}/animatic/confirm` |
+| `darkroom/http_api.py` | `/animatic-media/` 静态预览分发与最小 CSP；设置键 `requireAnimaticConfirm` |
 
 旧版「卡片列表」用的 `.flow-card` / `.flow-stack` 样式还留在 `styles.css` 里，但已经没有 DOM 用到，可以删。
 
@@ -101,5 +127,6 @@
 - 窗口数量不设上限，但每张卡只有**一个**窗口（再点同一张卡是提到最前）。
 - 磁贴的 16:9 是硬比例；窗口默认也是 16:9，但可以拖成任意尺寸或吸附成半屏/四分之一。
 - 视频卡把全部镜头一次列出、不分页；镜头很多时在窗口里滚动。分页仍只属于分镜卡。
+- 预演卡只做静态分镜卡/幻灯片/整集视频预演，不替代人工节奏审看；付费前确认默认关闭，需要全局设置或单集勾选后才会拦截关键帧/视频生成，不拦本地合成。
 - 手改导演计划不会自动重拆镜头；改完要自己点「重拆」。
 - 拖动用的是 Pointer Events；触摸屏可用，但小屏上吸附按钮会收起（只保留关闭）。

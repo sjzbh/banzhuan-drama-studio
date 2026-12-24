@@ -429,6 +429,12 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             if path == "/api" or path.startswith("/api/"):
                 self._handle_api(method, path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True))
                 return
+            if path.startswith("/animatic-media/"):
+                if method in {"GET", "HEAD"}:
+                    self._serve_animatic_media(path)
+                else:
+                    self._json({"error": "Method not allowed"}, status=405)
+                return
             if path.startswith("/media/"):
                 if method == "GET":
                     self._serve_media(path)
@@ -666,6 +672,70 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._send_file(target, content_type=STATIC_MIME.get(target.suffix.lower(), "application/octet-stream"))
         else:
             self._serve_404()
+
+    def _serve_animatic_media(self, path: str) -> None:
+        """Serve vault/animatic/<episodeSlug>/* (preview.html / preview.mp4 / cards / manifest)."""
+        prefix = "/animatic-media/"
+        relative = path[len(prefix):]
+        parts = relative.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            self._serve_404()
+            return
+        slug, filename = parts
+        if not re.match(r"^[A-Za-z0-9_-]{1,60}$", slug):
+            self._serve_404()
+            return
+        if not re.match(r"^(?:preview\.(?:html|mp4)|animatic\.json|cards/[A-Za-z0-9_.-]+\.png)$", filename):
+            self._serve_404()
+            return
+        if ".." in filename or "\\" in filename:
+            self._serve_404()
+            return
+        root = (self.app.config.animatic_dir / slug).resolve()
+        target = (root / filename).resolve()
+        if root not in target.parents or not target.is_file():
+            self._serve_404()
+            return
+        suffix = target.suffix.lower()
+        if suffix == ".mp4":
+            self._send_video(target)
+        elif suffix == ".html":
+            self._send_animatic_html(target)
+        elif suffix == ".png":
+            self._send_file(target, content_type="image/png", no_store=True)
+        elif suffix == ".json":
+            self._send_file(target, content_type="application/json; charset=utf-8", no_store=True)
+        else:
+            self._serve_404()
+
+    def _send_animatic_html(self, target: Path) -> None:
+        """预演 HTML 是自包含离线幻灯片（内联 style/script），且需要在同源 iframe 中显示。
+
+        这里单独下发最小 CSP：只允许内联样式/脚本和同源图片，禁止外部请求，
+        frame-ancestors 只放开 self，不复用主站禁止内联脚本的策略。
+        """
+        try:
+            data = target.read_bytes()
+        except OSError:
+            self._serve_404()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
+            "script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'",
+        )
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     def _serve_404(self) -> None:
         body = b"404 / not found"
@@ -2091,6 +2161,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             "retryBaseDelay": "retry_base_delay",
             "costPrices": "costPrices",
             "continuityAutoChain": "continuityAutoChain",
+            "requireAnimaticConfirm": "requireAnimaticConfirm",
             "comfyHost": "comfy_host",
             "comfyCkpt": "comfy_ckpt",
             "comfyControlnet": "comfy_controlnet",

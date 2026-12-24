@@ -138,6 +138,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 同一拍的多个镜头是否自动按「连续拍」处理：上一镜末帧自动接下一镜首帧；
     # 换拍（新地点/新场次）自动重起新链。默认关，避免替作者决定剪辑方式。
     "continuityAutoChain": False,
+    # 生成关键帧/视频前，要求先有“与当前分镜一致且已人工确认”的零成本 Animatic 预演。
+    # 默认关；单集可在「06 预演」卡用 requireAnimaticConfirm 单独覆盖。
+    "requireAnimaticConfirm": False,
     # 关键帧候选生成后自动按等级选一张设为首帧；人工在 UI 里点选后不再覆盖。
     "auto_pick_keyframe": True,
     # 自动选帧时是否再用视觉模型审一遍（人数/朝向/对坐）。需要 DeepSeek Key。
@@ -303,6 +306,7 @@ class Config:
             "lean" if str(settings.get("prompt_mode") or "").strip().lower() == "lean" else "full"
         )
         settings["continuityAutoChain"] = bool(settings.get("continuityAutoChain", False))
+        settings["requireAnimaticConfirm"] = bool(settings.get("requireAnimaticConfirm", False))
         settings["image_provider"] = (
             "comfy"
             if str(settings.get("image_provider") or "").strip().lower() == "comfy"
@@ -420,6 +424,7 @@ class Config:
             "lean" if str(current.get("prompt_mode") or "").strip().lower() == "lean" else "full"
         )
         current["continuityAutoChain"] = bool(current.get("continuityAutoChain", False))
+        current["requireAnimaticConfirm"] = bool(current.get("requireAnimaticConfirm", False))
         current["image_provider"] = (
             "comfy"
             if str(current.get("image_provider") or "").strip().lower() == "comfy"
@@ -632,6 +637,7 @@ class Config:
             "retryBaseDelay": settings.get("retry_base_delay", 0.8),
             "costPrices": dict(settings.get("costPrices") or {}),
             "continuityAutoChain": bool(settings.get("continuityAutoChain", False)),
+            "requireAnimaticConfirm": bool(settings.get("requireAnimaticConfirm", False)),
             "comfyHost": str(settings.get("comfy_host") or ""),
             "comfyCkpt": str(settings.get("comfy_ckpt") or ""),
             "comfyControlnet": str(settings.get("comfy_controlnet") or ""),

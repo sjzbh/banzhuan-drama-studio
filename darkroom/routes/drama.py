@@ -81,6 +81,37 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         self._episode_assets(route[1])
         return True
 
+    if len(route) == 3 and route[0] == "episodes" and route[2] == "animatic":
+        if method == "GET":
+            self._json({"animatic": self.app.episodes.animatic_state(route[1])})
+            return True
+        if method == "POST":
+            data = self._read_json()
+            result = self.app.episodes.animatic(
+                route[1],
+                ffmpeg=str(data.get("ffmpeg") or "").strip() or None,
+                use_ffmpeg=not parse_bool(data.get("noVideo")),
+            )
+            self._json(
+                {
+                    "animatic": self.app.episodes.animatic_state(route[1]),
+                    "result": result,
+                },
+                status=201,
+            )
+            return True
+
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "animatic" and route[3] == "confirm":
+        if method == "POST":
+            data = self._read_json()
+            digest = str(data.get("digest") or "").strip() or None
+            self._json({"animatic": self.app.episodes.confirm_animatic(route[1], digest=digest)})
+            return True
+        if method == "DELETE":
+            self._read_json()
+            self._json({"animatic": self.app.episodes.clear_animatic_confirm(route[1])})
+            return True
+
     if route == ["narrative-kb"] and method == "GET":
         self._json(
             {

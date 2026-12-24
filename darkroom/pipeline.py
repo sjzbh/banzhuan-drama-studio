@@ -783,6 +783,85 @@ class EpisodeService(
             use_ffmpeg=use_ffmpeg,
         )
 
+    def animatic_state(self, episode_id: str, *, out_dir: str | Path | None = None) -> dict[str, Any]:
+        """当前分镜对应的 Animatic 状态（none/ready/confirmed/stale + 确认闸门信息）。"""
+        from . import animatic as animatic_layer
+
+        episode = self.get(episode_id)
+        return animatic_layer.state(
+            self.config,
+            episode,
+            library=self.library,
+            out_dir=out_dir,
+        )
+
+    def confirm_animatic(
+        self,
+        episode_id: str,
+        *,
+        digest: str | None = None,
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """确认当前分镜的 Animatic 节奏/景别/时长；写入 episode.animatic。"""
+        from . import animatic as animatic_layer
+
+        with self.lock:
+            # get() 会做分镜/角色归一化并按需落盘，保证状态摘要与预演生成时同源。
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            current = animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+            episode["animatic"] = animatic_layer.confirmation_record(
+                current,
+                now_iso(),
+                digest=digest,
+            )
+            self._save(episode)
+            return animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+
+    def clear_animatic_confirm(
+        self,
+        episode_id: str,
+        *,
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """撤销 Animatic 确认（保留已生成的预演文件）。"""
+        from . import animatic as animatic_layer
+
+        with self.lock:
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            if "animatic" in episode:
+                episode.pop("animatic", None)
+                self._save(episode)
+            current = animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+        return current
+
+    def guard_animatic(self, episode: dict[str, Any], *, action: str = "付费生成") -> dict[str, Any]:
+        """付费/生成前闸门；设置关闭时是无操作。"""
+        from . import animatic as animatic_layer
+
+        return animatic_layer.require_confirmed(
+            self.config,
+            episode,
+            library=self.library,
+            action=action,
+        )
+
     def _public(self, episode: dict[str, Any]) -> dict[str, Any]:
         data = json.loads(json.dumps(episode, ensure_ascii=False))
         self._ensure_asset_ids(data)
@@ -1026,6 +1105,11 @@ class EpisodeService(
                 settings = episode.get("settings") if isinstance(episode.get("settings"), dict) else {}
                 settings["gagEnabled"] = coerce_enabled(value)
                 episode["settings"] = settings
+            if "requireAnimaticConfirm" in data:
+                # 付费生成前是否强制要求已确认 Animatic；显式写入后覆盖全局设置。
+                episode["requireAnimaticConfirm"] = coerce_enabled(
+                    data.get("requireAnimaticConfirm"), False
+                )
             if "branchFlags" in data:
                 # 增强支线的开关：关掉只是"不参与"，不影响主线出片。
                 raw_flags = data.get("branchFlags")

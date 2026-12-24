@@ -116,6 +116,8 @@ export const state = {
     page: 0,
     pageSize: 6,
     stage: "plan",
+    animatic: null,
+    animaticBusy: false,
     cards: {},
     videoPreview: null,
   },

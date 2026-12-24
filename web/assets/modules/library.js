@@ -4633,6 +4633,7 @@ export function openSettings(options = {}) {
       <label class="form-field"><span class="field-label">RETRY ATTEMPTS / 重试次数</span><input id="setting-retry-max-attempts" type="number" min="1" max="6" value="${Number(settings.retryMaxAttempts || 3)}"><span class="field-hint">仅对超时/上游 5xx 做带抖动的指数退避；额度与鉴权错误立即换通道或报错。</span></label>
       <label class="form-field"><span class="field-label">RETRY BASE DELAY / 初始退避秒</span><input id="setting-retry-base-delay" type="number" min="0" max="10" step="0.1" value="${Number(settings.retryBaseDelay ?? 0.8)}"></label>
       <label class="form-field full checkbox-field"><input type="checkbox" id="setting-continuity-auto-chain" ${settings.continuityAutoChain ? "checked" : ""}> <span>同场自动衔接：同一拍拆出多镜时，上一镜末帧自动继承为下一镜首帧；换拍重起新镜（默认关，避免替你决定剪辑点）</span></label>
+      <label class="form-field full checkbox-field"><input type="checkbox" id="setting-require-animatic-confirm" ${settings.requireAnimaticConfirm ? "checked" : ""}> <span>付费生成前要求确认预演：生成关键帧 / 视频前，必须先有与当前分镜一致且已人工确认的零成本 Animatic 预演（默认关；单集可在「06 预演」卡覆盖）</span></label>
       <label class="form-field"><span class="field-label">DEEPSEEK MODEL</span><input id="setting-deepseek-model" value="${escapeAttr(settings.deepseekModel || "")}" spellcheck="false" list="deepseek-model-list"><datalist id="deepseek-model-list">${(settings.models?.deepseek || []).map((model) => `<option value="${escapeAttr(model)}">`).join("")}</datalist></label>
       <label class="form-field full"><span class="field-label">DEEPSEEK BASE URL</span><input id="setting-deepseek-base-url" value="${escapeAttr(settings.deepseekBaseUrl || "")}" spellcheck="false"><span class="field-hint">默认 https://api.deepseek.com，服务端会请求 /chat/completions。</span></label>
       <label class="form-field"><span class="field-label">ARK TEXT MODEL / 可选</span><input id="setting-text-model" value="${escapeAttr(settings.textModel || "")}" spellcheck="false" list="text-model-list"><datalist id="text-model-list">${(settings.models?.arkText || []).map((model) => `<option value="${escapeAttr(model)}">`).join("")}</datalist><span class="field-hint">方舟文本模型需要先在控制台开通；DeepSeek 通道不受影响。</span></label>
@@ -4755,6 +4756,7 @@ export function openSettings(options = {}) {
             retryMaxAttempts: Number($("#setting-retry-max-attempts", layer)?.value) || 3,
             retryBaseDelay: Number($("#setting-retry-base-delay", layer)?.value ?? 0.8),
             continuityAutoChain: Boolean($("#setting-continuity-auto-chain", layer)?.checked),
+            requireAnimaticConfirm: Boolean($("#setting-require-animatic-confirm", layer)?.checked),
             textModel: $("#setting-text-model", layer).value.trim(),
             deepseekBaseUrl: $("#setting-deepseek-base-url", layer).value.trim(),
             deepseekModel: $("#setting-deepseek-model", layer).value.trim(),

@@ -6,7 +6,7 @@
 
 ## 质量门禁
 
-八道门 + 交付门（共 9 道）：
+八道门 + 预演门 + 交付门（共 10 道）：
 
 1. **项目 / PROFILE**：私用项目、私用角色标签阻断。
 2. **角色身份 / IDENTITY**：人物卡、参考图、旧画风。
@@ -15,7 +15,12 @@
 5. **许可 / LICENSE**：参考图/参考组许可；未知许可 preflight 警告，delivery 错误。
 6. **连续性 / CONTINUITY**：首帧/关键帧存在。
 7. **时长 / DURATION**：分镜时长、总时长偏差。
-8. **表情 / EXPRESSION**：喜剧集（gag3d）的表情软检查（只警告，需要视觉模型）。
+8. **预演 / ANIMATIC**：开启 `requireAnimaticConfirm`（全局设置或单集覆盖）时，
+   要求存在与当前分镜一致且已确认的 Animatic 预演：`none → animatic_missing`、
+   `stale → animatic_stale`、`ready → animatic_unconfirmed` 均为 error（阻断）；
+   `confirmed` 通过。未强制时 `stale/ready` 只警告，`none` 不报。详见
+   [ANIMATIC.md](ANIMATIC.md)。
+9. **表情 / EXPRESSION**：喜剧集（gag3d）的表情软检查（只警告，需要视觉模型）。
 
 交付模式额外：
 
@@ -75,7 +80,7 @@ python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --d
 漫剧页新增「质量门禁 / 成本」：
 
 - preflight/delivery 切换
-- 九道门状态、错误/警告列表
+- 十道门状态、错误/警告列表
 - 成本 totals
 - 门禁通过后可生成交付包
 
@@ -96,6 +101,7 @@ python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --d
 ## 测试
 
 - `tests/test_quality.py`：preflight/delivery、私用阻断、交付拒绝、成本账本
+- `tests/test_animatic_flow.py`：预演门（强制/非强制的 missing/unconfirmed/stale）
 - `tests/test_cost.py`：单价/计费秒数账本、单集成本报告、CLI
 - `tests/test_golden.py`：黄金集稳定报告、只读 fixture、与 `expected.json` 比对及回归失败退出码
 - `tests/test_e2e.py::test_09h_quality_and_costs`：API 门禁、成本、交付拒绝

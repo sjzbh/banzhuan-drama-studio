@@ -12,6 +12,7 @@ import json
 import sys
 from typing import Any
 
+from . import animatic as animatic_layer
 from .bible import CharacterBibleService
 from .config import Config
 from .narrative import NarrativeService
@@ -56,6 +57,14 @@ class AutomationService:
         paid = [stage for stage in stages if stage in PAID_STAGES]
         if paid and not allow_paid:
             raise ValueError(f"阶段 {', '.join(paid)} 会产生图片/视频费用；需要 allowPaid=true")
+        gated_paid = [stage for stage in paid if stage in {"keyframes", "video"}]
+        if gated_paid:
+            animatic_layer.require_confirmed(
+                self.config,
+                self.episodes.get(episode_id),
+                library=self.episodes.library,
+                action=f"自动化阶段 {', '.join(gated_paid)}",
+            )
         before = self.episodes.costs.summary(episode_id).get("totals", {})
         before_total = sum(int(value) for value in before.values())
         report: dict[str, Any] = {"episodeId": episode_id, "stages": [], "errors": []}

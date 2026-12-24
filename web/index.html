@@ -773,9 +773,9 @@
           <div class="film-board-scroll">
             <div class="film-empty" id="film-empty">
               <span class="empty-glyph">▤</span>
-              <p class="eyebrow">MAIN: CHAPTER → BEATS → SHOTS → VIDEO → CUT ／ BRANCH: DIRECTOR · CAST · WORLD · VOICE</p>
+              <p class="eyebrow">MAIN: CHAPTER → BEATS → SHOTS → ANIMATIC → VIDEO → CUT ／ BRANCH: DIRECTOR · CAST · WORLD · VOICE</p>
               <h3>先给工坊一章小说</h3>
-              <p>九张流程卡分两层：<b>主线五张</b>（原文 → 节拍 → 分镜 → 视频 → 成片，缺了就出不了片）和<b>增强支线四张</b>（导演计划、角色资产、世界资产、声音，跳过也能出片，只是质量打折）。支线用虚线挂在对应节点上。卡片可以拖到任意位置，按你的习惯摆。</p>
+              <p>十张流程卡分两层：<b>主线六张</b>（原文 → 节拍 → 分镜 → 预演 → 视频 → 成片；预演用零成本分镜卡先看节奏/景别/时长，再决定要不要付费）和<b>增强支线四张</b>（导演计划、角色资产、世界资产、声音，跳过也能出片，只是质量打折）。支线用虚线挂在对应节点上。卡片可以拖到任意位置，按你的习惯摆。</p>
             </div>
             <div class="flow-desktop" id="film-workspace" hidden>
               <div class="flow-tiles" id="film-tiles">
@@ -928,10 +928,35 @@
                 </div>
               </article>
 
-              <!-- 06 · 声音（可选支线：分镜 → 声音 → 视频；也可以分镜直接进视频） -->
+              <!-- 06 · 预演（零成本 Animatic；分镜之后、付费生成之前的节奏/景别/时长确认闸门） -->
+                  <article class="flow-tile" data-flow-card="animatic">
+                    <button type="button" class="flow-tile-face" data-flow-open="animatic">
+                      <span class="flow-tile-top"><span class="flow-tile-seq">06</span><span class="flow-pill" id="flow-pill-animatic">待预演</span></span>
+                      <span class="flow-tile-name"><b>预演</b><small>ANIMATIC · 零成本分镜预演与付费前确认</small></span>
+                      <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-animatic">—</span><span class="flow-tile-open">展开 ↗</span></span>
+                      <span class="flow-tile-next">下一步</span>
+                    </button>
+                <div class="flow-tile-body" data-flow-body="animatic">
+                  <div class="flow-card-tools">
+                    <p class="flow-card-note" id="film-animatic-note">分镜拆完后先零成本预演一遍：逐镜分镜卡（时长、景别、运镜、人物、对白）按成片节奏串成整集预览；只读本地，不调用任何付费 API。</p>
+                    <div class="flow-card-actions">
+                      <button type="button" class="button button-outline" id="film-animatic-generate">生成预演（零成本）↗</button>
+                      <button type="button" class="button button-accent" id="film-animatic-confirm">确认预演</button>
+                      <button type="button" class="button button-ghost" id="film-animatic-unconfirm" hidden>撤销确认</button>
+                      <a class="button button-ghost" id="film-animatic-open-html" target="_blank" rel="noopener" hidden>打开 HTML 预览 ↗</a>
+                      <a class="button button-ghost" id="film-animatic-open-video" target="_blank" rel="noopener" hidden>打开 MP4 预览 ↗</a>
+                    </div>
+                  </div>
+                  <div class="flow-card-note film-animatic-summary" id="flow-animatic-summary">还没有读取预演状态。</div>
+                  <label class="film-checkbox-line film-animatic-gate"><input type="checkbox" id="film-animatic-require"> <span>付费生成前要求先确认本集预演（未确认时拦住关键帧 / 视频生成；默认跟随全局设置）</span></label>
+                  <div class="film-animatic-preview" id="film-animatic-preview"><p class="flow-card-note">生成后在这里预览整集节奏；产出路径会显示在上方摘要里。</p></div>
+                </div>
+              </article>
+
+              <!-- 07 · 声音（可选支线：分镜 → 声音 → 视频；也可以分镜直接进视频） -->
                   <article class="flow-tile" data-flow-card="voice">
                     <button type="button" class="flow-tile-face" data-flow-open="voice">
-                      <span class="flow-tile-top"><span class="flow-tile-seq">06</span><span class="flow-pill" id="flow-pill-voice">可选</span></span>
+                      <span class="flow-tile-top"><span class="flow-tile-seq">07</span><span class="flow-pill" id="flow-pill-voice">可选</span></span>
                       <span class="flow-tile-name"><b>声音</b><small>VOICE · 台词时长 / TTS 预演</small></span>
                       <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-voice">—</span><span class="flow-tile-open">展开 ↗</span></span>
                       <span class="flow-tile-next">可选支线</span>
@@ -948,10 +973,10 @@
                 </div>
               </article>
 
-              <!-- 07 · 视频 -->
+              <!-- 08 · 视频 -->
                   <article class="flow-tile" data-flow-card="video">
                     <button type="button" class="flow-tile-face" data-flow-open="video">
-                      <span class="flow-tile-top"><span class="flow-tile-seq">07</span><span class="flow-pill" id="flow-pill-video">待开始</span></span>
+                      <span class="flow-tile-top"><span class="flow-tile-seq">08</span><span class="flow-pill" id="flow-pill-video">待开始</span></span>
                       <span class="flow-tile-name"><b>视频</b><small>VIDEO · Seedance 生成与成片条</small></span>
                       <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-video">—</span><span class="flow-tile-open">展开 ↗</span></span>
                       <span class="flow-tile-next">下一步</span>
@@ -969,10 +994,10 @@
                 </div>
               </article>
 
-              <!-- 08 · 成片 -->
+              <!-- 09 · 成片 -->
                   <article class="flow-tile" data-flow-card="final">
                     <button type="button" class="flow-tile-face" data-flow-open="final">
-                      <span class="flow-tile-top"><span class="flow-tile-seq">08</span><span class="flow-pill" id="flow-pill-final">待开始</span></span>
+                      <span class="flow-tile-top"><span class="flow-tile-seq">09</span><span class="flow-pill" id="flow-pill-final">待开始</span></span>
                       <span class="flow-tile-name"><b>成片</b><small>FINAL · 本地合成与质量门禁</small></span>
                       <span class="flow-tile-foot"><span class="flow-tile-count" id="flow-count-final">—</span><span class="flow-tile-open">展开 ↗</span></span>
                       <span class="flow-tile-next">下一步</span>
@@ -1023,7 +1048,7 @@
   <div id="modal-root"></div>
   <div class="toast-stack" id="toast-root" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/assets/app.js?v=20261216-jobs1"></script>
+  <script type="module" src="/assets/app.js?v=20261224-animatic1"></script>
 </body>
 </html>
 

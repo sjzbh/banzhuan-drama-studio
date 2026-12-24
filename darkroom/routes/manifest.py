@@ -29,6 +29,8 @@ ROUTES = (
     {'methods': ('GET',), 'path': '/api/episodes'},
     {'methods': ('POST',), 'path': '/api/episodes/analyze'},
     {'methods': ('GET', 'PUT',), 'path': '/api/episodes/{id}'},
+    {'methods': ('GET', 'POST',), 'path': '/api/episodes/{id}/animatic'},
+    {'methods': ('POST', 'DELETE',), 'path': '/api/episodes/{id}/animatic/confirm'},
     {'methods': ('GET',), 'path': '/api/episodes/{id}/assets'},
     {'methods': ('PUT',), 'path': '/api/episodes/{id}/beats/{index}'},
     {'methods': ('GET',), 'path': '/api/episodes/{id}/beats/{index}/action-plan'},
