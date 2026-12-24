@@ -25,6 +25,7 @@ from .. import tone as tone_layer
 from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
+from .. import semantic as semantic_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -814,6 +815,9 @@ class IngestMixin:
                 "serial": self._new_numeric_id({"beats": beats}),
                 "error": "",
             }
+            semantic_beats = semantic_layer.normalize_semantic_beats(item.get("semanticBeats"))
+            if semantic_beats:
+                beat["semanticBeats"] = semantic_beats
             _normalize_production(beat, source_text)
             beats.append(beat)
         if not beats:
@@ -1029,22 +1033,37 @@ class IngestMixin:
             except (TypeError, ValueError):
                 duration = 5
             duration = _clamp_scene_duration(duration)
-            coverage.append(
-                {
-                    "function": function,
-                    "content": content[:800],
-                    "actionKey": str(item.get("actionKey") or f"{beat.get('id')}_{len(coverage) + 1}").strip()[:60],
-                    "duration": duration,
-                    "shotSize": str(item.get("shotSize") or "").strip()[:60],
-                    "camera": str(item.get("camera") or "").strip()[:240],
-                    "performance": str(item.get("performance") or "").strip()[:400],
-                    "lighting": str(item.get("lighting") or "").strip()[:240],
-                    "foreground": str(item.get("foreground") or "").strip()[:240],
-                    "text": str(item.get("text") or "").strip()[:80],
-                    "sound": str(item.get("sound") or "").strip()[:200],
-                    "transition": str(item.get("transition") or "").strip()[:200],
-                }
+            entry = {
+                "function": function,
+                "content": content[:800],
+                "actionKey": str(item.get("actionKey") or f"{beat.get('id')}_{len(coverage) + 1}").strip()[:60],
+                "duration": duration,
+                "shotSize": str(item.get("shotSize") or "").strip()[:60],
+                "camera": str(item.get("camera") or "").strip()[:240],
+                "performance": str(item.get("performance") or "").strip()[:400],
+                "lighting": str(item.get("lighting") or "").strip()[:240],
+                "foreground": str(item.get("foreground") or "").strip()[:240],
+                "text": str(item.get("text") or "").strip()[:80],
+                "sound": str(item.get("sound") or "").strip()[:200],
+                "transition": str(item.get("transition") or "").strip()[:200],
+            }
+            covers = semantic_layer.normalize_covers(
+                item.get("covers") if item.get("covers") is not None else item.get("semanticBeats"),
+                beat,
             )
+            if covers:
+                entry["covers"] = covers
+            bearer = semantic_layer.normalize_bearer(
+                item.get("bearer") if item.get("bearer") is not None else item.get("承担")
+            )
+            if bearer:
+                entry["bearer"] = bearer
+            head_plan = semantic_layer.normalize_head_plan(
+                item.get("headPlan") if item.get("headPlan") is not None else item.get("头部方案")
+            )
+            if head_plan:
+                entry["headPlan"] = head_plan
+            coverage.append(entry)
         if not coverage:
             raise ValueError("导演层没有返回可用 coverage")
         if is_first and coverage[0].get("function") != "establishing":
@@ -1076,6 +1095,9 @@ class IngestMixin:
         # split them.  Reconcile so a 10s beat cannot silently become 20s.
         # 但台词是硬下限：30 个字的反驳按语速要 6.5 秒，不能压进 4 秒镜头。
         budget, speech_need = effective_beat_budget(beat)
+        semantic_total = semantic_layer.total_seconds(beat)
+        if semantic_total:
+            budget = max(budget, int(math.ceil(semantic_total)))
         if not budget:
             budget = sum(item["duration"] for item in coverage)
         if speech_need and budget > int(beat.get("targetDuration") or 0):
@@ -1095,7 +1117,7 @@ class IngestMixin:
         beat["coverageCap"] = cap
         if merged_count:
             beat["coverageMerged"] = merged_count
-        return {
+        director = {
             "purpose": purpose,
             "durationBudget": budget,
             "plannedSeconds": planned_seconds,
@@ -1113,6 +1135,8 @@ class IngestMixin:
             "provider": "director",
             "updated": now_iso(),
         }
+        semantic_layer.ensure_pause_bearer(director, beat)
+        return director
 
     def _ensure_action_coverage(
         self,
@@ -1160,6 +1184,7 @@ class IngestMixin:
                 director["durationBudget"] = budget
                 director["budgetDrift"] = sum(reconciled) - budget
                 director["budgetClamped"] = sum(reconciled) != budget
+            semantic_layer.ensure_pause_bearer(director, beat)
             return director
         rebuilt: list[dict[str, Any]] = []
         for item in template[:8]:
@@ -1191,6 +1216,7 @@ class IngestMixin:
         director["durationBudget"] = budget
         director["budgetDrift"] = sum(reconciled) - budget
         director["budgetClamped"] = sum(reconciled) != budget
+        semantic_layer.ensure_pause_bearer(director, beat)
         return director
 
     def scan_sources(self, episode_id: str) -> dict[str, Any]:
@@ -1279,6 +1305,12 @@ class IngestMixin:
                 beat["props"] = split_list(data.get("props"))[:8]
             if "dialogue" in data:
                 beat["dialogue"] = _normalize_dialogue(data.get("dialogue"), "")
+            if "semanticBeats" in data:
+                semantic_beats = semantic_layer.normalize_semantic_beats(data.get("semanticBeats"))
+                if semantic_beats:
+                    beat["semanticBeats"] = semantic_beats
+                else:
+                    beat.pop("semanticBeats", None)
             if "sourceText" in data:
                 beat["sourceText"] = str(data.get("sourceText") or "").strip()[:4000]
                 beat["sourceEdited"] = True

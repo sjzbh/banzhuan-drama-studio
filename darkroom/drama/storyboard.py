@@ -26,6 +26,7 @@ from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
 from .. import situation as situation_layer
+from .. import semantic as semantic_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -2007,6 +2008,8 @@ class StoryboardMixin:
                 )
             used_motifs = action_motifs(episode, exclude_beat=str(beat.get("id") or ""))
             situation_line = situation_layer.prompt_for_beat(episode, beat_index)
+            semantic_block = semantic_layer.prompt_block(beat)
+            semantic_hint = semantic_layer.breakdown_instruction(beat, beat.get("director"))
             instruction = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
                 f"{visual_line}"
@@ -2014,6 +2017,8 @@ class StoryboardMixin:
                 f"已知角色（禁止换人、换核心外观）：{json.dumps(cast, ensure_ascii=False)}\n"
                 f"当前节拍（不含原文）：{json.dumps(brief, ensure_ascii=False)}\n"
                 f"{situation_line + chr(10) if situation_line else ''}"
+                f"{semantic_block + chr(10) if semantic_block else ''}"
+                f"{semantic_hint + chr(10) if semantic_hint else ''}"
                 f"场景一致性（所有镜头必须保持）：{brief['setting'] or '按节拍 summary 推导'}\n"
                 f"{shot_budget_line(*_prompt_budget(beat))}\n"
                 f"导演计划（必须遵守）：{json.dumps(beat.get('director') or {}, ensure_ascii=False)}\n"
@@ -2107,6 +2112,19 @@ class StoryboardMixin:
                 item for item in shots[:8]
                 if isinstance(item, dict) and str(item.get("prompt") or "").strip()
             ]
+            for item in usable_shots:
+                covers = semantic_layer.normalize_covers(
+                    item.get("covers") if item.get("covers") is not None else item.get("semanticBeats"),
+                    beat,
+                )
+                if covers:
+                    item["covers"] = covers
+                    seconds = semantic_layer.coverage_seconds(beat, covers)
+                    if seconds > 0:
+                        item["semanticSeconds"] = seconds
+                else:
+                    item.pop("covers", None)
+                    item.pop("semanticSeconds", None)
             # 时长由台词决定：每镜下限 = 这一镜要说的台词按语速念完的时间，
             # 加起来超出节拍预算就加长这一拍（不压语速、不改台词）。
             budget_seconds, speech_total = effective_beat_budget(beat)
@@ -2249,6 +2267,8 @@ class StoryboardMixin:
                     "timing": timing_info,
                     "durationReason": timing_layer.describe(timing_info),
                     "needsLastFrame": bool(timing_info.get("needsLastFrame")),
+                    **semantic_layer.scene_fields(beat, item.get("covers")),
+                    "bearer": semantic_layer.normalize_bearer(item.get("bearer")),
                     "selected": True,
                     "status": "draft",
                     "providerTaskId": None,

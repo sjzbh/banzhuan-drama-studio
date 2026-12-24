@@ -981,6 +981,14 @@ def allocate_shot_durations(
         weights: list[float] = []
         for item, floor in zip(items, floors):
             wanted = _clamp_scene_duration(item.get("duration"), default=5) if isinstance(item, dict) else 5
+            if isinstance(item, dict):
+                try:
+                    semantic_seconds = float(item.get("semanticSeconds") or 0)
+                except (TypeError, ValueError):
+                    semantic_seconds = 0.0
+                if semantic_seconds > 0:
+                    # 语义 beat 级剪辑时长是这一镜的节奏参考（生成下限仍由 floor 决定）
+                    wanted = max(wanted, int(math.ceil(min(SCENE_MAX_DURATION, semantic_seconds))))
             weights.append(max(0.0, float(wanted) - floor) + 0.5)
         weight_sum = sum(weights) or 1.0
         for index, weight in enumerate(weights):
@@ -1359,6 +1367,7 @@ PLAN_SYSTEM_PROMPT = """你是中文短剧/漫剧的章节策划、选角和节�
 20. 空间与动作必须可拍：先建立房间/楼道/家具位置，再发生动作；除明确从门外/画面外进入的角色外，角色不能凭空出现。一个 5 秒镜头只完成一个主动作，破门、抓人、扛人、冲出等多步骤动作要拆成多镜或明确的长镜头链。机位必须有真实落脚点，住宅/室内不要航拍、高位俯压、穿墙或穿门。
 16. 每个节拍输出 intent：写这一拍的戏眼、潜台词和关系变化——谁在掩饰、争夺、害怕或让步，观众应该感到什么。不要复述 summary，不要写镜头、景别或动作设计。
 17. 每个节拍输出 dialogue：只放这一拍原文里引号内的台词，逐字保留；speaker 用角色名，判断不出就留空；没有台词就返回空数组。不要把旁白、心理活动、动作说明改写成台词。
+17b. 每个有台词的节拍同时输出 semanticBeats（语义 beat 表，表演/镜头层）：**一个语义 beat = 一次意图变化，不是一句话**；一句台词可拆 1–4 个，边界是破折号、转折词、反问、称呼变化、话题切换、动作插入；空台词的纯反应也必须单列成 beat（reaction=true）。每项字段：line（逐字台词，纯反应留空字符串）、speaker、intent（动词开头：通知/抬价/补刀/堵退路/试探/拖时间）、pause（停顿秒数，0 / 0.2 / 0.4 / 0.6，不许留空）、turn（局面变化，只标在真正改变局面的那一项，其余空字符串）、reaction（布尔）。没有台词的纯环境拍可以给空数组。
 18. 额外输出 locations 和 props：把全章**同一地点**的所有描写合并成一条 location（地点、时间、内外景、光线、陈设、材质），把**同一物品**的所有描写合并成一条 prop（外形、材质、颜色、状态）。同一实体只出现一次，不要按句子重复建卡；原文没写到的字段留空。
    每条 location / prop 必须给 reuse（true/false）：**这个地点或物品在后续是否还会重复出现**？
    - 只出现一次、纯过场的地点（一次性的走廊、门口、街角）→ reuse=false；
@@ -1446,6 +1455,11 @@ JSON schema：
       "dialogue": [
         {"speaker": "角色名", "line": "这一拍逐字台词", "delivery": "自然、轻声、停顿半拍"}
       ],
+      "semanticBeats": [
+        {"line": "别哭丧着脸", "speaker": "老师", "intent": "通知式安抚", "pause": 0, "turn": "", "reaction": false},
+        {"line": "", "speaker": "", "intent": "制造落差", "pause": 0.4, "turn": "", "reaction": true},
+        {"line": "土木工程，死路一条！", "speaker": "老师", "intent": "补刀", "pause": 0.3, "turn": "他闭嘴了", "reaction": false}
+      ],
       "sentenceStart": 1,
       "sentenceEnd": 2,
       "setting": "黄昏·逍遥宗山门·外景，破旧山门/缺角石碑，暖橘逆光",
@@ -1502,6 +1516,7 @@ DIRECTOR_SYSTEM_PROMPT = """DIRECTOR_V1
 11. sound 写画外/环境/动作音；transition 写与下一镜的衔接方式（切、声音先入、动作接、视线接等）。
 12. 真实影视、演员、品牌、标志性台词或可识别 IP 一律不引用。
 13. 剧情内实景文字（宗门匾额、石碑、招牌、书页）可以出现；把必要文字简短写进 coverage 的 text。只禁止字幕、水印、签名、UI 文字和额外乱码。
+13b. 若输入给了「语义 beat 表」：每个 coverage 每项都要写 covers（覆盖的语义 beat 编号数组，每个语义 beat 至少被一项覆盖）、bearer（只能填 说话 / 停顿 / 反应 / 补刀 / 定格）、headPlan（只能填 锁死 / 一次位移 / 只对嘴+剪辑）。**停顿必须由某一项 bearer="停顿" 的镜头承担**，不能让模型凭空演停顿；一镜只给一个位移。语义 beat 的剪辑时长合计超过节拍预算时，coverage 总时长至少覆盖该合计。
 
 JSON schema：
 {
@@ -1519,6 +1534,9 @@ JSON schema：
       "function": "establishing",
       "content": "大远景航拍，夕阳从山脊斜切进画面，镜头缓慢下压并向山门推进；前景是飘动的枯草，中景是缺角石碑，背景山门只剩半扇，暖橘逆光把石面照出粗糙颗粒；镜头最后停住，不出现人物。",
       "actionKey": "establish_sect_gate",
+      "covers": [1, 2],
+      "bearer": "说话",
+      "headPlan": "锁死",
       "duration": 5,
       "shotSize": "大远景转全景",
       "camera": "航拍缓慢下压 + 前推，末段停稳",
@@ -1628,6 +1646,7 @@ BREAKDOWN_SYSTEM_PROMPT = """BREAKDOWN_V1
 8. prompt 是给 Seedance 的视觉提示词，不写“首帧/参考图/上一张图”。剧情内实景文字（匾额、石碑、招牌、书页）允许出现，用 readableText 列出最多 1–2 个短词；不要字幕、水印、签名、UI 文字或额外乱码。文字是关键剧情信息时，提示词仍可写，但建议后期叠准确字。
    **叙述分诊里标成 graphic 的句子不要写进 prompt**：那些是程序绘制的界面/文书图层（面板、通告、报纸），镜头只拍人物看它/用它/被它影响的反应，图层由后期叠加；不要描述面板内容，也不要让模型把字画进画面。
 9. dialogue 只能来自输入的节拍 dialogue / 当前镜头已有台词，逐字保留并为每句绑定说话角色和语气；没有台词就返回空数组。不要把旁白、心理活动或动作说明硬改成台词，不要新增人物或新增台词。
+9b. 若输入给了「语义 beat 表」：每镜写 covers（覆盖的语义 beat 编号数组，每个语义 beat 至少被一镜覆盖，语义 beat 数多于镜头数时就近合并，不许丢 beat）与 bearer（说话 / 停顿 / 反应 / 补刀 / 定格）。导演指定了停顿承担镜时，那一镜必须承接停顿；每镜的剪辑节奏参考对应语义 beat 的剪辑时长，镜头时长仍按 4–15 秒生成下限与台词语速分配。
 10. 台词不要为了塞进固定秒数而改写或砍短：**镜头时长由台词长度决定**（服务端会按语速量出来并给这一镜足够的秒数，单镜上限 15 秒）。一句台词能在一镜里说完就整句说完，超过 15 秒才拆成两镜。delivery 只写具体的语速、停顿、气息、音量和轻微重音；有季设定 / 基调时按基调的配音规则写（例如「语速偏快、句尾上扬、带一点气声」），没有基调时按正常人说话写。**语速默认就是正常人说话的 1.0–1.1×，不要写 0.9× 这种偏慢倍率**——除非原文明确写「压低声音/喃喃/慢慢说」；争执、砍价、叫卖这类当街场面，音量要放开（原文若写了旁人回头/围观，就是证据），写成「音量抬高、语速偏快（1.05–1.15×）、一句顶一句、句尾不拖」，不要写成「气声、收着说」。任何情况下都不要写吼叫/哭喊/声嘶力竭/播音腔，不要用「开心/悲伤/愤怒」这类情绪形容词代替物理描述。
 11. 严格复用输入的角色名；不新增角色，不改变身份、年龄、发型和固定服装。
 12. 不引用真实影视、演员、品牌、标志性台词或可识别 IP；不使用露骨性、血腥或仇恨内容。
@@ -1654,6 +1673,8 @@ JSON schema：
       "function": "establishing",
       "actionKey": "establish_sect_gate",
       "characters": [],
+      "covers": [1],
+      "bearer": "说话",
       "duration": 5,
       "readableText": ["逍遥"],
       "shotSize": "大远景转全景",
