@@ -38,6 +38,7 @@ from typing import Any, Callable
 
 from . import tone as tone_layer
 from . import speech as speech_layer
+from . import timing as timing_layer
 from .people import AGE_BAND_LABELS, age_band_of, gender_of
 from .utils import atomic_write_json, clip_text, now_iso, read_json
 
@@ -1918,22 +1919,35 @@ def scene_clip_seconds(episode: dict[str, Any], config: Any, scene: dict[str, An
     return media_duration(media / clip)
 
 
+def scene_cut_seconds(episode: dict[str, Any], config: Any, scene: dict[str, Any]) -> float:
+    """Playable length of one shot after ``useWindow``; 0.0 when it has no clip yet.
+
+    成片里这一镜不一定整段都播：模型最少给 4 秒，节奏可能只需要其中 1–2 秒。
+    ``scene.useWindow`` 就是那一截；它夹在素材实际长度内，避免手填越界。
+    """
+    measured = scene_clip_seconds(episode, config, scene)
+    if measured <= 0:
+        return 0.0
+    window = timing_layer.use_window_seconds(scene, measured)
+    return round(window, 3) if window else round(measured, 3)
+
+
 def scene_play_seconds(episode: dict[str, Any], config: Any) -> dict[str, float]:
     """How long each selected shot actually plays in the cut.
 
-    A finished shot is as long as its clip, not as long as the plan said.  Voice
-    has to line up with the clip, otherwise every re-timed shot drifts a little
-    and the last line lands on the wrong picture.
+    A finished shot is as long as its clip (or its ``useWindow``), not as long
+    as the plan said.  Voice has to line up with the actual cut, otherwise every
+    re-timed or trimmed shot drifts a little and the last line lands on the
+    wrong picture.
     """
     result: dict[str, float] = {}
     for scene in episode.get("scenes") or []:
         if not isinstance(scene, dict) or not scene.get("selected", True) or scene.get("trashed"):
             continue
         measured = scene_clip_seconds(episode, config, scene)
-        if measured > 0:
-            result[str(scene.get("id") or "")] = round(measured, 3)
-            continue
-        result[str(scene.get("id") or "")] = round(max(0.5, float(scene.get("duration") or 5)), 3)
+        base = measured if measured > 0 else max(0.5, float(scene.get("duration") or 5))
+        window = timing_layer.use_window_seconds(scene, base)
+        result[str(scene.get("id") or "")] = round(window if window else base, 3)
     return result
 
 
@@ -2383,7 +2397,7 @@ def apply_timing(episode: dict[str, Any], config: Any = None, *, max_scene: floa
         total = _scene_need(scene_lines, fitted=True)
         scene["voiceDuration"] = round(total, 3)
         title = scene.get("title") or scene.get("id")
-        clip = scene_clip_seconds(episode, config, scene) if config is not None else 0.0
+        clip = scene_cut_seconds(episode, config, scene) if config is not None else 0.0
         if clip > 0:
             if total > clip + 0.02:
                 warnings.append(
@@ -2512,7 +2526,7 @@ def fit_plan(
         scene_lines = [line for line in by_scene.get(scene_id) or [] if line.get("status") == "ready"]
         if not scene_lines:
             continue
-        clip = scene_clip_seconds(episode, config, scene)
+        clip = scene_cut_seconds(episode, config, scene)
         need = _scene_need(scene_lines, fitted=False)
         if clip <= 0:
             # 还没生成画面：这一镜的时长由配音决定（audio-first），不逼台词变速。

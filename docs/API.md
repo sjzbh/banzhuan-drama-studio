@@ -81,6 +81,7 @@
 | POST | `/api/episodes/{id}/scenes/{sceneId}/pose` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/restore` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/trash` |
+| POST/PUT/DELETE | `/api/episodes/{id}/scenes/{sceneId}/window` |
 | POST | `/api/episodes/{id}/scriptify` |
 | POST | `/api/episodes/{id}/split` |
 | POST | `/api/episodes/{id}/stems` |

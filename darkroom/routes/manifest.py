@@ -73,6 +73,7 @@ ROUTES = (
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/pose'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/restore'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/trash'},
+    {'methods': ('POST', 'PUT', 'DELETE',), 'path': '/api/episodes/{id}/scenes/{sceneId}/window'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scriptify'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/split'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/stems'},

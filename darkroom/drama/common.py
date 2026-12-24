@@ -1159,10 +1159,12 @@ def build_subtitles(
     voice_srt = voice_layer.build_voice_subtitles(episode, scenes, config)
     if voice_srt:
         return voice_srt
+    # 成片按实际播放长度推进：已生成镜头按素材/useWindow，未生成才退回计划时长。
+    play = voice_layer.scene_play_seconds(episode, config) if config is not None else {}
     cues: list[tuple[float, float, str]] = []
     cursor = 0.0
     for scene in scenes:
-        duration = max(1.0, float(scene.get("duration") or 5))
+        duration = max(0.4, float(play.get(str(scene.get("id") or "")) or scene.get("duration") or 5))
         narration_text = str(scene.get("narration") or "").strip().replace("\n", " ")
         if narration_text:
             # 旁白时间按语速（含标点停顿）算，别按字数拍脑袋

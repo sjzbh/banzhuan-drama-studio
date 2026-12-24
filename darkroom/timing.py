@@ -18,11 +18,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
 SCENE_MIN = 4
 SCENE_MAX = 15
+# 剪辑窗口再短也要有一帧以上的长度；比它短的窗口按无效处理。
+MIN_USE_SECONDS = 0.2
 
 # 景别由远到近：数字越大越近
 SHOT_DEPTH = {
@@ -181,3 +184,65 @@ def describe(floor_data: dict[str, Any]) -> str:
         f"运镜 {floor_data.get('move')}s / 动作 {floor_data.get('action')}s / "
         f"特写 {floor_data.get('insert')}s)"
     )
+
+
+def normalize_use_window(
+    raw: Any, clip_seconds: float | None = None
+) -> dict[str, float] | None:
+    """把 ``scene.useWindow`` 规整成 ``{"start", "end"}``；无效返回 None。
+
+    生成时长与剪辑时长是两件事：视频模型最少给 4 秒（Seedance 4–15s），
+    但节奏需要 0.4–2.5 秒的镜头。``useWindow`` 记录这一段**在成片里实际播哪一截**，
+    合成时按它裁剪，配音/字幕按它推进；没有它时保持旧行为（整段都播）。
+
+    接受 ``{"start": 0.5, "end": 1.9}`` 或 ``[0.5, 1.9]``；给 ``clip_seconds`` 时
+    自动夹到素材长度内。NaN/Inf、反向窗口、短于 ``MIN_USE_SECONDS`` 都算无效。
+    """
+    if isinstance(raw, dict):
+        start_raw, end_raw = raw.get("start"), raw.get("end")
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        start_raw, end_raw = raw[0], raw[1]
+    else:
+        return None
+    try:
+        start, end = float(start_raw), float(end_raw)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(start) and math.isfinite(end)):
+        return None
+    total = None
+    if clip_seconds is not None:
+        try:
+            value = float(clip_seconds)
+        except (TypeError, ValueError):
+            value = 0.0
+        if math.isfinite(value) and value > 0:
+            total = value
+    if total is not None:
+        start = max(0.0, min(start, total))
+        end = min(end, total)
+    else:
+        start = max(0.0, start)
+    if end - start < MIN_USE_SECONDS:
+        return None
+    return {"start": round(start, 3), "end": round(end, 3)}
+
+
+def use_window_seconds(scene: Any, clip_seconds: float | None = None) -> float | None:
+    """这一镜按 useWindow 实际播几秒；没有有效窗口返回 None（=整段）。"""
+    raw = scene.get("useWindow") if isinstance(scene, dict) else scene
+    window = normalize_use_window(raw, clip_seconds)
+    if window is None:
+        return None
+    return round(window["end"] - window["start"], 3)
+
+
+def describe_use_window(window: Any) -> str:
+    """给人看的一行，例如 ``1.4s（0.50→1.90）``。"""
+    if not isinstance(window, dict):
+        return ""
+    try:
+        start, end = float(window.get("start")), float(window.get("end"))
+    except (TypeError, ValueError):
+        return ""
+    return f"{end - start:.2f}s（{start:.2f}→{end:.2f}）"

@@ -68,6 +68,29 @@
 | `scene.needsLastFrame` | 起幅落幅差 ≥3 级：需要尾帧才能稳住运镜 |
 | `beat.targetDuration` | 这一拍实际时长（装不下就加长） |
 
+## 剪辑窗口 useWindow：生成 4 秒，只播 1 秒
+
+模型最少给 4 秒，但短剧节奏常常只需要其中 0.4–2.5 秒（v2 实测：5 秒素材里变化被推到
+3.7–4.7 秒；15.17 秒生成只用到 1.92 秒）。所以**生成时长与剪辑时长必须分开记**：
+
+- `scene.useWindow = {"start": 0.5, "end": 1.9}`：这一镜在成片里实际播哪一截；
+  留空 = 整段都播（与旧行为一致）。
+- 合成（`compose`）按窗口裁剪每一镜的 video/audio 再拼接；`finalDuration` 按实际播放长度记。
+- 配音与字幕（`voice.scene_play_seconds`）按窗口推进：台词适配、气口、字幕游标都对齐到成片。
+- 窗口会自动夹到素材实际长度内；反向窗口、短于 0.2 秒的窗口按无效处理（退回整段）。
+- 设置/清除：
+
+```bash
+PUT    /api/episodes/{id}/scenes/{sid}/window   {"start": 0.5, "end": 1.9}
+DELETE /api/episodes/{id}/scenes/{sid}/window   # 清除窗口，整段播放
+```
+
+代码：`darkroom/timing.py` 的 `normalize_use_window()` / `use_window_seconds()`、
+`voice.scene_cut_seconds()`、`EpisodeService.set_scene_window()`。
+
+> 运动曲线量出的建议窗口（`motion.choose_use_window`）可自动写进 `useWindow`，
+> 见 `docs/MOTION.md`。
+
 ## 只改时长、不改镜头
 
 镜头提示词写好了 / 关键帧出了，但语速模型或时长规则改了？**不要重跑拆镜**（会换镜头、白费关键帧），跑：

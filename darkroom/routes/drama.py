@@ -342,6 +342,24 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         return True
 
     if (
+        len(route) == 5
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "window"
+        and method in {"PUT", "POST", "DELETE"}
+    ):
+        # 剪辑窗口：生成 4–15 秒素材，成片里只播 useWindow 这一截；DELETE 清除。
+        if method == "DELETE":
+            episode = self.app.episodes.set_scene_window(route[1], route[3])
+        else:
+            data = self._read_json()
+            episode = self.app.episodes.set_scene_window(
+                route[1], route[3], start=data.get("start"), end=data.get("end")
+            )
+        self._json({"episode": episode})
+        return True
+
+    if (
         len(route) == 6
         and route[0] == "episodes"
         and route[2] == "scenes"

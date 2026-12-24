@@ -2997,6 +2997,40 @@ class RenderMixin:
             LOGGER.warning("图形层叠加失败，用原片：%s", exc)
             return path
 
+    def set_scene_window(
+        self, episode_id: str, scene_id: str, *, start: Any = None, end: Any = None
+    ) -> dict[str, Any]:
+        """设置或清除一镜的剪辑窗口（``scene.useWindow``）。
+
+        生成时长和剪辑时长是两件事：模型给 4–15 秒素材，成片里可能只播
+        0.4–2.5 秒。``start`` / ``end`` 都传空 = 清除窗口、整段播放。
+        这里只查最基本的合法性；越界会在合成与配音计时时夹到素材实际长度内
+        （素材到底几秒，要生成完才知道）。
+        """
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (
+                    item
+                    for item in episode.get("scenes") or []
+                    if isinstance(item, dict) and str(item.get("id")) == str(scene_id)
+                ),
+                None,
+            )
+            if scene is None:
+                raise ValueError("分镜不存在")
+            if start is None and end is None:
+                scene.pop("useWindow", None)
+                scene.pop("useWindowSource", None)
+            else:
+                window = timing_layer.normalize_use_window({"start": start, "end": end})
+                if window is None:
+                    raise ValueError("剪辑窗口无效：需要 0 ≤ start < end，且不短于 0.2 秒")
+                scene["useWindow"] = window
+                scene["useWindowSource"] = "manual"
+            self._save(episode)
+            return self._public(episode)
+
     def compose(
         self,
         episode_id: str,
@@ -3067,19 +3101,33 @@ class RenderMixin:
             inputs: list[str] = []
             filters: list[str] = []
             probe: list[tuple[Path, bool, float]] = []
+            # 每一镜的剪辑窗口：生成 4–15 秒，成片里可能只播其中 0.4–2.5 秒。
+            # 没有 useWindow 时窗口为 None，行为和以前一样（整段都播）。
+            windows: list[dict[str, float] | None] = []
             for index, scene in enumerate(scenes):
                 path = media_dir / str(scene["videoFile"])
                 if not path.exists():
                     raise ValueError(f"分镜文件缺失：{path.name}")
                 # 程序图形层（面板/通告/报纸）：先烘进这一镜，再进总图
                 path = self._overlay_graphic(scene, path, media_dir)
-                has_audio, duration = self._probe_media(path)
-                if duration <= 0:
-                    duration = float(scene.get("duration") or 5)
+                has_audio, raw_duration = self._probe_media(path)
+                if raw_duration <= 0:
+                    raw_duration = float(scene.get("duration") or 5)
+                window = timing_layer.normalize_use_window(scene.get("useWindow"), raw_duration)
+                windows.append(window)
+                duration = (
+                    round(window["end"] - window["start"], 3) if window else raw_duration
+                )
                 probe.append((path, has_audio, duration))
                 inputs.extend(["-i", str(path)])
+                trim_video = ""
+                if window:
+                    trim_video = (
+                        f"trim=start={window['start']:.3f}:end={window['end']:.3f},"
+                        "setpts=PTS-STARTPTS,"
+                    )
                 filters.append(
-                    f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"[{index}:v]{trim_video}scale={width}:{height}:force_original_aspect_ratio=decrease,"
                     f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24"
                     f"{lut_arg}[v{index}]"
                 )
@@ -3164,9 +3212,18 @@ class RenderMixin:
                     map_args = ["-map", "[outv]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
             elif any_audio:
                 for index, (_, has_audio, duration) in enumerate(probe):
+                    window = windows[index] if index < len(windows) else None
+                    trim_audio = ""
+                    if window:
+                        trim_audio = (
+                            f"atrim=start={window['start']:.3f}:end={window['end']:.3f},"
+                            "asetpts=PTS-STARTPTS,"
+                        )
                     if has_audio:
                         filters.append(
-                            f"[{index}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
+                            f"[{index}:a]{trim_audio}aresample=48000,"
+                            "aformat=sample_fmts=fltp:channel_layouts=stereo[a"
+                            f"{index}]"
                         )
                     else:
                         filters.append(
@@ -3315,7 +3372,7 @@ class RenderMixin:
                 os.replace(temp, output)
             episode["subtitled"] = subtitled
             episode["finalVideoFile"] = "final.mp4"
-            episode["finalDuration"] = sum(int(scene.get("duration") or 5) for scene in scenes)
+            episode["finalDuration"] = round(total_duration, 2)
             episode["finalHasAudio"] = bool(any_audio or music_path or voice_track_path)
             episode["status"] = "composed"
             self._save(episode)
