@@ -1,0 +1,215 @@
+{
+  "episodeId": "ep-golden",
+  "shots": [
+    {
+      "id": "a_clean",
+      "note": "身份达标、景别准确、人物在场、运动可用",
+      "shotText": "中景，织雪在柜台后抬头",
+      "expectedSize": "中景",
+      "row": {
+        "identity": {
+          "avg": 91.0
+        },
+        "shotSize": {
+          "label": "中景",
+          "faceRatio": 0.1
+        },
+        "palette": {
+          "avg": 84.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 4
+        },
+        "staging": {
+          "duplicateFrames": 0,
+          "strangers": 0
+        },
+        "framing": {
+          "ok": true,
+          "head": 0.42,
+          "target": 0.4,
+          "problems": []
+        },
+        "motion": {
+          "moving": true,
+          "usableRatio": 0.72,
+          "lateOnset": false,
+          "onset": 0.5,
+          "notes": []
+        }
+      }
+    },
+    {
+      "id": "b_size",
+      "note": "身份很高但景别跨一档（远景 vs 中景），只能 B",
+      "shotText": "中景，织雪把纸袋递过去",
+      "expectedSize": "中景",
+      "row": {
+        "identity": {
+          "avg": 93.0
+        },
+        "shotSize": {
+          "label": "远景",
+          "faceRatio": 0.02
+        },
+        "palette": {
+          "avg": 80.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 4
+        },
+        "staging": {
+          "duplicateFrames": 0,
+          "strangers": 0
+        }
+      }
+    },
+    {
+      "id": "b_framing",
+      "note": "构图头顶被切，身份达标也只能 B",
+      "shotText": "中近景，织雪低头看纸袋",
+      "expectedSize": "中近景",
+      "row": {
+        "identity": {
+          "avg": 86.0
+        },
+        "shotSize": {
+          "label": "中近景",
+          "faceRatio": 0.1
+        },
+        "palette": {
+          "avg": 78.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 4
+        },
+        "framing": {
+          "ok": false,
+          "head": 0.1,
+          "target": 0.38,
+          "problems": [
+            "头顶被切"
+          ]
+        }
+      }
+    },
+    {
+      "id": "b_motion",
+      "note": "动作起点太晚、有效占比 22%，只能 B",
+      "shotText": "中景，织雪转身推开后门",
+      "expectedSize": "中景",
+      "row": {
+        "identity": {
+          "avg": 86.0
+        },
+        "shotSize": {
+          "label": "中景",
+          "faceRatio": 0.1
+        },
+        "palette": {
+          "avg": 82.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 4
+        },
+        "motion": {
+          "moving": true,
+          "usableRatio": 0.22,
+          "lateOnset": false,
+          "onset": 2.8,
+          "notes": [
+            "有效时长只占 22%"
+          ]
+        }
+      }
+    },
+    {
+      "id": "c_mid",
+      "note": "身份 70 属于勉强可用 C",
+      "shotText": "中景，织雪抬眼看向门口",
+      "expectedSize": "中景",
+      "row": {
+        "identity": {
+          "avg": 70.0
+        },
+        "shotSize": {
+          "label": "中景",
+          "faceRatio": 0.1
+        },
+        "palette": {
+          "avg": 80.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 4
+        }
+      }
+    },
+    {
+      "id": "f_low",
+      "note": "身份低于 60 不可用 F",
+      "shotText": "中景，织雪站在雨里",
+      "expectedSize": "中景",
+      "row": {
+        "identity": {
+          "avg": 52.0
+        },
+        "shotSize": {
+          "label": "中景",
+          "faceRatio": 0.1
+        },
+        "palette": {
+          "avg": 70.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 4
+        }
+      }
+    },
+    {
+      "id": "f_missing",
+      "note": "该有人的镜头全程没脸 F",
+      "shotText": "中景，织雪站在柜台前",
+      "expectedSize": "中景",
+      "row": {
+        "identity": null,
+        "shotSize": {
+          "label": "中景",
+          "faceRatio": 0.1
+        },
+        "palette": {
+          "avg": 80.0
+        },
+        "presence": {
+          "expected": 1,
+          "framesWithFace": 0
+        }
+      }
+    },
+    {
+      "id": "c_empty",
+      "note": "无人物空镜不因没脸判 F",
+      "shotText": "",
+      "expectedSize": "",
+      "row": {
+        "identity": null,
+        "shotSize": {
+          "label": "",
+          "faceRatio": null
+        },
+        "palette": {
+          "avg": 75.0
+        },
+        "presence": {
+          "expected": 0,
+          "framesWithFace": 0
+        }
+      }
+    }
+  ]
+}

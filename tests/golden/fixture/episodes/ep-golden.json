@@ -1,0 +1,90 @@
+{
+  "id": "ep-golden",
+  "title": "黄金集：雨夜面包店",
+  "profile": "delivery",
+  "settings": {
+    "styleKey": "semi"
+  },
+  "visualStyle": "semi",
+  "targetSeconds": 15,
+  "finalDuration": 0,
+  "cast": [
+    {
+      "name": "织雪",
+      "characterId": "c0001",
+      "referenceImageId": "i0001",
+      "styleKey": "semi"
+    }
+  ],
+  "locations": [
+    {
+      "id": "SCN-0001",
+      "name": "面包店"
+    }
+  ],
+  "props": [],
+  "scenes": [
+    {
+      "id": "s1",
+      "title": "推门进店",
+      "duration": 5,
+      "sceneAssetId": "SCN-0001",
+      "propAssetIds": [],
+      "castRefs": [
+        {
+          "name": "织雪",
+          "characterId": "c0001",
+          "lookId": "i0001"
+        }
+      ],
+      "styleId": "semi",
+      "status": "succeeded",
+      "prompt": "雨夜，少女推门走进面包店，暖灯映在玻璃上",
+      "shotSize": "中景",
+      "camera": "缓慢推近",
+      "action": "推门抬头",
+      "dialogue": "还有面包吗？",
+      "firstFrameImageId": "i0002",
+      "videoFile": "s1.mp4",
+      "useWindow": {
+        "start": 1.0,
+        "end": 2.5
+      }
+    },
+    {
+      "id": "s2",
+      "title": "接过面包",
+      "duration": 10,
+      "sceneAssetId": "SCN-0001",
+      "propAssetIds": [],
+      "castRefs": [
+        {
+          "name": "织雪",
+          "characterId": "c0001",
+          "lookId": "i0001"
+        }
+      ],
+      "styleId": "semi",
+      "status": "draft",
+      "prompt": "织雪接过纸袋，低头看面包，镜头分两段推进",
+      "shotSize": "中近景",
+      "firstFrameImageId": "i0002",
+      "segments": [
+        {
+          "segmentId": "seg1",
+          "duration": 5,
+          "frameSeconds": 1.0,
+          "videoFile": "segment-02-seg1.mp4"
+        },
+        {
+          "segmentId": "seg2",
+          "duration": 5,
+          "frameSeconds": 1.0,
+          "videoFile": "segment-02-seg2.mp4"
+        }
+      ]
+    }
+  ],
+  "created": "2026-12-01T20:00:00+08:00",
+  "updated": "2026-12-01T20:00:00+08:00"
+}

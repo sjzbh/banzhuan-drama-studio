@@ -1,0 +1,24 @@
+{
+  "id": "i0002",
+  "seq": 2,
+  "file": "0002-雨夜面包店首帧.jpg",
+  "thumb": "0002-雨夜面包店首帧.jpg",
+  "title": "雨夜面包店首帧",
+  "promptId": null,
+  "categories": {},
+  "tags": [
+    "黄金集"
+  ],
+  "source": "seedream",
+  "model": "",
+  "width": 320,
+  "height": 180,
+  "created": "2026-12-01T20:00:00+08:00",
+  "updated": "2026-12-01T20:00:00+08:00",
+  "favorite": false,
+  "videoIds": [],
+  "originalName": "",
+  "provider": {},
+  "styleKey": "semi",
+  "styleRevision": 8
+}

@@ -1,0 +1,38 @@
+{
+  "pairs": [
+    {
+      "id": "identical",
+      "note": "同一张图作为首尾帧",
+      "first": "frames/a.png",
+      "last": "frames/a-twin.png"
+    },
+    {
+      "id": "detail_change",
+      "note": "局部道具颜色变了，必须判有差异",
+      "first": "frames/a.png",
+      "last": "frames/a-detail.png"
+    },
+    {
+      "id": "drift",
+      "note": "构图/色调全变，判差异大",
+      "first": "frames/a.png",
+      "last": "frames/b-drift.png"
+    }
+  ],
+  "palette": [
+    {
+      "id": "matches",
+      "image": "frames/color-red.png",
+      "palette": [
+        "#C83C32"
+      ]
+    },
+    {
+      "id": "mismatch",
+      "image": "frames/color-blue.png",
+      "palette": [
+        "#C83C32"
+      ]
+    }
+  ]
+}

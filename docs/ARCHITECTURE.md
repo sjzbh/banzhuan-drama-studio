@@ -28,6 +28,7 @@ darkroom/situation.py              局面账本：每场一行（性质→动作
 darkroom/semantic.py               语义 beat（S1）与停顿归属（S2）：挂在事件 beat 下，注入导演/拆镜
 darkroom/keyframe_chain.py         关键帧链：共享中间帧、帧距定时与一镜多段（segments 读写/校验/时间）
 darkroom/cost.py                   成本账本与单集成本报告：单价/计费秒数、元每可用秒、每分钟成片、返工率
+darkroom/golden.py                 离线黄金集回归：固定 fixture → 成本/质量门/身份命中/可用窗口/关键帧指标
 darkroom/jobs.py                  JobStore + JobWorker（registry.sqlite / WAL）
 darkroom/providers.py             统一请求、错误分类、退避、主备路由
 darkroom/routes/manifest.py       自动生成的路由清单（不要手改）

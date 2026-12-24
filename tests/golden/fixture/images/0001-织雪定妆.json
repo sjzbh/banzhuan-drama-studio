@@ -1,0 +1,24 @@
+{
+  "id": "i0001",
+  "seq": 1,
+  "file": "0001-织雪定妆.jpg",
+  "thumb": "0001-织雪定妆.jpg",
+  "title": "织雪定妆",
+  "promptId": null,
+  "categories": {},
+  "tags": [
+    "黄金集"
+  ],
+  "source": "seedream",
+  "model": "",
+  "width": 320,
+  "height": 180,
+  "created": "2026-12-01T20:00:00+08:00",
+  "updated": "2026-12-01T20:00:00+08:00",
+  "favorite": false,
+  "videoIds": [],
+  "originalName": "",
+  "provider": {},
+  "styleKey": "semi",
+  "styleRevision": 8
+}

@@ -79,11 +79,26 @@ python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --d
 - 成本 totals
 - 门禁通过后可生成交付包
 
+## 黄金集离线回归
+
+`python tools/golden_regression.py` 读取 `tests/golden/` 的固定 fixture（最小 vault +
+账本 + 运动曲线 + 首尾帧/色板图片），在临时目录里跑真实服务并输出稳定报告：
+
+- 成本：估算花费、生成/可用秒数、元/可用秒、每分钟成片、重抽与返工率
+- 质量门：preflight / delivery 的 ready、errors、warnings、各门状态与问题码
+- 身份命中：镜头评级 A/B/C/F、身份可用线命中率、景别与镜头语言匹配
+- 可用窗口：运动曲线 → onset / usableRatio / suggestedUse / lateOnset
+- 关键帧：首尾帧一致性结论/分数与色板接近度
+
+不调用付费 API、不依赖 ffmpeg / OpenCV / 视觉模型，CI 会直接执行；详见
+[GOLDEN_REGRESSION.md](GOLDEN_REGRESSION.md)。
+
 ## 测试
 
 - `tests/test_quality.py`：preflight/delivery、私用阻断、交付拒绝、成本账本
+- `tests/test_cost.py`：单价/计费秒数账本、单集成本报告、CLI
+- `tests/test_golden.py`：黄金集稳定报告、只读 fixture、与 `expected.json` 比对及回归失败退出码
 - `tests/test_e2e.py::test_09h_quality_and_costs`：API 门禁、成本、交付拒绝
-- 全套 **122 个测试通过**
 
 ## 已知限制
 

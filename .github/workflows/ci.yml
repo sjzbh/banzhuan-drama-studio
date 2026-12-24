@@ -37,7 +37,7 @@ jobs:
           ffmpeg -version | head -n 1
 
       - name: Python compileall
-        run: python -m compileall -q darkroom server.py desktop.py launcher.py tests tools/check_api_docs.py
+        run: python -m compileall -q darkroom server.py desktop.py launcher.py tests tools/check_api_docs.py tools/golden_regression.py
 
       - name: Unit tests (Fake Ark / Fake DeepSeek)
         env:
@@ -58,3 +58,8 @@ jobs:
 
       - name: API/docs route drift check
         run: python tools/check_api_docs.py
+
+      - name: Golden set offline regression
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/golden_regression.py

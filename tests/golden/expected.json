@@ -1,0 +1,314 @@
+{
+  "schemaVersion": 1,
+  "costs": {
+    "episodeId": "ep-golden",
+    "estimatedEvents": 0,
+    "events": 6,
+    "finalSeconds": 3.5,
+    "generatedSeconds": 20.0,
+    "spendByKind": {
+      "audio": 0.09,
+      "image": 0.75,
+      "video": 30.0
+    },
+    "spendTotalYuan": 30.84,
+    "totals": {
+      "audio": 1,
+      "image": 3,
+      "video": 4
+    },
+    "usableRatio": 0.175,
+    "usableSeconds": 3.5,
+    "video": {
+      "attempts": 4,
+      "plannedClips": 3,
+      "rerolls": 1,
+      "reworkRate": 0.25,
+      "usableClips": 3
+    },
+    "yuanPerMinute": 528.69,
+    "yuanPerUsableSecond": 8.8114
+  },
+  "quality": {
+    "delivery": {
+      "errors": 4,
+      "gateStatuses": {
+        "cast_identity": "pass",
+        "continuity": "pass",
+        "delivery": "fail",
+        "duration": "pass",
+        "expression": "pass",
+        "license": "fail",
+        "project": "pass",
+        "scene_assets": "pass",
+        "style": "pass"
+      },
+      "issueCounts": {
+        "missing_final": 1,
+        "scene_not_rendered": 1,
+        "unknown_license": 1,
+        "video_missing": 1
+      },
+      "ready": false,
+      "totalSeconds": 15.0,
+      "warnings": 0
+    },
+    "episodeId": "ep-golden",
+    "preflight": {
+      "errors": 0,
+      "gateStatuses": {
+        "cast_identity": "pass",
+        "continuity": "pass",
+        "delivery": "pass",
+        "duration": "pass",
+        "expression": "pass",
+        "license": "warn",
+        "project": "pass",
+        "scene_assets": "pass",
+        "style": "pass"
+      },
+      "issueCounts": {
+        "unknown_license": 1
+      },
+      "ready": true,
+      "totalSeconds": 15.0,
+      "warnings": 1
+    }
+  },
+  "scoring": {
+    "shots": [
+      {
+        "composite": 90.7,
+        "expectedSize": "中景",
+        "failed": [],
+        "grade": "A",
+        "id": "a_clean",
+        "identityHit": true,
+        "requestedSize": "中景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 80.5,
+        "expectedSize": "中景",
+        "failed": [
+          "景别"
+        ],
+        "grade": "B",
+        "id": "b_size",
+        "identityHit": true,
+        "requestedSize": "中景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 86.4,
+        "expectedSize": "中近景",
+        "failed": [
+          "构图"
+        ],
+        "grade": "B",
+        "id": "b_framing",
+        "identityHit": true,
+        "requestedSize": "中近景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 87.6,
+        "expectedSize": "中景",
+        "failed": [
+          "运动"
+        ],
+        "grade": "B",
+        "id": "b_motion",
+        "identityHit": true,
+        "requestedSize": "中景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 79.0,
+        "expectedSize": "中景",
+        "failed": [
+          "身份"
+        ],
+        "grade": "C",
+        "id": "c_mid",
+        "identityHit": false,
+        "requestedSize": "中景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 67.0,
+        "expectedSize": "中景",
+        "failed": [
+          "身份"
+        ],
+        "grade": "F",
+        "id": "f_low",
+        "identityHit": false,
+        "requestedSize": "中景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 44.0,
+        "expectedSize": "中景",
+        "failed": [
+          "身份",
+          "在场"
+        ],
+        "grade": "F",
+        "id": "f_missing",
+        "identityHit": false,
+        "requestedSize": "中景",
+        "sizeMatch": true
+      },
+      {
+        "composite": 42.5,
+        "expectedSize": "",
+        "failed": [
+          "身份"
+        ],
+        "grade": "C",
+        "id": "c_empty",
+        "identityHit": null,
+        "requestedSize": "",
+        "sizeMatch": true
+      }
+    ],
+    "summary": {
+      "count": 8,
+      "grades": {
+        "A": 1,
+        "B": 3,
+        "C": 2,
+        "F": 2
+      },
+      "identityEligible": 7,
+      "identityHitRate": 0.5714,
+      "identityHits": 4,
+      "sizeMatches": 8
+    }
+  },
+  "motion": {
+    "cases": [
+      {
+        "id": "early_action",
+        "ok": true,
+        "moving": true,
+        "onset": 0.0,
+        "end": 3.75,
+        "activeRatio": 0.75,
+        "usableRatio": 0.76,
+        "suggestedUse": [
+          0.0,
+          3.8
+        ],
+        "lateOnset": false
+      },
+      {
+        "id": "late_action",
+        "ok": true,
+        "moving": true,
+        "onset": 3.75,
+        "end": 4.75,
+        "activeRatio": 0.2,
+        "usableRatio": 0.23,
+        "suggestedUse": [
+          3.65,
+          4.8
+        ],
+        "lateOnset": true
+      },
+      {
+        "id": "settle",
+        "ok": true,
+        "moving": true,
+        "onset": 2.5,
+        "end": 3.75,
+        "activeRatio": 0.25,
+        "usableRatio": 0.28,
+        "suggestedUse": [
+          2.4,
+          3.8
+        ],
+        "lateOnset": false
+      },
+      {
+        "id": "still",
+        "ok": true,
+        "moving": false,
+        "onset": null,
+        "end": null,
+        "activeRatio": 0.0,
+        "usableRatio": 0.0,
+        "suggestedUse": [
+          0.0,
+          5.0
+        ],
+        "lateOnset": false
+      },
+      {
+        "id": "noise_spike",
+        "ok": true,
+        "moving": false,
+        "onset": null,
+        "end": null,
+        "activeRatio": 0.0,
+        "usableRatio": 0.0,
+        "suggestedUse": [
+          0.0,
+          5.0
+        ],
+        "lateOnset": false
+      }
+    ]
+  },
+  "keyframes": {
+    "pairs": [
+      {
+        "id": "identical",
+        "verdict": "一致",
+        "score": {
+          "min": 0.98,
+          "max": 1.0
+        },
+        "worstCellScore": {
+          "min": 0.9
+        }
+      },
+      {
+        "id": "detail_change",
+        "verdict": "有差异",
+        "score": {
+          "min": 0.9,
+          "max": 0.99
+        },
+        "worstCellScore": {
+          "max": 0.88
+        }
+      },
+      {
+        "id": "drift",
+        "verdict": "差异大",
+        "score": {
+          "max": 0.68
+        },
+        "worstCellScore": {
+          "max": 0.85
+        }
+      }
+    ],
+    "palette": [
+      {
+        "id": "matches",
+        "score": {
+          "min": 90.0
+        }
+      },
+      {
+        "id": "mismatch",
+        "score": {
+          "max": 60.0
+        }
+      }
+    ]
+  }
+}
