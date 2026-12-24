@@ -37,7 +37,7 @@ jobs:
           ffmpeg -version | head -n 1
 
       - name: Python compileall
-        run: python -m compileall -q darkroom server.py desktop.py launcher.py tests tools/check_api_docs.py tools/golden_regression.py
+        run: python -m compileall -q darkroom server.py desktop.py launcher.py tests tools/check_api_docs.py tools/golden_regression.py tools/animatic.py
 
       - name: Unit tests (Fake Ark / Fake DeepSeek)
         env:

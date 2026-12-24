@@ -762,6 +762,27 @@ class EpisodeService(
         """单集成本报告：生成/可用秒数、元/可用秒、每分钟成片、重抽与返工率。"""
         return self.costs.episode_report(self._load(episode_id))
 
+    def animatic(
+        self,
+        episode_id: str,
+        *,
+        out_dir: str | Path | None = None,
+        ffmpeg: str | None = None,
+        use_ffmpeg: bool = True,
+    ) -> dict[str, Any]:
+        """零成本 Animatic 预演：逐镜分镜卡 + 整集预览（HTML 回退），不调用付费 API。"""
+        from . import animatic as animatic_layer
+
+        episode = self.get(episode_id)
+        return animatic_layer.generate_animatic(
+            self.config,
+            episode,
+            library=self.library,
+            out_dir=out_dir,
+            ffmpeg=ffmpeg,
+            use_ffmpeg=use_ffmpeg,
+        )
+
     def _public(self, episode: dict[str, Any]) -> dict[str, Any]:
         data = json.loads(json.dumps(episode, ensure_ascii=False))
         self._ensure_asset_ids(data)
