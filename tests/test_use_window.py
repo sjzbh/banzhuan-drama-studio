@@ -163,6 +163,96 @@ class SceneWindowServiceTests(unittest.TestCase):
             self.service.set_scene_window("ep0001", "missing", start=0, end=1)
 
 
+class MotionWindowAttachTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="darkroom-window-motion-")
+        self.config = Config(Path(self.tmp.name) / "vault")
+        self.service = EpisodeService(self.config, Library(self.config))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_attach_records_suggestion_and_auto_adopts(self):
+        from darkroom.motion import analyze_curve
+
+        curve_result = analyze_curve(
+            [0.3] * 30 + [6.0] * 8 + [0.3] * 2, 8.0, duration=5.0
+        )
+        episode = make_episode(
+            {
+                "id": "s1",
+                "title": "一",
+                "selected": True,
+                "duration": 5,
+                "videoFile": "s1.mp4",
+                "useWindow": {"start": 0.2, "end": 1.2},
+                "useWindowSource": "manual",
+            }
+        )
+        episode["scenes"].append(
+            {
+                "id": "s2",
+                "title": "二",
+                "selected": True,
+                "duration": 5,
+                "videoFile": "s2.mp4",
+            }
+        )
+        self.service._save(episode)
+        targets = [("s1", Path("a.mp4"), 5.0), ("s2", Path("b.mp4"), 5.0)]
+        with mock.patch("darkroom.motion.motion_curve", return_value=curve_result), mock.patch(
+            "darkroom.drama.render.shutil.which", return_value="/usr/bin/ffmpeg"
+        ):
+            touched = self.service._attach_motion_windows("ep0001", targets, auto=True)
+        self.assertEqual(set(touched), {"s1", "s2"})
+        stored = self.service._load("ep0001")
+        by_id = {scene["id"]: scene for scene in stored["scenes"]}
+        # 手工窗口不被自动建议覆盖
+        self.assertEqual(by_id["s1"]["useWindow"], {"start": 0.2, "end": 1.2})
+        self.assertEqual(by_id["s1"]["useWindowSource"], "manual")
+        self.assertIn("motionCurve", by_id["s1"])
+        self.assertTrue(by_id["s1"]["motionWindow"]["source"] == "auto")
+        # 没有窗口的镜头在 auto 打开时采用建议
+        self.assertEqual(by_id["s2"]["useWindowSource"], "motion")
+        self.assertAlmostEqual(
+            by_id["s2"]["useWindow"]["end"] - by_id["s2"]["useWindow"]["start"],
+            by_id["s2"]["motionWindow"]["end"] - by_id["s2"]["motionWindow"]["start"],
+            places=3,
+        )
+        # 关掉 auto 再量一次：自动窗口被撤掉，但建议保留
+        with mock.patch("darkroom.motion.motion_curve", return_value=curve_result), mock.patch(
+            "darkroom.drama.render.shutil.which", return_value="/usr/bin/ffmpeg"
+        ):
+            self.service._attach_motion_windows("ep0001", targets, auto=False)
+        stored = self.service._load("ep0001")
+        by_id = {scene["id"]: scene for scene in stored["scenes"]}
+        self.assertNotIn("useWindow", by_id["s2"])
+        self.assertIn("motionWindow", by_id["s2"])
+
+    def test_attach_skips_without_ffmpeg(self):
+        self.service._save(make_episode())
+        with mock.patch("darkroom.drama.render.shutil.which", return_value=None):
+            self.assertEqual(
+                self.service._attach_motion_windows(
+                    "ep0001", [("s1", Path("a.mp4"), 5.0)], auto=True
+                ),
+                {},
+            )
+
+
+class SceneMotionFieldsTests(unittest.TestCase):
+    def test_fields_are_compact(self):
+        from darkroom.motion import analyze_curve, scene_motion_fields
+
+        result = analyze_curve([0.3] * 30 + [6.0] * 8 + [0.3] * 2, 8.0, duration=5.0)
+        fields = scene_motion_fields(result, duration=5.0, settle=False)
+        self.assertEqual(fields["motionWindow"]["source"], "auto")
+        self.assertIn("motionCurve", fields)
+        self.assertNotIn("curve", fields["motionCurve"])
+        self.assertNotIn("buckets", fields["motionCurve"])
+        self.assertTrue(fields["motionCurve"]["moving"])
+
+
 class ComposeUseWindowTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="darkroom-window-compose-")

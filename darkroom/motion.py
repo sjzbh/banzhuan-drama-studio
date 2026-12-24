@@ -311,6 +311,35 @@ def choose_use_window(
     }
 
 
+def scene_motion_fields(
+    result: dict[str, Any], *, duration: float | None = None, settle: bool = False
+) -> dict[str, Any]:
+    """把 ``motion_curve`` 的结果整理成要写回 scene 的字段（纯函数）。
+
+    - ``motionCurve``：紧凑摘要（不存整条曲线），供 UI/审计查看；
+    - ``motionWindow``：建议的剪辑窗口（``choose_use_window``，含 source/reason）。
+    """
+    window = choose_use_window(result, duration=duration or result.get("duration"), settle=settle)
+    keys = (
+        "ok",
+        "moving",
+        "duration",
+        "onset",
+        "end",
+        "strongEnd",
+        "stillHead",
+        "stillTail",
+        "activeRatio",
+        "usableRatio",
+        "suggestedUse",
+        "lateOnset",
+        "notes",
+        "problems",
+    )
+    summary = {key: result.get(key) for key in keys if result.get(key) is not None}
+    return {"motionCurve": summary, "motionWindow": window}
+
+
 def sparkline(values: list[float], width: int = 48) -> str:
     """终端里看一眼曲线形状，不依赖中文字体。"""
     blocks = "▁▂▃▄▅▆▇█"

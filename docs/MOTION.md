@@ -90,6 +90,20 @@ python tools\score_shots.py ep0002 --motion
 | `grade_shot` | 「运动」门：`lateOnset` 或可用 <30% → B |
 | `tools/motion_curve.py` | 单条 / 整镜 / 写回 use 窗口 |
 | `tools/score_shots.py --motion` | 报告里多一列 onset / 可用占比 |
+| `poll_scenes` → `_attach_motion_windows()` | 主程序分镜生成成功后自动量窗（锁外跑，失败不拖垮生成） |
+
+## 主程序里的自动量窗
+
+分镜视频下载完成后，`poll_scenes` 会在锁外对每个新视频跑一次运动曲线：
+
+- `scene.motionCurve`：紧凑摘要（onset / end / stillTail / usableRatio / notes…，不存整条曲线）；
+- `scene.motionWindow`：建议窗口 `{start, end, source, reason}`（`choose_use_window`；
+  该集最后一镜带落定，中间镜切在强动作结束）；
+- 全局设置 `motionAutoWindow`（默认 **关**）：打开且这一镜没有手工窗口时，自动把
+  `source == "auto"` 的建议写进 `scene.useWindow`（`useWindowSource="motion"`）；
+- 手工窗口（`useWindowSource="manual"`，来自 `PUT /api/episodes/{id}/scenes/{sid}/window`）
+  永远不会被自动建议覆盖；
+- 没有 ffmpeg、抽帧失败或视频无效时静默跳过，不改变分镜状态。
 
 ## 接进 manju_v2 的 edit 阶段
 

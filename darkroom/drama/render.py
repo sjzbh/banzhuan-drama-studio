@@ -25,6 +25,7 @@ from .. import tone as tone_layer
 from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
+from .. import motion as motion_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -1637,6 +1638,7 @@ class RenderMixin:
         with self.lock:
             episode = self._load(episode_id)
             media_dir = self._media_dir(episode_id)
+            motion_targets: list[tuple[str, Path, float]] = []
             by_id = {
                 str(scene.get("id")): scene for scene in (episode.get("scenes") or [])
             }
@@ -1666,6 +1668,13 @@ class RenderMixin:
                     scene["primaryTakeId"] = str(take_id)
                     scene["videoFile"] = filename
                     scene["error"] = ""
+                    motion_targets.append(
+                        (
+                            str(scene.get("id") or ""),
+                            media_dir / filename,
+                            float(scene.get("duration") or 0),
+                        )
+                    )
                     if scene.get("chainId"):
                         try:
                             self._advance_chain(episode, scene, settings, client)
@@ -1684,7 +1693,78 @@ class RenderMixin:
             ):
                 episode["status"] = "scene_error"
             self._save(episode)
-            return self._public(episode)
+        # 运动曲线量窗放在锁外：抽帧是本地 ffmpeg 活，慢但不该占住整个项目。
+        if motion_targets:
+            try:
+                self._attach_motion_windows(
+                    episode_id,
+                    motion_targets,
+                    auto=bool(settings.get("motionAutoWindow")),
+                )
+            except Exception as exc:  # 量窗失败不能拖垮生成结果
+                LOGGER.warning("运动曲线量窗失败：%s", exc)
+        with self.lock:
+            return self._public(self._load(episode_id))
+
+    def _attach_motion_windows(
+        self,
+        episode_id: str,
+        targets: list[tuple[str, Path, float]],
+        *,
+        auto: bool = False,
+    ) -> dict[str, Any]:
+        """给刚生成完的分镜量运动曲线，写入 ``motionCurve`` / ``motionWindow``。
+
+        建议窗口只记录、不直接改 ``useWindow``；只有设置里打开
+        ``motionAutoWindow`` 且这一镜没有手工窗口时才自动采用。
+        没有 ffmpeg 或测量失败时静默跳过，不影响生成状态。
+        """
+        if not targets or not shutil.which("ffmpeg"):
+            return {}
+        measured: dict[str, tuple[dict[str, Any], float]] = {}
+        for scene_id, path, duration in targets:
+            try:
+                result = motion_layer.motion_curve(path)
+            except Exception as exc:  # 单镜失败不影响其他镜
+                LOGGER.warning("运动曲线测量失败 %s：%s", scene_id, exc)
+                continue
+            measured[scene_id] = (result, duration)
+        if not measured:
+            return {}
+        touched: dict[str, Any] = {}
+        with self.lock:
+            episode = self._load(episode_id)
+            scenes = [scene for scene in (episode.get("scenes") or []) if isinstance(scene, dict)]
+            selected_ids = [
+                str(scene.get("id") or "")
+                for scene in scenes
+                if scene.get("selected", True) and not scene.get("trashed")
+            ]
+            last_id = selected_ids[-1] if selected_ids else ""
+            for scene in scenes:
+                scene_id = str(scene.get("id") or "")
+                if scene_id not in measured:
+                    continue
+                result, duration = measured[scene_id]
+                fields = motion_layer.scene_motion_fields(
+                    result, duration=duration or None, settle=(scene_id == last_id)
+                )
+                scene.update(fields)
+                suggestion = fields.get("motionWindow") or {}
+                source = str(scene.get("useWindowSource") or "")
+                if auto and source != "manual" and suggestion.get("source") == "auto":
+                    scene["useWindow"] = {
+                        "start": float(suggestion["start"]),
+                        "end": float(suggestion["end"]),
+                    }
+                    scene["useWindowSource"] = "motion"
+                elif source == "motion":
+                    # 之前是自动窗口，这次设置关了或量不出来：不要留着过期窗口。
+                    scene.pop("useWindow", None)
+                    scene.pop("useWindowSource", None)
+                touched[scene_id] = fields
+            self._save(episode)
+        return touched
 
     def _probe_media(self, path: Path) -> tuple[bool, float]:
         ffprobe = shutil.which("ffprobe")
