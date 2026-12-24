@@ -7,6 +7,7 @@ the public settings API.  The browser only ever learns whether a key exists.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -17,6 +18,24 @@ from .utils import atomic_write_json, read_json
 
 VOICE_GENDERS = ("male", "female", "neutral", "unknown")
 VOICE_AGE_BANDS = ("child", "teen", "adult", "middle", "elder", "")
+COST_PRICE_KINDS = ("image", "video", "audio", "text")
+
+
+def normalize_cost_prices(value: Any) -> dict[str, float]:
+    """成本单价覆盖（元）：只收 image/video/audio/text 四类非负数。"""
+    prices: dict[str, float] = {}
+    if not isinstance(value, dict):
+        return prices
+    for kind in COST_PRICE_KINDS:
+        if kind not in value or isinstance(value.get(kind), bool):
+            continue
+        try:
+            number = float(value[kind])
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number >= 0:
+            prices[kind] = round(number, 4)
+    return prices
 
 
 def normalize_voice_library(value: Any) -> list[dict[str, Any]]:
@@ -156,6 +175,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 音色库：id + 性别 + 年龄带，用于「按角色类型选音色」和性别校验。
     # 例：{"id": "zh_male_xxx", "label": "男中低·沉稳", "gender": "male", "ageBand": "middle", "default": false}
     "voiceLibrary": [],
+    # 成本单价覆盖（元）：image=元/张，video=元/秒，audio=元/次，text=元/次。
+    # 留空 = 用 darkroom/cost.py 内置默认价（仅估算/对账用，以真实账单为准）。
+    "costPrices": {},
 }
 
 ALLOWED_SETTING_KEYS = set(DEFAULT_SETTINGS)
@@ -343,6 +365,7 @@ class Config:
         except (TypeError, ValueError):
             reuse = 3
         settings["voicePoolReuse"] = max(1, min(10, reuse))
+        settings["costPrices"] = normalize_cost_prices(settings.get("costPrices"))
         return settings
 
     def chapter_source_dir(self) -> Path:
@@ -441,6 +464,7 @@ class Config:
             )
         except (TypeError, ValueError):
             current["comfy_launch_timeout"] = 120
+        current["costPrices"] = normalize_cost_prices(current.get("costPrices"))
         atomic_write_json(self.settings_file, current)
         return current
 
@@ -604,6 +628,7 @@ class Config:
             "textFallbackProvider": settings.get("text_fallback_provider") or "",
             "retryMaxAttempts": settings.get("retry_max_attempts", 3),
             "retryBaseDelay": settings.get("retry_base_delay", 0.8),
+            "costPrices": dict(settings.get("costPrices") or {}),
             "continuityAutoChain": bool(settings.get("continuityAutoChain", False)),
             "comfyHost": str(settings.get("comfy_host") or ""),
             "comfyCkpt": str(settings.get("comfy_ckpt") or ""),

@@ -940,6 +940,7 @@ class RenderMixin:
                     episode_id=str(episode.get("id") or ""),
                     scene_id=str(record["sceneId"]),
                     label=str(record.get("title") or ""),
+                    seconds=int(record.get("duration") or 5),
                 )
                 scene["referenceImageIds"] = record["referenceImageIds"]
                 scene["error"] = ""
@@ -1424,6 +1425,7 @@ class RenderMixin:
             episode_id=str(episode.get("id") or ""),
             scene_id=str(scene.get("id") or ""),
             label=str(scene.get("title") or ""),
+            seconds=int(scene.get("duration") or settings["default_video_duration"]),
         )
         scene["referenceImageIds"] = [
             member["referenceImageId"]
@@ -1748,6 +1750,7 @@ class RenderMixin:
                     episode_id=str(episode.get("id") or ""),
                     scene_id=f"{scene.get('id')}:{record.get('segmentId')}",
                     label=f"{record.get('title') or ''} {record.get('segmentId')}",
+                    seconds=int(record.get("duration") or keyframe_chain.DEFAULT_DURATION),
                 )
                 jobs_queue = getattr(self, "jobs", None)
                 provider_task_id = str(provider.get("id") or "")

@@ -43,6 +43,7 @@ ROUTES = (
     {'methods': ('POST',), 'path': '/api/episodes/{id}/chains/{chainId}/generate'},
     {'methods': ('GET',), 'path': '/api/episodes/{id}/chapter'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/compose'},
+    {'methods': ('GET',), 'path': '/api/episodes/{id}/costs'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/delivery'},
     {'methods': ('GET',), 'path': '/api/episodes/{id}/keyframes'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/keyframes/generate'},

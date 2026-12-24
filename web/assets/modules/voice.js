@@ -2706,13 +2706,19 @@ export async function openQualityModal() {
     const gates = report?.gates || [];
     const costs = state.qualityCosts || {};
     const totals = costs.totals || {};
+    const spend = costs.spend || {};
+    const videoCost = costs.video || {};
+    const money = (value) => (value == null ? "—" : `¥${Number(value).toFixed(2)}`);
+    const costLine = costs.events
+      ? `<span>估算花费 <b>${money(spend.totalYuan)}</b></span><span>生成 <b>${Number(costs.generatedSeconds || 0).toFixed(1)}s</b></span><span>可用 <b>${Number(costs.usableSeconds || 0).toFixed(1)}s</b></span><span>元/可用秒 <b>${money(costs.yuanPerUsableSecond)}</b></span><span>每分钟 <b>${money(costs.yuanPerMinute)}</b></span><span>重抽 <b>${Number(videoCost.rerolls || 0)}</b> 次</span>`
+      : "<span>还没有付费调用记录</span>";
     root.innerHTML = `
       <div class="quality-head">
         <div><span class="mini-label">EPISODE ${escapeHtml(episode.id || "")}</span><b>${escapeHtml(episode.title || "")}</b><small>${report ? `ERROR ${report.errors} · WARN ${report.warnings}` : "正在体检…"}</small></div>
         <div class="quality-actions"><select id="quality-mode"><option value="preflight"${mode === "preflight" ? " selected" : ""}>生成前 / PREFLIGHT</option><option value="delivery"${mode === "delivery" ? " selected" : ""}>交付 / DELIVERY</option></select><button type="button" class="button button-outline" id="quality-run">重新体检</button></div>
       </div>
       <div class="quality-gate-list">${gates.map((gate) => `<article class="quality-gate is-${gate.status}"><div><b>${escapeHtml(gate.label)}</b><small>${gate.errors ? `${gate.errors} 个错误` : gate.warnings ? `${gate.warnings} 个警告` : "通过"}</small></div><span>${gate.status === "pass" ? "PASS" : gate.status === "warn" ? "WARN" : "FAIL"}</span>${gate.issues.length ? `<ul>${gate.issues.slice(0, 8).map((issue) => `<li class="is-${issue.level}">${escapeHtml(issue.message)}</li>`).join("")}</ul>` : ""}</article>`).join("")}</div>
-      <div class="quality-costs"><span class="mini-label">COST LEDGER / 本地计数</span><div>${Object.entries(totals).length ? Object.entries(totals).map(([kind, value]) => `<span><b>${value}</b> ${escapeHtml(kind)}</span>`).join("") : "<span>还没有付费调用记录</span>"}</div><small>只记次数，不记价格；图片和视频分开计数。</small></div>
+      <div class="quality-costs"><span class="mini-label">COST LEDGER / 成本报告</span><div>${Object.entries(totals).length ? Object.entries(totals).map(([kind, value]) => `<span><b>${value}</b> ${escapeHtml(kind)}</span>`).join("") : ""}${costLine}</div><small>金额按账本单价估算，可在设置 costPrices 覆盖；重抽=同一镜/段第 2 次起的生成。</small></div>
       <p class="field-hint">门禁只读，不生成、不花钱。交付模式会要求每个分镜已有视频和最终成片，并拦截未知许可/私用项目。</p>`;
     $("#quality-mode", layer)?.addEventListener("change", async (event) => {
       mode = event.target.value;
@@ -2731,7 +2737,7 @@ export async function openQualityModal() {
       });
       const data = await response.json();
       report = data.report || null;
-      const costs = await api(`/api/costs?episodeId=${encodeURIComponent(episode.id)}`);
+      const costs = await api(`/api/episodes/${encodeURIComponent(episode.id)}/costs`);
       state.qualityCosts = costs;
       render(layer);
     } catch (error) {

@@ -375,6 +375,11 @@ class ChainGenerationTests(unittest.TestCase):
             play = voice.scene_play_seconds(self.service._load("ep0001"), self.config)
         self.assertAlmostEqual(play["s1"], 2.5, places=3)
 
+        # 每段按自己的生成时长记账：5s + 5s，默认 ¥1.5/s。
+        costs = self.service.costs.summary("ep0001")
+        self.assertAlmostEqual(costs["billable"]["videoSeconds"], 10.0, places=3)
+        self.assertAlmostEqual(costs["spend"]["byKind"]["video"], 15.0, places=4)
+
     def test_generate_requires_keyframe_images(self):
         stored = self.service._load("ep0001")
         stored["scenes"][0]["keyframes"][1]["imageId"] = ""

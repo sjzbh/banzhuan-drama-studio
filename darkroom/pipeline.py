@@ -758,6 +758,10 @@ class EpisodeService(
                 best_len = len(name)
         return best
 
+    def cost_report(self, episode_id: str) -> dict[str, Any]:
+        """单集成本报告：生成/可用秒数、元/可用秒、每分钟成片、重抽与返工率。"""
+        return self.costs.episode_report(self._load(episode_id))
+
     def _public(self, episode: dict[str, Any]) -> dict[str, Any]:
         data = json.loads(json.dumps(episode, ensure_ascii=False))
         self._ensure_asset_ids(data)

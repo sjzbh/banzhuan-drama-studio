@@ -51,6 +51,7 @@
 | POST | `/api/episodes/{id}/chains/{chainId}/generate` |
 | GET | `/api/episodes/{id}/chapter` |
 | POST | `/api/episodes/{id}/compose` |
+| GET | `/api/episodes/{id}/costs` |
 | POST | `/api/episodes/{id}/delivery` |
 | GET | `/api/episodes/{id}/keyframes` |
 | POST | `/api/episodes/{id}/keyframes/generate` |
@@ -987,6 +988,7 @@ GET  /api/episodes/{id}/quality
 POST /api/episodes/{id}/quality
 POST /api/episodes/{id}/delivery
 GET  /api/costs?episodeId=
+GET  /api/episodes/{id}/costs
 ```
 
 体检：
@@ -1027,12 +1029,27 @@ POST /api/episodes/{id}/delivery
 成本：
 
 ```json
-{"episodeId": "ep0001", "events": 12, "totals": {"image": 10, "video": 2}, "byProvider": {"ark": 12}, "recent": []}
+{
+  "episodeId": "ep0001",
+  "events": 12,
+  "totals": {"image": 10, "video": 2},
+  "byProvider": {"ark": 12},
+  "spend": {"currency": "CNY", "totalYuan": 15.75, "byKind": {"image": 0.75, "video": 15.0}},
+  "billable": {"videoSeconds": 10.0},
+  "pricing": {"image": 0.25, "video": 1.5, "audio": 0.09, "text": 0.0},
+  "estimatedEvents": 0,
+  "recent": []
+}
 ```
 
-- 只记调用次数，不记价格。
-- 图片来自手动/Bible/参数卡/角色定妆/关键帧；视频来自分镜任务。
-- 账本：`vault/costs/ledger.jsonl`。
+- 账本：`vault/costs/ledger.jsonl`；新事件记录打包时的 `unitPrice / amountYuan / billableSeconds`，
+  旧事件按当前 `settings.costPrices`（元）估算并计入 `estimatedEvents`。
+- 图片来自手动/Bible/参数卡/角色定妆/关键帧；视频来自分镜任务（按请求秒数计费）。
+- `GET /api/episodes/{id}/costs` 返回单集成本报告：`generatedSeconds`、`usableSeconds`
+  （`finalDuration` 或 `useWindow`/分段帧距之和）、`yuanPerUsableSecond`、`yuanPerMinute`、
+  `usableRatio`、`video.attempts / rerolls / reworkRate / usableClips / plannedClips`。
+- CLI：`python tools/cost_report.py --vault <vault> --episode ep0001 [--json]`。
+- 详见 [COSTS.md](COSTS.md)。
 
 Headless CLI：
 

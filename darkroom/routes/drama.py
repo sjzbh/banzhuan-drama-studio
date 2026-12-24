@@ -138,6 +138,10 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         self._json(self.app.episodes.costs.summary(self._query(query, "episodeId")))
         return True
 
+    if len(route) == 3 and route[0] == "episodes" and route[2] == "costs" and method == "GET":
+        self._json(self.app.episodes.cost_report(route[1]))
+        return True
+
     if route == ["profile"] and method == "GET":
         self._json(self.app.profile.summary())
         return True

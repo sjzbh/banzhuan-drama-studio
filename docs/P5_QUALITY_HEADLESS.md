@@ -44,16 +44,21 @@
 ## 成本账本
 
 - `vault/costs/ledger.jsonl`
-- 记录：时间、kind、provider、model、units、episodeId、sceneId、label
+- 记录：时间、kind、provider、model、units、episodeId、sceneId、label，以及记账时的
+  单价/金额/计费秒数（`metadata.unitPrice / amountYuan / billableSeconds`）
 - 接入：
   - 手动图片
   - 参数卡图片
   - Bible 图片
   - 角色定妆
   - 关键帧
-  - 分镜视频（批量 + 长镜头）
-- `GET /api/costs?episodeId=` 返回 totals/byProvider/recent。
-- 只记次数，不记价格。
+  - 分镜视频（批量 + 长镜头 + 一镜多段，按请求秒数计费）
+- `GET /api/costs?episodeId=` 返回 totals/byProvider/recent，以及 spend/billable/pricing。
+- `GET /api/episodes/{id}/costs` / `python tools/cost_report.py` 输出单集报告：
+  生成/可用秒数、元/可用秒、每分钟成片、重抽次数与返工率。
+- 单价可在设置 `costPrices` 覆盖（元）：image=元/张、video=元/秒、audio=元/次、text=元/次。
+- 旧账本事件照常可读（按当前配置估算并计入 `estimatedEvents`）。
+- 详见 [COSTS.md](COSTS.md)。
 
 ## Headless
 

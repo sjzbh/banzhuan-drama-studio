@@ -2089,6 +2089,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             "textFallbackProvider": "text_fallback_provider",
             "retryMaxAttempts": "retry_max_attempts",
             "retryBaseDelay": "retry_base_delay",
+            "costPrices": "costPrices",
             "continuityAutoChain": "continuityAutoChain",
             "comfyHost": "comfy_host",
             "comfyCkpt": "comfy_ckpt",
