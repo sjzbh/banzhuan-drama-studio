@@ -5978,6 +5978,20 @@ textarea.source-reader-text:focus { border-color: var(--line-strong); }
 .film-animatic-review-actions input { flex: 1 1 220px; width: auto; }
 .film-animatic-export-links { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .film-animatic-export-links .button { min-height: 24px; padding: 0 8px; font-size: 9px; }
+.film-previs-section { gap: 9px; }
+.film-previs-actions { justify-content: flex-start; }
+.film-previs-summary { max-width: none; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
+.film-previs-stage { display: flex; flex-direction: column; gap: 6px; }
+.film-previs-frame {
+  display: block;
+  width: 100%;
+  height: min(62vh, 560px);
+  min-height: 360px;
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  background: #0e1117;
+}
+.film-previs-meta { margin: 0; color: var(--muted-dim); font-family: var(--mono); font-size: 9px; line-height: 1.6; word-break: break-all; }
 @media (max-width: 980px) {
   .film-animatic-row { grid-template-columns: 24px 1fr; }
   .film-animatic-row-meta { grid-column: 1 / -1; }

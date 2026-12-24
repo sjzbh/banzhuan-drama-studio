@@ -401,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
             context.stop_jobs()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            context.stop_previs()
+        except Exception:  # noqa: BLE001
+            pass
         server.server_close()
     return 0
 

@@ -36,6 +36,7 @@ from ..quality import DeliveryService, QualityGateService
 from ..style_bible import StyleBibleService
 from ..taste import TasteStore
 from ..pipeline import EpisodeService
+from ..previs import PrevisUnavailable
 from ..shorts import KINDS, RATIOS, ShortVideoService
 from ..publish import BilibiliPublisher, DouyinPublisher
 from ..assets import AssetService
@@ -196,6 +197,38 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
             self._read_json()
             result = self.app.episodes.export_animatic(route[1])
             self._json(result)
+            return True
+
+    if len(route) == 3 and route[0] == "episodes" and route[2] == "previs":
+        if method == "GET":
+            self._json({"previs": self.app.previs.state(route[1])})
+            return True
+        if method == "POST":
+            data = self._read_json()
+            force = parse_bool(data.get("force"))
+            try:
+                current = self.app.previs.open_stage(route[1], force=force)
+            except PrevisUnavailable as exc:
+                self._json({"error": str(exc), "previs": self.app.previs.state(route[1])}, status=503)
+                return True
+            self._json({"previs": current, "build": current.get("build")}, status=201)
+            return True
+
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "previs" and route[3] == "rebuild":
+        if method == "POST":
+            self._read_json()
+            try:
+                current = self.app.previs.open_stage(route[1], force=True)
+            except PrevisUnavailable as exc:
+                self._json({"error": str(exc), "previs": self.app.previs.state(route[1])}, status=503)
+                return True
+            self._json({"previs": current, "build": current.get("build")})
+            return True
+
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "previs" and route[3] == "stop":
+        if method == "POST":
+            self._read_json()
+            self._json({"previs": self.app.previs.stop_stage(route[1])})
             return True
 
     if route == ["narrative-kb"] and method == "GET":

@@ -30,6 +30,7 @@ darkroom/keyframe_chain.py         关键帧链：共享中间帧、帧距定时
 darkroom/cost.py                   成本账本与单集成本报告：单价/计费秒数、元每可用秒、每分钟成片、返工率
 darkroom/golden.py                 离线黄金集回归：固定 fixture → 成本/质量门/身份命中/可用窗口/关键帧/镜头契约指标
 darkroom/animatic.py               零成本 Animatic 2.0：分镜卡 + 2.5D ffmpeg/HTML 预览、音轨、时间线手调、批注审看、OTIO/FCPXML/EDL/CSV 导出、contentDigest、确认状态与付费前闸门
+darkroom/previs.py                 3D 白模片场（Previs）：分镜/契约 → Kunpeng Director 工程适配、落盘校验、同源保护/备份、Node sidecar 管理
 darkroom/shot_contract.py          镜头契约（Shot Contract）+ 连续性账本：推导/规整/生成前校验/生成后漂移/跨镜连续性/提示词锁定块/服务混入
 darkroom/reference_pack.py         镜头级参考包（六槽位/指纹/血统/差异）、候选评审（scoring + VLM 复查缓存）、预算账与定向重抽、人工改选追溯
 darkroom/vision.py                 视觉复查：VisualAuditor.review_shot（按镜头契约与参考包）、normalize_shot_review / judge_shot_review
@@ -56,6 +57,25 @@ darkroom/mcp_server.py            stdio MCP Server
   2. manifest == `docs/API.md` 的索引表。
   改路由后运行 `python tools/check_api_docs.py --write`，忘了更新文档会直接红。
 - `GET /api` 返回的 `API_INDEX` 也直接取自同一份 manifest。
+
+### 2.1 3D 白模片场（Previs）sidecar
+
+- `darkroom/previs.py` 是纯确定性适配器：只读选中镜头，按镜头契约生成
+  `vault/previs/<episodeId>/project.json`（人偶/锚点/道具、相机关键帧、动作）与
+  `meta.json`（引擎版本、`sourceDigest`、警告、镜头映射）；写入前用 `validate_project`
+  按 Kunpeng `inspectDirectorPlan` 同口径校验。
+- 同 `sourceDigest`（且 generator/schema 相同）不覆盖已有 `project.json`，保护舞台内改动；
+  分镜变动或 `force` 重建前把旧 `project.json`/`meta.json` 备份到 `backups/<时间戳>/`（保留 10 份）。
+- `PrevisService`（挂在 `AppContext.previs`）探测 Node.js 20+ 与
+  `vendor/kunpeng-director/dist/mcp-server.js`，按需在随机回环端口启动
+  `node .../mcp-server.js --http <port>`（`KUNPENG_DIRECTOR_HOME=vault/previs/<episodeId>`），
+  轮询 `/api/health` 就绪；同一集复用进程，`stop` 路由与 `server.py` 的
+  `finally: context.stop_previs()` 负责清理。sidecar 只绑定 `127.0.0.1`。
+- 路由：`GET/POST /api/episodes/{id}/previs`、`POST .../previs/rebuild`、`POST .../previs/stop`；
+  `PrevisUnavailable`（缺引擎/Node 版本低/启动失败）返回 503。
+- 首页 CSP 增补 `frame-src http://127.0.0.1:*`，只允许 06 预演卡内嵌本机舞台 iframe；
+  `vendor/kunpeng-director/` 随包分发并附带 MIT 与第三方依赖许可证，细节见
+  [`docs/PREVIS.md`](PREVIS.md)。
 
 ## 3. 持久任务队列
 
@@ -111,7 +131,7 @@ modules/utils.js       纯工具
 modules/store.js       api() + 全局 state/常量
 modules/ui.js          toast/modal/bootstrap/chrome
 modules/library.js     素材库、人物卡、提示词、设置、分类、素材包
-modules/film.js        漫剧流水线、首尾帧/图形层、工作台衔接
+modules/film.js        漫剧流水线、首尾帧/图形层、工作台衔接、06 预演（Animatic + 3D 白模舞台）
 modules/voice.js       配音台
 modules/events.js      事件绑定
 modules/workbench.js   LoRA / 姿态 / 工作台

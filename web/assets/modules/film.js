@@ -2324,6 +2324,13 @@ export function filmAnimaticInfo(episode) {
   return current;
 }
 
+export function filmPrevisInfo(episode) {
+  const current = state.film.previs;
+  if (!current || !episode) return null;
+  if (String(current.episodeId || "") !== String(episode.id || "")) return null;
+  return current;
+}
+
 export function chooseFilmStage(episode) {
   if (!episode) return "chapter";
   if (episode.finalVideoUrl) return "final";
@@ -2350,7 +2357,7 @@ export const FLOW_CARDS = [
   { id: "cast", stage: "cast", name: "角色资产", sub: "CAST · 身份码与定妆参考图", seq: "03" },
   { id: "world", stage: "world", name: "世界资产", sub: "WORLD · 场景卡 / 道具卡 / 空镜底图", seq: "04" },
   { id: "shots", stage: "shots", name: "分镜", sub: "SHOTS · 镜头语言、提示词与关键帧", seq: "05" },
-  { id: "animatic", stage: "animatic", name: "预演", sub: "ANIMATIC · 零成本分镜预演与付费前确认", seq: "06" },
+  { id: "animatic", stage: "animatic", name: "预演", sub: "ANIMATIC + 3D 白模片场 · 零成本预演与付费前确认", seq: "06" },
   { id: "voice", stage: "voice", name: "声音", sub: "VOICE · 台词时长 / TTS 预演", seq: "07" },
   { id: "video", stage: "video", name: "视频", sub: "VIDEO · Seedance 生成与成片条", seq: "08" },
   { id: "final", stage: "final", name: "成片", sub: "FINAL · 本地合成与质量门禁", seq: "09" },
@@ -2504,7 +2511,10 @@ export function openFlowWindow(cardId) {
   const def = flowCardDef(cardId);
   const body = flowBodyNode(cardId);
   if (!desktop || !layer || !def || !body) return;
-  if (cardId === "animatic") refreshFilmAnimatic();
+  if (cardId === "animatic") {
+    refreshFilmAnimatic();
+    refreshFilmPrevis();
+  }
   const existing = flowWindowNode(cardId);
   if (existing) {
     bringFlowWindowToFront(cardId);
@@ -3197,6 +3207,7 @@ export function renderFlowCards(episode) {
     setFlowPill("animatic", animatic.required ? "待确认（阻断）" : "待确认", "warn");
   }
   renderFilmAnimatic(episode);
+  renderFilmPrevis(episode);
 
   // 声音卡：有声音计划就报计划，没有就报台词量和预估时长（只读，不逼你走这条支线）
   const voiceSummary = episode.voiceSummary || null;
@@ -3265,6 +3276,111 @@ export function renderFlowCards(episode) {
     updateFlowWindowMeta(card.id);
   }
   requestAnimationFrame(drawFlowLinks);
+}
+
+export function renderFilmPrevis(episode) {
+  const summary = $("#film-previs-summary");
+  if (!summary) return;
+  const current = filmPrevisInfo(episode);
+  const scenes = (episode?.scenes || []).filter((scene) => !scene.trashed);
+  const selected = scenes.filter((scene) => scene.selected).length;
+  const openBtn = $("#film-previs-open");
+  const rebuildBtn = $("#film-previs-rebuild");
+  const stopBtn = $("#film-previs-stop");
+  const newWindow = $("#film-previs-new-window");
+  const stageBox = $("#film-previs-stage");
+  const busy = Boolean(state.film.previsBusy);
+  const status = current?.status || "none";
+  const engine = current?.engine || null;
+  const stage = current?.stage || { running: false, url: null };
+  const plannedCount = Number(current?.plannedSceneCount ?? selected);
+  const plannedSeconds = Number(current?.plannedTotalSeconds || 0);
+  const sceneCount = Number(current?.sceneCount || 0);
+  const totalSeconds = Number(current?.totalSeconds || 0);
+  const outputDir = current?.outputDir || "";
+  const warnings = Array.isArray(current?.warnings) ? current.warnings : [];
+  const engineOk = engine ? Boolean(engine.available) : false;
+  const hasScenes = Boolean(episode && scenes.length);
+
+  let text = "";
+  if (!episode) {
+    text = "还没有打开项目。";
+  } else if (!hasScenes) {
+    text = "还没有分镜。先到「05 分镜」拆出镜头，再生成 3D 白模片场。";
+  } else if (!current) {
+    text = `当前 ${plannedCount} 镜。正在读取 3D 舞台状态；展开本卡会重新刷新。`;
+  } else {
+    const parts = [];
+    if (status === "empty") {
+      parts.push("当前没有参与 3D 预演的镜头（请至少保留一个分镜）。");
+    } else if (status === "none") {
+      parts.push(`还没有生成 3D 白模工程：计划 ${plannedCount} 镜 · ${plannedSeconds.toFixed(2)}s`);
+    } else if (status === "stale") {
+      parts.push(`分镜或镜头契约已改动，3D 工程已过期（已存 ${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s；当前计划 ${plannedCount} 镜 · ${plannedSeconds.toFixed(2)}s）`);
+    } else {
+      parts.push(`3D 白模工程就绪（${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s）`);
+    }
+    if (engine) {
+      if (engineOk) {
+        const nodeVersion = engine.node?.version || "";
+        parts.push(`引擎 Kunpeng Director ${engine.version || ""}${nodeVersion ? ` · Node ${nodeVersion}` : ""} · ${engine.license || "MIT"}`);
+      } else {
+        parts.push(`⚠ ${engine.reason || "3D 引擎不可用"}`);
+      }
+    }
+    if (stage.running && stage.url) parts.push(`舞台运行中：${stage.url}`);
+    else if (status !== "empty") parts.push("舞台未启动（点「生成 / 打开 3D 舞台」启动本机 sidecar）");
+    if (outputDir) parts.push(`工程目录：${outputDir}`);
+    if (Number(current.backups || 0) > 0 && current.latestBackup) {
+      parts.push(`备份 ${current.backups} 份（最近 ${current.latestBackup}）`);
+    }
+    if (warnings.length) parts.push(`⚠ ${warnings.slice(0, 3).join("；")}`);
+    text = parts.join("｜");
+  }
+  if (summary.textContent !== text) summary.textContent = text;
+
+  if (openBtn) {
+    openBtn.hidden = !hasScenes;
+    openBtn.disabled = busy || !hasScenes || Boolean(engine && !engineOk);
+    openBtn.textContent = busy
+      ? "正在准备 3D 舞台…"
+      : status === "stale"
+        ? "按新分镜更新并打开 3D 舞台 ↗"
+        : current && ["ready"].includes(status)
+          ? "打开 3D 舞台 ↗"
+          : "生成 / 打开 3D 舞台 ↗";
+  }
+  if (rebuildBtn) {
+    rebuildBtn.hidden = !hasScenes;
+    rebuildBtn.disabled = busy || !hasScenes || Boolean(engine && !engineOk);
+    rebuildBtn.textContent = busy ? "重建中…" : "重建并同步 ↻";
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !stage.running;
+    stopBtn.disabled = busy;
+  }
+  if (newWindow) {
+    newWindow.hidden = !(stage.running && stage.url);
+    if (stage.running && stage.url) newWindow.href = stage.url;
+    else newWindow.removeAttribute("href");
+  }
+  if (!stageBox) return;
+  const cacheKey = `${current?.digest || current?.currentDigest || "0"}-${current?.generatedAt || "0"}`;
+  const signature = `${status}|${cacheKey}|${stage.running ? stage.url : ""}|${engineOk}|${engine?.reason || ""}|${hasScenes}`;
+  if (stageBox.dataset.signature === signature) return;
+  stageBox.dataset.signature = signature;
+  if (!hasScenes) {
+    stageBox.innerHTML = `<p class="flow-card-note">拆出分镜后可以在这里进入 3D 白模舞台。</p>`;
+  } else if (engine && !engineOk) {
+    stageBox.innerHTML = `<p class="flow-card-note">⚠ ${escapeHtml(engine.reason || "3D 引擎不可用")}。安装 Node.js 20+ 或检查内置引擎后可重试。</p>`;
+  } else if (stage.running && stage.url) {
+    const frameUrl = `${stage.url}?v=${encodeURIComponent(cacheKey)}`;
+    const staleNote = status === "stale" ? " · ⚠ 分镜已改动，当前舞台显示旧工程；请点「按新分镜更新并打开」或「重建并同步」" : "";
+    stageBox.innerHTML = `<iframe class="film-previs-frame" src="${escapeAttr(frameUrl)}" title="3D 白模片场" loading="lazy" allow="fullscreen"></iframe>`
+      + `<p class="film-previs-meta">${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s · 白模机位与走位 · 可直接在舞台里调整并保存${staleNote}</p>`;
+  } else {
+    stageBox.innerHTML = `<p class="flow-card-note">${status === "stale" ? "分镜已改动，旧舞台已停止；点「按新分镜更新并打开」会先备份旧工程再重建。" : "工程已就绪，点「打开 3D 舞台」启动本机白模片场；不调用付费 API。"}</p>`;
+  }
 }
 
 export function renderFilmAnimatic(episode) {
@@ -3615,6 +3731,93 @@ export async function refreshFilmAnimatic(episodeId) {
     renderFlowCards(state.film.episode);
   }
   return info;
+}
+
+export async function syncFilmPrevisState(episodeId) {
+  if (!episodeId) return null;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/previs`);
+    const currentId = String(state.film.episode?.id || "");
+    if (!currentId || currentId === String(episodeId)) {
+      state.film.previs = data.previs || null;
+    }
+    return data.previs || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function refreshFilmPrevis(episodeId) {
+  const targetId = episodeId || state.film.episode?.id;
+  if (!targetId) return null;
+  const info = await syncFilmPrevisState(targetId);
+  if (state.film.episode && String(state.film.episode.id) === String(targetId)) {
+    renderFilmPrevis(state.film.episode);
+  }
+  return info;
+}
+
+export async function openFilmPrevis(force = false) {
+  if (!state.film.episode || state.film.previsBusy) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+  }
+  const episodeId = state.film.episode.id;
+  state.film.previsBusy = true;
+  renderFilmPrevis(state.film.episode);
+  try {
+    const path = `/api/episodes/${encodeURIComponent(episodeId)}/previs${force ? "/rebuild" : ""}`;
+    const data = await api(path, { method: "POST", body: force ? {} : { force: false } });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.previs = data.previs || null;
+    }
+    const build = data.build || data.previs?.build || {};
+    const fresh = data.previs || {};
+    const action = build.written
+      ? (build.backup ? "已重建 3D 白模工程（旧工程已备份）" : "已生成 3D 白模工程")
+      : (build.skipped ? "3D 白模工程已是最新，直接打开现有舞台" : "3D 白模工程已就绪");
+    const warnings = (fresh.warnings || []).slice(0, 2);
+    toast(
+      `${action}：${Number(fresh.sceneCount || 0)} 镜 · ${Number(fresh.totalSeconds || 0).toFixed(2)}s（本机白模，未调用付费 API）`
+        + `${warnings.length ? `｜⚠ ${warnings.join("；")}` : ""}`,
+      "success",
+      6500,
+    );
+  } catch (error) {
+    toast(error.message || "3D 舞台启动失败", "error", 7000);
+    await syncFilmPrevisState(episodeId);
+  } finally {
+    state.film.previsBusy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFilmPrevis(state.film.episode);
+    }
+  }
+}
+
+export async function stopFilmPrevis() {
+  if (!state.film.episode || state.film.previsBusy) return;
+  const episodeId = state.film.episode.id;
+  state.film.previsBusy = true;
+  renderFilmPrevis(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/previs/stop`, {
+      method: "POST",
+      body: {},
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.previs = data.previs || null;
+    }
+    toast("3D 舞台已停止；工程文件保留在 vault/previs，下次可直接再打开。", "info", 4500);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+    await syncFilmPrevisState(episodeId);
+  } finally {
+    state.film.previsBusy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFilmPrevis(state.film.episode);
+    }
+  }
 }
 
 function filmAnimaticBusyRender(episodeId) {
@@ -4093,7 +4296,10 @@ export async function openFilmEpisode(episodeId) {
     const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}`);
     state.film.episode = data.episode;
     state.film.animatic = null;
+    state.film.previs = null;
+    state.film.previsBusy = false;
     await syncFilmAnimaticState(data.episode.id);
+    await syncFilmPrevisState(data.episode.id);
     state.film.dirty = false;
     state.film.styleDirty = false;
     state.film.busyLabel = "";

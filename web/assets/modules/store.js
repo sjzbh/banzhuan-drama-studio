@@ -118,6 +118,8 @@ export const state = {
     stage: "plan",
     animatic: null,
     animaticBusy: false,
+    previs: null,
+    previsBusy: false,
     cards: {},
     videoPreview: null,
   },

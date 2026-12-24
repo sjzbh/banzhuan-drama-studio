@@ -33,6 +33,7 @@ from .quality import DeliveryService, QualityGateService
 from .style_bible import StyleBibleService
 from .taste import TasteStore
 from .pipeline import EpisodeService
+from .previs import PrevisService
 from .shorts import KINDS, RATIOS, ShortVideoService
 from .publish import BilibiliPublisher, DouyinPublisher
 from .assets import AssetService
@@ -144,6 +145,7 @@ class AppContext:
             config, library, bibles=self.bibles, style_bible=self.style_bible, taste=self.taste
         )
         self.episodes.jobs = self.jobs
+        self.previs = PrevisService(config, self.episodes)
         self.narrative = NarrativeService(config, self.episodes)
         self.assets = AssetService(config)
         self.packs = PackService(config)
@@ -182,6 +184,9 @@ class AppContext:
     def stop_jobs(self) -> None:
         if self.job_worker:
             self.job_worker.stop()
+
+    def stop_previs(self) -> None:
+        self.previs.stop_all()
 
     def _reconcile_pending_jobs(self) -> int:
         """Recover tasks created before the job queue / before a restart."""
@@ -486,6 +491,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 "Content-Security-Policy",
                 "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
                 "style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+                "frame-src http://127.0.0.1:*; "
                 "font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
             )
 

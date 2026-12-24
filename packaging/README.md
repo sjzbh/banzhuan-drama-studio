@@ -53,6 +53,13 @@ ditto -c -k --sequesterRsrc --keepParent "out/板砖漫剧工坊-macOS" banzhuan
 - 发布包必须带上 `FFMPEG-NOTICE.txt` 与 `FFMPEG-GPLv3.txt`；CI 还会把
   `ffmpeg -version` 写进包里的 `ffmpeg-version.txt`，便于核对对应源码版本。
 - **数据目录**：Windows 便携版在 exe 旁边的 `vault\`；macOS 在程序旁边的 `vault/`。
+- **内置 3D 白模片场**：三份 PyInstaller spec 自动把 `vendor/kunpeng-director/` 放进资源目录
+  （`web/` 旁的 `vendor/kunpeng-director/`，即 `_internal/vendor/kunpeng-director/`），
+  包含 `dist/mcp-server.js`、`dist/web/`、MIT `LICENSE`、`THIRD_PARTY_NOTICES.md` 与
+  `licenses/`。再分发便携包时请保留这些许可证文件。
+- **Node.js 环境**：便携包不内置 Node 二进制；「06 预演」的 3D 白模片场需要用户机器安装
+  Node.js 20+（其余流程不需要）。舞台 sidecar 只监听 `127.0.0.1`；舞台内导出 MP4 还需要 ffmpeg
+  （macOS 未装 ffmpeg 时仍可查看/操作白模）。
 
 ## 为什么没有 Android
 

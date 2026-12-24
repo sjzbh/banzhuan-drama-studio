@@ -247,6 +247,7 @@ class Config:
         self.loras_dir = self.vault_dir / "loras"
         self.lora_datasets_dir = self.vault_dir / "exports" / "lora"
         self.animatic_dir = self.vault_dir / "animatic"
+        self.previs_dir = self.vault_dir / "previs"
         self.poses_dir = self.vault_dir / "poses"
         self.poses_library_dir = self.poses_dir / "library"
         self.models_dir = self.vault_dir / "models"
@@ -269,6 +270,7 @@ class Config:
             self.loras_dir,
             self.lora_datasets_dir,
             self.animatic_dir,
+            self.previs_dir,
             self.poses_dir,
             self.poses_library_dir,
         ):

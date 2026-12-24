@@ -3,7 +3,7 @@ import { $, $$, copyText, escapeAttr, escapeHtml, pad } from "./utils.js";
 import { TONE_AXES, TONE_FUNCTIONS, api, state } from "./store.js";
 import { closeModal, confirmDialog, directorStyleLabel, filmTextReady, openModal, refreshStats, styleLabel, toast, tonePreset } from "./ui.js";
 import { openSettings, selectCharacter, setView } from "./library.js";
-import { filmPendingScenes, loadFilmEpisodes, noteFilmStage, renderFilm, setFlowCardOpen, syncFilmAnimaticState, updateFilmChapterCount } from "./film.js";
+import { filmPendingScenes, loadFilmEpisodes, noteFilmStage, renderFilm, setFlowCardOpen, syncFilmAnimaticState, syncFilmPrevisState, updateFilmChapterCount } from "./film.js";
 
 export const VOICE_ENGINE_LABELS = {
   "doubao-api": "豆包音频",
@@ -1853,6 +1853,7 @@ export async function saveFilmStoryboard(silent = false) {
     state.film.episode = data.episode;
     state.film.animatic = null;
     await syncFilmAnimaticState(episode.id);
+    await syncFilmPrevisState(episode.id);
     state.film.dirty = false;
     renderFilm();
     if (!silent) toast("分镜已保存。", "success");

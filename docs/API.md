@@ -72,6 +72,9 @@
 | POST | `/api/episodes/{id}/narrative-apply` |
 | POST | `/api/episodes/{id}/narrative-auto` |
 | POST | `/api/episodes/{id}/narrative-plan` |
+| GET/POST | `/api/episodes/{id}/previs` |
+| POST | `/api/episodes/{id}/previs/rebuild` |
+| POST | `/api/episodes/{id}/previs/stop` |
 | GET/POST | `/api/episodes/{id}/quality` |
 | POST | `/api/episodes/{id}/replan` |
 | POST | `/api/episodes/{id}/replan-in-place` |

@@ -17,6 +17,9 @@
 依赖
   · 检索、出图、人物卡：不需要额外安装。
   · 合成漫剧：需要 ffmpeg，执行 brew install ffmpeg。
+  · 3D 白模片场（06 预演 → 3D 白模片场）：需要 Node.js 20 或更高版本
+    （https://nodejs.org 安装包，或 brew install node）。不需要独立显卡；
+    只查看/操作白模不需要 ffmpeg，在舞台里导出 MP4 才需要。
   · 苹果芯片（arm64）和 Intel（x86_64）是两个独立包，装对应那个。
 
 第一次用
@@ -24,4 +27,7 @@
   两把 Key 必须是不同的。Key 只存在本机 vault/.secrets.json。
 
 许可
-  本项目 MIT。
+  本项目 MIT。内置的 Kunpeng Director 3D 引擎预构建产物为 MIT
+  （Copyright (c) 2026 Qiaopengfei），第三方依赖许可证随程序放在
+  程序目录下的 _internal/vendor/kunpeng-director/ 目录
+  （LICENSE、THIRD_PARTY_NOTICES.md、licenses/）。

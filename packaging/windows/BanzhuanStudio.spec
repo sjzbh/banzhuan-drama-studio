@@ -20,6 +20,9 @@ PKG_ROOT = SPEC_DIR.parent               # packaging
 ROOT = PKG_ROOT.parent                   # 仓库根
 
 datas = [(str(ROOT / "web"), "web")]
+kunpeng_dir = ROOT / "vendor" / "kunpeng-director"
+if kunpeng_dir.is_dir():
+    datas.append((str(kunpeng_dir), "vendor/kunpeng-director"))
 director_dir = ROOT / "提示词包" / "导演风格库"
 if director_dir.is_dir():
     datas.append((str(director_dir), "提示词包/导演风格库"))

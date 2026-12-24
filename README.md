@@ -12,6 +12,7 @@ Markdown + JSON + 本地媒体，服务只监听本机；换电脑时拷走 `vau
 ## 3 分钟跑通最小 Demo
 
 要求：Python 3.10+、`ffmpeg`（合成漫剧/短视频时需要，加入 PATH）。
+想用「06 预演」里的 3D 白模片场，再装 Node.js 20+（其余功能不需要；白模预演本身不要求独显）。
 
 ```bash
 git clone https://github.com/sjzbh/banzhuan-drama-studio.git
@@ -60,6 +61,13 @@ API Key（或把文本供应商切到方舟）。Agent Plan Key 可选，主通�
 - 仓库只含 MIT 代码与轻量文字示例；人物素材包、模型、成片、演示素材属于
   **重资产扩展包**，按发布说明单独提供，不进入 Git 主历史。
 
+## 3D 白模片场（Previs）
+
+「06 预演」卡除了 2.5D Animatic，还接入内置的 **Kunpeng Director**（MIT，已 vendor 预构建产物）：
+按当前分镜的镜头契约自动摆出人物白模、场景锚点、道具、机位与运镜关键帧，在本地
+`127.0.0.1` sidecar 的 3D 舞台里零成本看走位/轴线。不改同源工程、覆盖前自动备份；
+只读选中镜头，不调用任何付费 API。要求 Node.js 20+，详见 [docs/PREVIS.md](docs/PREVIS.md)。
+
 ## v0.3.0 做了什么
 
 - **不再丢收片**：`registry.sqlite` 增加 `jobs` 表（WAL），后台 Worker 统一轮询
@@ -106,6 +114,7 @@ darkroom/
   drama/                               ingest / director / storyboard / casting / render / qa
   providers.py / errors.py             模型通道、错误分类、退避与主备路由
   jobs.py                              SQLite 持久任务队列与 Worker
+  previs.py                            3D 白模片场：分镜契约 → Kunpeng 工程、校验、备份与 sidecar
   mcp_server.py                        外部 Agent 的 stdio MCP Server
 web/assets/
   app.js + modules/                    主工作台 ES Modules
@@ -113,6 +122,7 @@ web/assets/
 tests/                                 Fake Ark / Fake DeepSeek 回归测试
 docs/                                  API、配音、连续性、打包、长版说明
 packaging/                             便携版构建与 ffmpeg 许可说明
+vendor/kunpeng-director/               内置 3D 白模片场预构建产物（MIT + 依赖许可证）
 ```
 
 ## 开发与校验
@@ -133,6 +143,8 @@ python tools/check_api_docs.py          # 改了路由后加 --write 更新 mani
 - [HTTP API 与自动生成的索引](docs/API.md)
 - [镜头契约与连续性账本](docs/SHOT_CONTRACT.md)
 - [镜头级参考包与候选评审闭环](docs/REFERENCE_PACK.md)
+- [3D 白模片场（Previs）与 Kunpeng 接入](docs/PREVIS.md)
+- [Animatic 2.0 零成本预演](docs/ANIMATIC.md)
 - [整体架构与任务队列](docs/ARCHITECTURE.md)
 - [配音边界与口型路线](docs/LIPSYNC.md)
 - [75 秒演示视频脚本与录制说明](docs/DEMO.md)
@@ -140,6 +152,9 @@ python tools/check_api_docs.py          # 改了路由后加 --write 更新 mani
 
 ## License
 
-代码以 [MIT](LICENSE) 发布。FFmpeg 二进制是独立程序，按 GPLv3 分发，见
+代码以 [MIT](LICENSE) 发布。内置的 Kunpeng Director 预构建产物为 MIT
+（见 [vendor/kunpeng-director/LICENSE](vendor/kunpeng-director/LICENSE)，
+依赖清单与全文见 [vendor/kunpeng-director/THIRD_PARTY_NOTICES.md](vendor/kunpeng-director/THIRD_PARTY_NOTICES.md)）。
+FFmpeg 二进制是独立程序，按 GPLv3 分发，见
 [packaging/FFMPEG-NOTICE.txt](packaging/FFMPEG-NOTICE.txt)；资产/模型/生成内容的
 许可由发布包逐项说明，不默认授予再分发权。

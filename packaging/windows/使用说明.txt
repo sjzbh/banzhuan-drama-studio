@@ -37,6 +37,12 @@ ffmpeg 与许可证
   3. 不填 Key 也能用：检索、分类、人物卡、示例库、漫剧流程编排都能看，
      只是不能真的出图 / 出视频。
 
+3D 白模片场（可选）
+  「06 预演」里的 3D 白模片场使用内置的 Kunpeng Director（MIT）。需要在电脑上安装
+  Node.js 20 或更高版本（https://nodejs.org/ 下载 LTS 安装包），重启本程序后生效；
+  不需要独立显卡。白模舞台只在 127.0.0.1 本机运行；导出舞台 MP4 用到包里自带的 ffmpeg。
+  不装 Node.js 不影响其他流程，只是在 06 预演卡里会提示 3D 引擎不可用。
+
 常见问题
   · 出现「Windows 已保护你的电脑 / 未知发布者」：没做代码签名的正常现象，
     点「更多信息」→「仍要运行」。
@@ -48,3 +54,6 @@ ffmpeg 与许可证
 许可
   本项目 MIT。内置的 ffmpeg 为 GPL 构建，来源：
   https://github.com/BtbN/FFmpeg-Builds
+  内置的 Kunpeng Director 3D 引擎预构建产物为 MIT（Copyright (c) 2026 Qiaopengfei），
+  许可证与第三方依赖清单在 _internal\vendor\kunpeng-director\ 下
+  （LICENSE、THIRD_PARTY_NOTICES.md、licenses\）。
