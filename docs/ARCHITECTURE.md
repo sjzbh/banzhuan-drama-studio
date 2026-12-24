@@ -26,6 +26,7 @@ darkroom/drama/
   qa.py                           validate / check / frame_consistency
 darkroom/situation.py              局面账本：每场一行（性质→动作幅度），注入导演/拆镜/剧本化/审镜
 darkroom/semantic.py               语义 beat（S1）与停顿归属（S2）：挂在事件 beat 下，注入导演/拆镜
+darkroom/keyframe_chain.py         关键帧链：共享中间帧、帧距定时与一镜多段（segments 读写/校验/时间）
 darkroom/jobs.py                  JobStore + JobWorker（registry.sqlite / WAL）
 darkroom/providers.py             统一请求、错误分类、退避、主备路由
 darkroom/routes/manifest.py       自动生成的路由清单（不要手改）

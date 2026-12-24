@@ -39,6 +39,7 @@ from typing import Any, Callable
 from . import tone as tone_layer
 from . import speech as speech_layer
 from . import timing as timing_layer
+from . import keyframe_chain
 from .people import AGE_BAND_LABELS, age_band_of, gender_of
 from .utils import atomic_write_json, clip_text, now_iso, read_json
 
@@ -1910,8 +1911,32 @@ def _episode_dir(config: Any, episode_id: str) -> Path:
     return config.episodes_dir / _safe_id(episode_id)
 
 
+def _segment_seconds(
+    episode: dict[str, Any], config: Any, scene: dict[str, Any], *, measured: bool
+) -> float:
+    """一镜多段的总成片时长：每段按帧距/显式窗口剪完相加。"""
+    segments = keyframe_chain.usable_segments(scene)
+    if not segments:
+        return 0.0
+    mapping = keyframe_chain.keyframe_map(scene)
+    media = _episode_dir(config, str(episode.get("id") or "episode")) if config is not None else None
+    total = 0.0
+    for segment in segments:
+        clip = 0.0
+        if measured and media is not None and str(segment.get("videoFile") or "").strip():
+            clip = media_duration(media / str(segment["videoFile"]))
+        if clip <= 0:
+            if measured:
+                return 0.0
+            clip = float(segment.get("duration") or keyframe_chain.DEFAULT_DURATION)
+        total += keyframe_chain.segment_cut_seconds(segment, clip, keyframes=mapping)
+    return round(total, 3)
+
+
 def scene_clip_seconds(episode: dict[str, Any], config: Any, scene: dict[str, Any]) -> float:
     """Length of the finished clip for one shot; 0.0 when it has none yet."""
+    if keyframe_chain.usable_segments(scene):
+        return _segment_seconds(episode, config, scene, measured=True)
     clip = str(scene.get("videoFile") or "").strip()
     if not clip or config is None:
         return 0.0
@@ -1924,7 +1949,13 @@ def scene_cut_seconds(episode: dict[str, Any], config: Any, scene: dict[str, Any
 
     成片里这一镜不一定整段都播：模型最少给 4 秒，节奏可能只需要其中 1–2 秒。
     ``scene.useWindow`` 就是那一截；它夹在素材实际长度内，避免手填越界。
+    一镜多段时是各段帧距/剪窗之和。
     """
+    if keyframe_chain.usable_segments(scene):
+        measured_segments = _segment_seconds(episode, config, scene, measured=True)
+        if measured_segments > 0:
+            return measured_segments
+        return _segment_seconds(episode, config, scene, measured=False)
     measured = scene_clip_seconds(episode, config, scene)
     if measured <= 0:
         return 0.0
@@ -1944,10 +1975,19 @@ def scene_play_seconds(episode: dict[str, Any], config: Any) -> dict[str, float]
     for scene in episode.get("scenes") or []:
         if not isinstance(scene, dict) or not scene.get("selected", True) or scene.get("trashed"):
             continue
+        scene_id = str(scene.get("id") or "")
+        if keyframe_chain.usable_segments(scene):
+            measured_segments = _segment_seconds(episode, config, scene, measured=True)
+            if measured_segments > 0:
+                result[scene_id] = measured_segments
+                continue
+            planned = _segment_seconds(episode, config, scene, measured=False)
+            result[scene_id] = round(planned or max(0.5, float(scene.get("duration") or 5)), 3)
+            continue
         measured = scene_clip_seconds(episode, config, scene)
         base = measured if measured > 0 else max(0.5, float(scene.get("duration") or 5))
         window = timing_layer.use_window_seconds(scene, base)
-        result[str(scene.get("id") or "")] = round(window if window else base, 3)
+        result[scene_id] = round(window if window else base, 3)
     return result
 
 

@@ -54,7 +54,7 @@
   相邻段共享帧；帧距（0.5s / 1.5s）就是表演时长；每段生成 4–15s，成片用 `useWindow` 剪出帧距。
 - `产线/manju_v2` 冻结为**参考实现与实验场**，不再新增功能；能力逐步迁入主程序。
 
-状态：待实现（`banzhuan-19r.4`）。
+状态：已落地（`banzhuan-19r.4`，见 [`docs/KEYFRAME_CHAIN.md`](KEYFRAME_CHAIN.md)）。
 
 ### D4. 提示词包 S0–S6 与六库的归属
 

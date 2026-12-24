@@ -25,6 +25,7 @@ from .. import tone as tone_layer
 from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
+from .. import keyframe_chain
 from .. import situation as situation_layer
 from .. import semantic as semantic_layer
 from .. import frame_check
@@ -1717,6 +1718,7 @@ class StoryboardMixin:
         role: str = "event",
         event: str = "",
         prompt: str = "",
+        frame_seconds: Any = None,
     ) -> dict[str, Any]:
         with self.lock:
             episode = self._load(episode_id)
@@ -1749,6 +1751,9 @@ class StoryboardMixin:
                 "prompt": str(prompt or "").strip()[:2000],
                 "created": now_iso(),
             }
+            frame_seconds_value = keyframe_chain.normalize_frame_seconds(frame_seconds, default=None)
+            if frame_seconds_value is not None:
+                item["frameSeconds"] = frame_seconds_value
             keyframes.append(item)
             scene["keyframes"] = keyframes
             self._sync_scene_keyframe_fields(scene)
@@ -1778,6 +1783,15 @@ class StoryboardMixin:
                         if isinstance(other, dict) and other is not item and other.get("role") == "first":
                             other["role"] = "event"
                 item["role"] = role
+            if "frameSeconds" in data:
+                raw_frame = data.get("frameSeconds")
+                if raw_frame is None or str(raw_frame).strip() == "":
+                    item.pop("frameSeconds", None)
+                else:
+                    normalized_frame = keyframe_chain.normalize_frame_seconds(raw_frame, default=None)
+                    if normalized_frame is None:
+                        raise ValueError("帧距无效：需要 0.2–2.5 秒的数字")
+                    item["frameSeconds"] = normalized_frame
             self._sync_scene_keyframe_fields(scene)
             self._save(episode)
             return {"episode": self._public(episode), "keyframe": self._keyframe_view(item, scene)}

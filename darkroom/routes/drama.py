@@ -359,6 +359,55 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         self._json({"episode": episode})
         return True
 
+    if (
+        len(route) == 5
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "segments"
+    ):
+        # 关键帧链分段：一镜多段，相邻段共享关键帧（FB 同时是上一段尾帧/下一段首帧）。
+        if method == "GET":
+            self._json(self.app.episodes.list_segments(route[1], route[3]))
+            return True
+        if method in {"PUT", "POST"}:
+            payload = self._read_json()
+            if method == "PUT" and "segments" in payload:
+                episode = self.app.episodes.set_segments(route[1], route[3], payload)
+            elif method == "PUT" and isinstance(payload, list):
+                episode = self.app.episodes.set_segments(route[1], route[3], payload)
+            else:
+                episode = self.app.episodes.upsert_segment(route[1], route[3], payload)
+            self._json({"episode": episode})
+            return True
+
+    if (
+        len(route) == 6
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "segments"
+        and route[5] == "generate"
+        and method == "POST"
+    ):
+        data = self._read_json()
+        self._json(
+            {
+                "episode": self.app.episodes.generate_scene_segments(
+                    route[1], route[3], force=parse_bool(data.get("force"))
+                )
+            }
+        )
+        return True
+
+    if (
+        len(route) == 6
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "segments"
+        and method == "DELETE"
+    ):
+        self._json({"episode": self.app.episodes.delete_segment(route[1], route[3], route[5])})
+        return True
+
     if len(route) == 3 and route[0] == "episodes" and route[2] == "ledger":
         # 局面账本：每场一行（地点/在场/谁占上风/已完成/还悬着/性质/上一场衔接）。
         if method == "GET":
@@ -483,6 +532,7 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
             role=str(data.get("role") or "event"),
             event=str(data.get("event") or ""),
             prompt=str(data.get("prompt") or ""),
+            frame_seconds=data.get("frameSeconds"),
         )
         self._json(result, status=201)
         return True

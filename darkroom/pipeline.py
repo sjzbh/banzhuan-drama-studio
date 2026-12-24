@@ -28,6 +28,8 @@ from . import speech as speech_layer
 from . import timing as timing_layer
 from . import situation as situation_layer
 from .situation import SituationMixin
+from . import keyframe_chain
+from .keyframe_chain import KeyframeChainMixin
 from . import frame_check
 from . import voice_style
 from .seed_audio import SeedAudioClient, extract_audio
@@ -102,7 +104,16 @@ from .drama.render import RenderMixin
 from .drama.qa import QaMixin
 
 
-class EpisodeService(IngestMixin, DirectorMixin, StoryboardMixin, CastingMixin, RenderMixin, QaMixin, SituationMixin):
+class EpisodeService(
+    IngestMixin,
+    DirectorMixin,
+    StoryboardMixin,
+    CastingMixin,
+    RenderMixin,
+    QaMixin,
+    SituationMixin,
+    KeyframeChainMixin,
+):
     def __init__(
         self,
         config: Config,
@@ -223,9 +234,19 @@ class EpisodeService(IngestMixin, DirectorMixin, StoryboardMixin, CastingMixin, 
     def _new_keyframe_id(scene_id: str, order: int) -> str:
         return f"kf-{scene_id}-{order}"
 
-    @staticmethod
-    def _normalize_keyframe_role(value: Any) -> str:
+    _KEYFRAME_ROLE_ALIASES = {
+        "start": "first",
+        "end": "last",
+        "key": "event",
+        "middle": "event",
+        "mid": "event",
+        "plate": "event",
+    }
+
+    @classmethod
+    def _normalize_keyframe_role(cls, value: Any) -> str:
         role = str(value or "").strip().lower()
+        role = cls._KEYFRAME_ROLE_ALIASES.get(role, role)
         return role if role in {"first", "event", "last"} else "event"
 
     def _migrate_keyframes(self, episode: dict[str, Any]) -> bool:
@@ -268,6 +289,13 @@ class EpisodeService(IngestMixin, DirectorMixin, StoryboardMixin, CastingMixin, 
                     elif item.get("role") != role:
                         item["role"] = role
                         changed = True
+                    if item.get("frameSeconds") is not None:
+                        normalized_frame = keyframe_chain.normalize_frame_seconds(
+                            item.get("frameSeconds"), default=None
+                        )
+                        if normalized_frame != item.get("frameSeconds"):
+                            item["frameSeconds"] = normalized_frame
+                            changed = True
                 continue
 
             image_id = str(scene.get("keyframeImageId") or scene.get("firstFrameImageId") or "")
@@ -771,6 +799,13 @@ class EpisodeService(IngestMixin, DirectorMixin, StoryboardMixin, CastingMixin, 
                 scene["videoUrl"] = f"/media/episodes/{quote(data['id'])}/{quote(scene['videoFile'])}"
             else:
                 scene["videoUrl"] = None
+            for segment in scene.get("segments") or []:
+                if not isinstance(segment, dict):
+                    continue
+                file_name = str(segment.get("videoFile") or "")
+                segment["videoUrl"] = (
+                    f"/media/episodes/{quote(data['id'])}/{quote(file_name)}" if file_name else None
+                )
             for keyframe in scene.get("keyframes") or []:
                 if not isinstance(keyframe, dict):
                     continue

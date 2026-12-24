@@ -26,6 +26,7 @@ from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
 from .. import motion as motion_layer
+from .. import keyframe_chain
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -768,6 +769,9 @@ class RenderMixin:
                         continue
                     if scene.get("chainId"):
                         continue
+                    if scene.get("segments"):
+                        # 一镜多段走 generate_scene_segments，按段生成后按帧距剪窗
+                        continue
                     if scene.get("status") in {"queued", "running"}:
                         continue
                     if scene.get("status") == "succeeded" and not force:
@@ -795,6 +799,9 @@ class RenderMixin:
                     continue
                 # 长镜头链由 generate_chain 顺序驱动（上一段末帧接下一段首帧）
                 if scene.get("chainId"):
+                    continue
+                # 一镜多段由 generate_scene_segments 按段生成（共享关键帧链）
+                if scene.get("segments"):
                     continue
                 if scene.get("status") in {"queued", "running"}:
                     continue
@@ -1560,6 +1567,224 @@ class RenderMixin:
             self._save(episode)
             return self._public(episode)
 
+    def _segment_prompt(
+        self,
+        episode: dict[str, Any],
+        scene: dict[str, Any],
+        segment: dict[str, Any],
+    ) -> str:
+        """单段视频提示词：镜头/角色/画风底座 + 本段动作 + 帧距说明。"""
+        bindings = ["首帧与尾帧已锁定人物、服装与空间；本段不再追加角色参考图"]
+        base = self._scene_prompt(episode, scene, bindings)
+        seg_id = str(segment.get("segmentId") or "")
+        frame_seconds = keyframe_chain.resolve_frame_seconds(segment)
+        lines = [
+            base,
+            f"本段（{seg_id}）：只演起始关键帧到目标关键帧之间的这一小段动作，不要演后面的情节。",
+        ]
+        prompt = str(segment.get("prompt") or "").strip()
+        if prompt:
+            lines.append(f"本段动作与运镜：{prompt}")
+        lines.append(
+            f"帧距定时：本段成片只剪约 {frame_seconds:.1f} 秒，动作结果必须落在结尾的目标关键帧上；"
+            f"生成 {int(segment.get('duration') or keyframe_chain.DEFAULT_DURATION)} 秒素材供剪辑。"
+        )
+        return "\n".join(lines)
+
+    def generate_scene_segments(
+        self,
+        episode_id: str,
+        scene_id: str,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """给一镜的关键帧链分段建视频任务。
+
+        每段用 ``fromKeyframeId`` / ``toKeyframeId`` 对应的关键帧图片做首尾帧驱动；
+        相邻段共享同一个中间关键帧（FB 同时是上一段尾帧与下一段首帧），不重复出图。
+        每段生成 4–15 秒，成片按帧距（``frameSeconds``）或显式 ``useWindow`` 剪窗。
+        """
+        settings = self.config.load_settings()
+        client = _pipeline_live().ArkClient(self.config)
+        model = str(settings["video_model"])
+        jobs: list[dict[str, Any]] = []
+
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (
+                    item
+                    for item in (episode.get("scenes") or [])
+                    if isinstance(item, dict) and str(item.get("id")) == str(scene_id)
+                ),
+                None,
+            )
+            if scene is None:
+                raise KeyError("分镜不存在")
+            if scene.get("trashed"):
+                raise ValueError("分镜已删除，不能生成")
+            raw_segments = [item for item in (scene.get("segments") or []) if isinstance(item, dict)]
+            if not raw_segments:
+                raise ValueError("这一镜还没有关键帧链分段，先配置 segments（fromKeyframeId/toKeyframeId）")
+            mapping = keyframe_chain.keyframe_map(scene)
+            segments = keyframe_chain.normalize_segments(
+                raw_segments, keyframes=mapping, existing=raw_segments
+            )
+            blockers = keyframe_chain.generation_blockers(scene, segments)
+            if blockers:
+                raise ValueError("关键帧链检查未通过：" + "；".join(dict.fromkeys(blockers))[:600])
+            frame_images: dict[str, Path] = {}
+            for segment in segments:
+                for key in ("fromKeyframeId", "toKeyframeId"):
+                    ref = str(segment.get(key) or "")
+                    if ref in frame_images:
+                        continue
+                    keyframe = mapping.get(ref) or {}
+                    image_id = str(keyframe.get("imageId") or "")
+                    image = self.library.get_image(image_id) if image_id else None
+                    if not image:
+                        raise ValueError(f"关键帧 {ref} 的图片不存在")
+                    frame_images[ref] = self.config.images_dir / image.file
+            for segment in segments:
+                seg_id = str(segment.get("segmentId") or "")
+                status = str(segment.get("status") or "draft")
+                if not force and status in {"queued", "running"}:
+                    continue
+                if not force and status == "succeeded" and segment.get("videoFile"):
+                    continue
+                if force:
+                    for key in (
+                        "providerTaskId",
+                        "providerChannel",
+                        "providerStatus",
+                        "videoFile",
+                        "takeId",
+                        "error",
+                        "promptSent",
+                        "motionCurve",
+                        "motionWindow",
+                    ):
+                        segment.pop(key, None)
+                    segment["status"] = "draft"
+                jobs.append(
+                    {
+                        "segmentId": seg_id,
+                        "title": str(scene.get("title") or ""),
+                        "prompt": self._segment_prompt(episode, scene, segment),
+                        "image_path": frame_images[str(segment.get("fromKeyframeId") or "")],
+                        "last_frame_path": frame_images[str(segment.get("toKeyframeId") or "")],
+                        "duration": int(segment.get("duration") or keyframe_chain.DEFAULT_DURATION),
+                        "resolution": str(
+                            episode.get("videoResolution")
+                            or settings.get("default_video_resolution")
+                            or "720p"
+                        ),
+                        "ratio": str(episode.get("ratio") or "16:9"),
+                        "audio": bool(episode.get("audio")),
+                    }
+                )
+            scene["segments"] = segments
+            if not jobs:
+                self._save(episode)
+                return self._public(episode)
+
+        # ---- 锁外建任务（网络慢）
+        started: list[dict[str, Any]] = []
+        for job in jobs:
+            record = dict(job)
+            try:
+                record["provider"] = client.create_video_task(
+                    job["prompt"],
+                    model=model,
+                    image_path=job["image_path"],
+                    last_frame_path=job["last_frame_path"],
+                    reference_image_paths=[],
+                    duration=job["duration"],
+                    resolution=job["resolution"],
+                    ratio=job["ratio"],
+                    generate_audio=job["audio"],
+                )
+            except ProviderError as exc:
+                record["error"] = exc.message
+            except Exception as exc:  # 网络/参数错误：单段失败，不拖累其它段
+                record["error"] = str(exc)[:600]
+            started.append(record)
+
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (
+                    item
+                    for item in (episode.get("scenes") or [])
+                    if isinstance(item, dict) and str(item.get("id")) == str(scene_id)
+                ),
+                None,
+            )
+            if scene is None:
+                return self._public(episode)
+            segments = [item for item in (scene.get("segments") or []) if isinstance(item, dict)]
+            by_segment = {str(item.get("segmentId") or ""): item for item in segments}
+            for record in started:
+                segment = by_segment.get(str(record.get("segmentId") or ""))
+                if segment is None:
+                    continue
+                if record.get("error"):
+                    segment["status"] = "failed"
+                    segment["error"] = str(record["error"])[:600]
+                    continue
+                provider = record.get("provider") or {}
+                segment["status"] = "queued"
+                segment["providerTaskId"] = str(provider.get("id") or "")
+                segment["providerChannel"] = str(provider.get("_channel") or "ark")
+                segment["providerStatus"] = provider.get("status")
+                segment["promptSent"] = record["prompt"]
+                segment["error"] = ""
+                segment["created"] = now_iso()
+                self.costs.record(
+                    "video",
+                    provider=str(provider.get("_channel") or "ark"),
+                    model=model,
+                    units=1,
+                    episode_id=str(episode.get("id") or ""),
+                    scene_id=f"{scene.get('id')}:{record.get('segmentId')}",
+                    label=f"{record.get('title') or ''} {record.get('segmentId')}",
+                )
+                jobs_queue = getattr(self, "jobs", None)
+                provider_task_id = str(provider.get("id") or "")
+                if jobs_queue is not None and provider_task_id:
+                    jobs_queue.enqueue(
+                        "episode_scene",
+                        {
+                            "episodeId": str(episode.get("id") or ""),
+                            "sceneId": str(scene.get("id") or ""),
+                            "segmentId": str(record.get("segmentId") or ""),
+                        },
+                        idempotency_key=(
+                            f"episode:{episode.get('id')}:{scene.get('id')}:"
+                            f"{record.get('segmentId')}:{provider_task_id}"
+                        ),
+                        provider_task_id=provider_task_id,
+                    )
+            statuses = [str(item.get("status") or "draft") for item in segments]
+            if any(status in {"queued", "running"} for status in statuses):
+                scene["status"] = "queued"
+            elif statuses and all(status == "succeeded" for status in statuses):
+                scene["status"] = "succeeded"
+            elif any(status in {"failed", "expired"} for status in statuses):
+                scene["status"] = "failed"
+                first_error = next(
+                    (str(item.get("error") or "") for item in segments if item.get("error")), ""
+                )
+                scene["error"] = (first_error or "关键帧链分段生成失败")[:600]
+            scene["error"] = "" if scene.get("status") != "failed" else scene.get("error", "")
+            if started:
+                episode["finalVideoFile"] = None
+                episode["finalDuration"] = 0
+                if scene.get("status") == "queued":
+                    episode["status"] = "generating"
+            self._save(episode)
+            return self._public(episode)
+
     def poll_scenes(self, episode_id: str) -> dict[str, Any]:
         """查视频任务进度。
 
@@ -1569,15 +1794,34 @@ class RenderMixin:
         """
         with self.lock:
             episode = self._load(episode_id)
-            pending = [
-                {
-                    "id": str(scene.get("id") or ""),
-                    "task": str(scene.get("providerTaskId") or ""),
-                    "channel": str(scene.get("providerChannel") or "ark"),
-                }
-                for scene in (episode.get("scenes") or [])
-                if scene.get("status") in {"queued", "running"}
-            ]
+            pending: list[dict[str, Any]] = []
+            for scene in episode.get("scenes") or []:
+                if not isinstance(scene, dict):
+                    continue
+                scene_id = str(scene.get("id") or "")
+                segments = [item for item in (scene.get("segments") or []) if isinstance(item, dict)]
+                if segments:
+                    # 一镜多段：每段一个上游任务，分别轮询
+                    for segment in segments:
+                        if str(segment.get("status") or "") not in {"queued", "running"}:
+                            continue
+                        pending.append(
+                            {
+                                "id": scene_id,
+                                "segmentId": str(segment.get("segmentId") or ""),
+                                "task": str(segment.get("providerTaskId") or ""),
+                                "channel": str(segment.get("providerChannel") or "ark"),
+                            }
+                        )
+                    continue
+                if str(scene.get("status") or "") in {"queued", "running"}:
+                    pending.append(
+                        {
+                            "id": scene_id,
+                            "task": str(scene.get("providerTaskId") or ""),
+                            "channel": str(scene.get("providerChannel") or "ark"),
+                        }
+                    )
         if not pending:
             with self.lock:
                 return self._public(self._load(episode_id))
@@ -1586,10 +1830,12 @@ class RenderMixin:
         client = _pipeline_live().ArkClient(self.config)
         results: list[dict[str, Any]] = []
         for item in pending:
+            segment_id = str(item.get("segmentId") or "")
             if not item["task"]:
-                results.append(
-                    {"id": item["id"], "status": "failed", "error": "任务缺少上游编号"}
-                )
+                record = {"id": item["id"], "status": "failed", "error": "任务缺少上游编号"}
+                if segment_id:
+                    record["segmentId"] = segment_id
+                results.append(record)
                 continue
             try:
                 payload = client.get_video_task(item["task"], channel=item["channel"])
@@ -1602,14 +1848,15 @@ class RenderMixin:
                         "请改写动作、镜头或特效，删除作品名、标志性台词和过度具体的设定后重试。"
                         f" 原始信息：{message}"
                     )
-                results.append(
-                    {
-                        "id": item["id"],
-                        "status": "failed",
-                        "providerStatus": "failed",
-                        "error": message,
-                    }
-                )
+                failure = {
+                    "id": item["id"],
+                    "status": "failed",
+                    "providerStatus": "failed",
+                    "error": message,
+                }
+                if segment_id:
+                    failure["segmentId"] = segment_id
+                results.append(failure)
                 continue
             status = _normalize_status(payload)
             record: dict[str, Any] = {
@@ -1617,6 +1864,8 @@ class RenderMixin:
                 "status": status,
                 "providerStatus": payload.get("status"),
             }
+            if segment_id:
+                record["segmentId"] = segment_id
             if status == "succeeded":
                 url = _extract_video_url(payload)
                 if not url:
@@ -1645,6 +1894,63 @@ class RenderMixin:
             for record in results:
                 scene = by_id.get(record["id"])
                 if scene is None:
+                    continue
+                if record.get("segmentId"):
+                    segment = next(
+                        (
+                            item
+                            for item in (scene.get("segments") or [])
+                            if isinstance(item, dict)
+                            and str(item.get("segmentId") or "") == str(record.get("segmentId"))
+                        ),
+                        None,
+                    )
+                    if segment is None:
+                        continue
+                    seg_status = record["status"]
+                    segment["providerStatus"] = record.get("providerStatus")
+                    segment["status"] = seg_status
+                    if seg_status == "succeeded" and record.get("data") is not None:
+                        take_id = self._new_numeric_id(episode)
+                        safe_seg = re.sub(
+                            r"[^A-Za-z0-9_-]", "-", str(segment.get("segmentId") or "seg")
+                        )[:24] or "seg"
+                        filename = (
+                            f"segment-{int(scene.get('index') or 0):02d}-{safe_seg}-{take_id}.mp4"
+                        )
+                        (media_dir / filename).write_bytes(record["data"])
+                        take = {
+                            "id": take_id,
+                            "file": filename,
+                            "sceneId": scene.get("id"),
+                            "segmentId": segment.get("segmentId"),
+                            "status": "active",
+                            "created": now_iso(),
+                            "sourceTaskId": segment.get("providerTaskId"),
+                        }
+                        episode.setdefault("takes", []).append(take)
+                        scene.setdefault("takeIds", []).append(str(take_id))
+                        segment["takeId"] = str(take_id)
+                        segment["videoFile"] = filename
+                        segment["error"] = ""
+                    elif seg_status in {"failed", "expired"}:
+                        segment["error"] = str(record.get("error") or "视频生成失败")[:600]
+                    segment_items = [item for item in (scene.get("segments") or []) if isinstance(item, dict)]
+                    seg_states = [str(item.get("status") or "draft") for item in segment_items]
+                    if segment_items and all(
+                        state == "succeeded" and item.get("videoFile")
+                        for state, item in zip(seg_states, segment_items)
+                    ):
+                        scene["status"] = "succeeded"
+                        scene["error"] = ""
+                    elif any(state in {"queued", "running"} for state in seg_states):
+                        scene["status"] = "queued"
+                    elif any(state in {"failed", "expired"} for state in seg_states):
+                        scene["status"] = "failed"
+                        scene["error"] = next(
+                            (str(item.get("error") or "") for item in segment_items if item.get("error")),
+                            "关键帧链分段生成失败",
+                        )[:600]
                     continue
                 status = record["status"]
                 scene["providerStatus"] = record.get("providerStatus")
@@ -3129,13 +3435,14 @@ class RenderMixin:
             if only_ready:
                 scenes = [
                     scene for scene in scenes
-                    if scene.get("status") == "succeeded" and scene.get("videoFile")
+                    if scene.get("status") == "succeeded"
+                    and keyframe_chain.scene_has_clip(scene)
                 ]
                 if not scenes:
                     raise ValueError("没有已经生成完成的分镜可合成")
             else:
                 for scene in scenes:
-                    if scene.get("status") != "succeeded" or not scene.get("videoFile"):
+                    if scene.get("status") != "succeeded" or not keyframe_chain.scene_has_clip(scene):
                         raise ValueError("还有分镜没有生成完成，不能合成")
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg:
@@ -3184,16 +3491,47 @@ class RenderMixin:
             # 每一镜的剪辑窗口：生成 4–15 秒，成片里可能只播其中 0.4–2.5 秒。
             # 没有 useWindow 时窗口为 None，行为和以前一样（整段都播）。
             windows: list[dict[str, float] | None] = []
-            for index, scene in enumerate(scenes):
-                path = media_dir / str(scene["videoFile"])
+            # 一镜多段：把每段当成一个独立片段，按帧距/useWindow 剪窗后拼进成片；
+            # 没分段的镜头仍是一条视频。clip_specs 之后所有下标都以片段为准。
+            clip_specs: list[dict[str, Any]] = []
+            for scene in scenes:
+                segment_items = [
+                    item for item in (scene.get("segments") or []) if isinstance(item, dict)
+                ]
+                if segment_items and all(str(item.get("videoFile") or "").strip() for item in segment_items):
+                    for segment in segment_items:
+                        clip_specs.append(
+                            {"scene": scene, "segment": segment, "file": str(segment["videoFile"])}
+                        )
+                else:
+                    clip_specs.append(
+                        {"scene": scene, "segment": None, "file": str(scene.get("videoFile") or "")}
+                    )
+            clip_count = len(clip_specs)
+            for index, spec in enumerate(clip_specs):
+                scene = spec["scene"]
+                segment = spec["segment"]
+                path = media_dir / str(spec["file"])
                 if not path.exists():
+                    if segment is not None:
+                        raise ValueError(
+                            f"分段文件缺失：{path.name}（{segment.get('segmentId') or ''}）"
+                        )
                     raise ValueError(f"分镜文件缺失：{path.name}")
-                # 程序图形层（面板/通告/报纸）：先烘进这一镜，再进总图
-                path = self._overlay_graphic(scene, path, media_dir)
+                if segment is None:
+                    # 程序图形层（面板/通告/报纸）：先烘进这一镜，再进总图
+                    path = self._overlay_graphic(scene, path, media_dir)
                 has_audio, raw_duration = self._probe_media(path)
                 if raw_duration <= 0:
-                    raw_duration = float(scene.get("duration") or 5)
-                window = timing_layer.normalize_use_window(scene.get("useWindow"), raw_duration)
+                    raw_duration = float(
+                        (segment or {}).get("duration") or scene.get("duration") or 5
+                    )
+                if segment is not None:
+                    window = keyframe_chain.segment_window(
+                        segment, raw_duration, keyframes=keyframe_chain.keyframe_map(scene)
+                    )
+                else:
+                    window = timing_layer.normalize_use_window(scene.get("useWindow"), raw_duration)
                 windows.append(window)
                 duration = (
                     round(window["end"] - window["start"], 3) if window else raw_duration
@@ -3214,18 +3552,18 @@ class RenderMixin:
             any_audio = any(item[1] for item in probe)
             total_duration = sum(item[2] for item in probe)
             music_path = self._music_path(episode)
-            voice_index = len(scenes) if voice_track_path else -1
+            voice_index = clip_count if voice_track_path else -1
             if voice_track_path:
                 inputs.extend(["-i", str(voice_track_path)])
             sfx_index = -1
             bgm_bed_index = -1
             if sfx_bed_path:
-                sfx_index = len(scenes) + (1 if voice_track_path else 0)
+                sfx_index = clip_count + (1 if voice_track_path else 0)
                 inputs.extend(["-i", str(sfx_bed_path)])
             if bgm_bed_path:
-                bgm_bed_index = (sfx_index if sfx_index >= 0 else len(scenes)) + 1
+                bgm_bed_index = (sfx_index if sfx_index >= 0 else clip_count) + 1
                 inputs.extend(["-i", str(bgm_bed_path)])
-            music_index = len(scenes) + (1 if voice_track_path else 0) + (1 if sfx_bed_path else 0) + (1 if bgm_bed_path else 0)
+            music_index = clip_count + (1 if voice_track_path else 0) + (1 if sfx_bed_path else 0) + (1 if bgm_bed_path else 0)
             if music_path:
                 inputs.extend(["-stream_loop", "-1", "-i", str(music_path)])
             try:
@@ -3235,8 +3573,8 @@ class RenderMixin:
             music_gain = max(-40.0, min(0.0, music_gain))
             music_ducking = bool(episode.get("musicDucking", True))
             if voice_track_path and sfx_bed_path and bgm_bed_path:
-                concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
-                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
+                concat_inputs = "".join(f"[v{index}]" for index in range(clip_count))
+                filters.append(f"{concat_inputs}concat=n={clip_count}:v=1:a=0[outv]")
                 filters.append(
                     f"[{voice_index}:a]aresample=48000,"
                     f"aformat=sample_fmts=fltp:channel_layouts=stereo[voice]"
@@ -3259,8 +3597,8 @@ class RenderMixin:
                 filters.append(f"[premix]volume=1.2dB,{MIX_MASTER_CHAIN},aresample=48000[aout]")
                 map_args = ["-map", "[outv]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
             elif voice_track_path:
-                concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
-                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
+                concat_inputs = "".join(f"[v{index}]" for index in range(clip_count))
+                filters.append(f"{concat_inputs}concat=n={clip_count}:v=1:a=0[outv]")
                 # 对白轨已经在 voice.build_episode_voice_track 里做过「高通 + 压缩 + 限幅 +
                 # 静态响度归一」，这里只做格式对齐，避免二次动态处理吃掉 BGM ducking。
                 filters.append(
@@ -3311,9 +3649,9 @@ class RenderMixin:
                             f"atrim=duration={duration:.3f},asetpts=PTS-STARTPTS[a{index}]"
                         )
                 concat_inputs = "".join(
-                    f"[v{index}][a{index}]" for index in range(len(scenes))
+                    f"[v{index}][a{index}]" for index in range(clip_count)
                 )
-                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=1[outv][outa]")
+                filters.append(f"{concat_inputs}concat=n={clip_count}:v=1:a=1[outv][outa]")
                 if music_path:
                     filters.append(
                         f"[{music_index}:a]atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"
@@ -3336,8 +3674,8 @@ class RenderMixin:
                 else:
                     map_args = ["-map", "[outv]", "-map", "[outa]", "-c:a", "aac", "-b:a", "192k"]
             else:
-                concat_inputs = "".join(f"[v{index}]" for index in range(len(scenes)))
-                filters.append(f"{concat_inputs}concat=n={len(scenes)}:v=1:a=0[outv]")
+                concat_inputs = "".join(f"[v{index}]" for index in range(clip_count))
+                filters.append(f"{concat_inputs}concat=n={clip_count}:v=1:a=0[outv]")
                 if music_path:
                     filters.append(
                         f"[{music_index}:a]atrim=duration={total_duration:.3f},asetpts=PTS-STARTPTS,"

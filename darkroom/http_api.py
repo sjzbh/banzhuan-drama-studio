@@ -211,10 +211,30 @@ class AppContext:
             for scene in episode.get("scenes") or []:
                 if not isinstance(scene, dict) or scene.get("trashed"):
                     continue
+                scene_id = str(scene.get("id") or "")
+                segments = [
+                    item for item in (scene.get("segments") or []) if isinstance(item, dict)
+                ]
+                if segments:
+                    for segment in segments:
+                        if str(segment.get("status") or "") not in {"queued", "running"}:
+                            continue
+                        seg_task = str(segment.get("providerTaskId") or "")
+                        seg_id = str(segment.get("segmentId") or "")
+                        if not (episode_id and scene_id and seg_id and seg_task):
+                            continue
+                        self.jobs.enqueue(
+                            "episode_scene",
+                            {"episodeId": episode_id, "sceneId": scene_id, "segmentId": seg_id},
+                            idempotency_key=(
+                                f"episode:{episode_id}:{scene_id}:{seg_id}:{seg_task}"
+                            ),
+                            provider_task_id=seg_task,
+                        )
+                    continue
                 if str(scene.get("status") or "") not in {"queued", "running"}:
                     continue
                 provider_task_id = str(scene.get("providerTaskId") or "")
-                scene_id = str(scene.get("id") or "")
                 if not (episode_id and scene_id and provider_task_id):
                     continue
                 self.jobs.enqueue(

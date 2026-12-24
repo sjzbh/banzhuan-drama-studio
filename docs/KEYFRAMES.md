@@ -3,6 +3,8 @@
 > 2026-11-27 改造。原设计里关键帧是「镜头的附属物」（`scene.keyframeImageId`），
 > 现在改成「独立素材 + 映射到某个首帧所属的镜头」。
 
+> 一镜多段（共享中间帧 + 帧距定时）见 [`docs/KEYFRAME_CHAIN.md`](KEYFRAME_CHAIN.md)。
+
 ---
 
 ## 一、为什么改
