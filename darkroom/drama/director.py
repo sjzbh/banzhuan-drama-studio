@@ -25,6 +25,7 @@ from .. import tone as tone_layer
 from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
+from .. import situation as situation_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -184,6 +185,7 @@ class DirectorMixin:
                 if director_plan_line
                 else f"统一视觉：{_episode_visual(episode)}\n"
             )
+            situation_line = situation_layer.prompt_for_beat(episode, beat_index)
             empty_cast_line = (
                 "本拍没有出场角色：只允许空镜/环境/道具/字幕旁白，画面里不要出现任何人物。\n"
                 if not cast
@@ -197,6 +199,7 @@ class DirectorMixin:
                 f"{empty_cast_line}"
                 f"节拍上下文：{json.dumps(neighbors, ensure_ascii=False)}\n"
                 f"当前节拍：{json.dumps(brief, ensure_ascii=False)}\n"
+                f"{situation_line + chr(10) if situation_line else ''}"
                 f"{shot_budget_line(*_prompt_budget(beat))}\n"
                 f"已使用动作（拆镜头时绝不能重复）：{json.dumps(context['usedActions'], ensure_ascii=False)}\n"
                 f"{_season_prompt_block(episode.get('seasonContext'))}\n"
@@ -259,8 +262,10 @@ class DirectorMixin:
         shots: list[dict[str, Any]],
         used_actions: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
+        situation_line = situation_layer.prompt_for_beat(episode, int(beat.get("index") or 0))
         instruction = (
             f"导演计划：{json.dumps(beat.get('director') or {}, ensure_ascii=False)}\n"
+            f"{situation_line + chr(10) if situation_line else ''}"
             f"节拍：{json.dumps({'title': beat.get('title'), 'summary': beat.get('summary'), 'intent': beat.get('intent'), 'dialogue': beat.get('dialogue') or []}, ensure_ascii=False)}\n"
             f"已使用动作：{json.dumps(used_actions, ensure_ascii=False)}\n"
             f"待审核镜头：{json.dumps(shots, ensure_ascii=False)}\n\n"

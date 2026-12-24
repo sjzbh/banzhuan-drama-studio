@@ -65,7 +65,7 @@
 | S2 导演计划 | `direct_beat` 的覆盖规则 | 同场机位 ≤3、停顿归属、头部方案 |
 | S3 拆镜头 | `breakdown_beat` | 正落到镜头卡 |
 | S4 写镜头语言 | 拆镜提示词 + 状态→参数表 | 六字段、禁词、完成度、状态依据 |
-| S4/局面账本 | 新模块（`banzhuan-qa2.1`） | 跨章持久状态 |
+| S4/局面账本 | `darkroom/situation.py`（`banzhuan-qa2.1`，已落地） | 集内按拍持久状态；跨章见 `banzhuan-qa2.3` |
 | S5 资产匹配生成 | 现有生成链 + 关键帧 | — |
 | S6 校验回填 | `quality.py` / `qa.py` / `taste` / 镜头库（待建） | 返工率、复用率指标进评测（`banzhuan-0y4.*`） |
 

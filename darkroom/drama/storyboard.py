@@ -25,6 +25,7 @@ from .. import tone as tone_layer
 from .. import voice as voice_layer
 from .. import speech as speech_layer
 from .. import timing as timing_layer
+from .. import situation as situation_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -2005,12 +2006,14 @@ class StoryboardMixin:
                     "绝不要写成画面内文字。\n"
                 )
             used_motifs = action_motifs(episode, exclude_beat=str(beat.get("id") or ""))
+            situation_line = situation_layer.prompt_for_beat(episode, beat_index)
             instruction = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
                 f"{visual_line}"
                 f"{culture_line}"
                 f"已知角色（禁止换人、换核心外观）：{json.dumps(cast, ensure_ascii=False)}\n"
                 f"当前节拍（不含原文）：{json.dumps(brief, ensure_ascii=False)}\n"
+                f"{situation_line + chr(10) if situation_line else ''}"
                 f"场景一致性（所有镜头必须保持）：{brief['setting'] or '按节拍 summary 推导'}\n"
                 f"{shot_budget_line(*_prompt_budget(beat))}\n"
                 f"导演计划（必须遵守）：{json.dumps(beat.get('director') or {}, ensure_ascii=False)}\n"
@@ -2463,6 +2466,7 @@ class StoryboardMixin:
                 if isinstance(beat, dict)
             }
             batches = self._scriptify_batches(episode, scenes)
+            situation_entries = situation_layer.entries_of(episode)
             header = (
                 f"章节标题：{episode.get('title') or '未命名'}\n"
                 f"统一视觉风格：{_episode_visual(episode)}\n"
@@ -2492,6 +2496,9 @@ class StoryboardMixin:
                 for scene in batch
             ]
             narration_block = _narration_block(beat)
+            situation_line = situation_layer.prompt_block(
+                situation_layer.entry_for_beat(situation_entries, int(beat.get("index") or 0))
+            )
             instruction = (
                 header
                 + f"本批是第 {position}/{len(batches)} 批，只包含节拍「{beat.get('title') or '未标注'}」"
@@ -2500,6 +2507,7 @@ class StoryboardMixin:
                 + (json.dumps(previous_scene, ensure_ascii=False) if previous_scene else "无")
                 + "\n"
                 + f"分镜（含所属节拍的 summary / intent / dialogue / setting，不含原文）：{json.dumps(scene_payload, ensure_ascii=False, indent=2)}\n\n"
+                + (f"{situation_line}\n" if situation_line else "")
                 + (f"{narration_block}\n" if narration_block else "")
                 + "只输出本批这几个 SCENE ID 的结果，按 SCENE ID 逐场输出剧本和 videoPrompt。"
                 "videoPrompt 要表达节拍 intent，不要把 summary 逐句翻译成画面；台词只能来自输入 dialogue。只输出 JSON。\n"

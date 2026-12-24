@@ -56,6 +56,8 @@
 | POST | `/api/episodes/{id}/keyframes/generate` |
 | PUT/DELETE | `/api/episodes/{id}/keyframes/{keyframeId}` |
 | POST | `/api/episodes/{id}/keyframes/{keyframeId}/generate` |
+| GET/POST/PUT | `/api/episodes/{id}/ledger` |
+| DELETE | `/api/episodes/{id}/ledger/{id}` |
 | POST | `/api/episodes/{id}/locations/{index}/scene-image` |
 | POST | `/api/episodes/{id}/narrative-apply` |
 | POST | `/api/episodes/{id}/narrative-auto` |

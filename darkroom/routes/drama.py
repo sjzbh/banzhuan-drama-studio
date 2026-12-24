@@ -359,6 +359,31 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         self._json({"episode": episode})
         return True
 
+    if len(route) == 3 and route[0] == "episodes" and route[2] == "ledger":
+        # 局面账本：每场一行（地点/在场/谁占上风/已完成/还悬着/性质/上一场衔接）。
+        if method == "GET":
+            beat = self._query(query, "beat").strip()
+            self._json(self.app.episodes.situation_ledger(route[1], beat=beat or None))
+            return True
+        if method in {"PUT", "POST"}:
+            payload = self._read_json()
+            if method == "PUT" and "entries" in payload:
+                episode = self.app.episodes.set_situation_ledger(route[1], payload)
+            else:
+                episode = self.app.episodes.upsert_situation_entry(route[1], payload)
+            self._json({"episode": episode})
+            return True
+
+    if (
+        len(route) == 4
+        and route[0] == "episodes"
+        and route[2] == "ledger"
+        and method == "DELETE"
+    ):
+        episode = self.app.episodes.delete_situation_entry(route[1], route[3])
+        self._json({"episode": episode})
+        return True
+
     if (
         len(route) == 6
         and route[0] == "episodes"

@@ -48,6 +48,8 @@ ROUTES = (
     {'methods': ('POST',), 'path': '/api/episodes/{id}/keyframes/generate'},
     {'methods': ('PUT', 'DELETE',), 'path': '/api/episodes/{id}/keyframes/{keyframeId}'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/keyframes/{keyframeId}/generate'},
+    {'methods': ('GET', 'POST', 'PUT',), 'path': '/api/episodes/{id}/ledger'},
+    {'methods': ('DELETE',), 'path': '/api/episodes/{id}/ledger/{id}'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/locations/{index}/scene-image'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/narrative-apply'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/narrative-auto'},

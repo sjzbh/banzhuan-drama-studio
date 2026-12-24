@@ -26,6 +26,8 @@ from . import tone as tone_layer
 from . import voice as voice_layer
 from . import speech as speech_layer
 from . import timing as timing_layer
+from . import situation as situation_layer
+from .situation import SituationMixin
 from . import frame_check
 from . import voice_style
 from .seed_audio import SeedAudioClient, extract_audio
@@ -100,7 +102,7 @@ from .drama.render import RenderMixin
 from .drama.qa import QaMixin
 
 
-class EpisodeService(IngestMixin, DirectorMixin, StoryboardMixin, CastingMixin, RenderMixin, QaMixin):
+class EpisodeService(IngestMixin, DirectorMixin, StoryboardMixin, CastingMixin, RenderMixin, QaMixin, SituationMixin):
     def __init__(
         self,
         config: Config,
