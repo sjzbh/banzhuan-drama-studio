@@ -108,6 +108,7 @@ python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --d
 
 - `tests/test_quality.py`：preflight/delivery、私用阻断、交付拒绝、成本账本
 - `tests/test_shot_contract.py`：镜头契约/连续性账本、质量门第 5 门与连续性路由、首尾帧漂移
+- `tests/test_reference_pack.py`：参考包六槽位/指纹/差异、预算上限、VLM 复查规范化与缓存降级、候选评审排序、定向重抽、人工改选追溯与 HTTP 路由
 - `tests/test_animatic_flow.py`：预演门（强制/非强制的 missing/unconfirmed/stale）
 - `tests/test_cost.py`：单价/计费秒数账本、单集成本报告、CLI
 - `tests/test_golden.py`：黄金集稳定报告、只读 fixture、与 `expected.json` 比对及回归失败退出码
@@ -119,6 +120,8 @@ python -m darkroom.headless --vault <vault> --episode ep0001 --mode delivery --d
 - 视频/关键帧许可默认 own，没有逐帧素材授权链。
 - 连续性检查包含首帧/关键帧/首尾帧与镜头契约规则（时段/换装/道具/轴线/锚点），
   不做人脸/服装像素级相似度。
+- 参考包/候选评审的 VLM 复查只依据单张候选图 + 契约 + 参考包，不替代人工审美选择；
+  未配置 DeepSeek Key 或调用失败时自动回退到评分（详见 [REFERENCE_PACK.md](REFERENCE_PACK.md)）。
 - 交付包只含成片/字幕/manifest，不含角色图、分镜素材或训练数据。
 - 没有远程 API 鉴权；headless/REST 仅限本机。
 - 私用/交付隔离是数据/门禁级，不是物理双 vault；P7 可做独立 profile 目录。

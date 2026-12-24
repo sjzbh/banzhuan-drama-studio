@@ -29,6 +29,7 @@ from . import timing as timing_layer
 from . import situation as situation_layer
 from . import shot_contract as shot_contract_layer
 from .shot_contract import ShotContractMixin
+from .reference_pack import ReferencePackMixin
 from .situation import SituationMixin
 from . import keyframe_chain
 from .keyframe_chain import KeyframeChainMixin
@@ -116,6 +117,7 @@ class EpisodeService(
     ShotContractMixin,
     SituationMixin,
     KeyframeChainMixin,
+    ReferencePackMixin,
 ):
     def __init__(
         self,

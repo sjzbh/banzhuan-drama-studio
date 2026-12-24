@@ -92,6 +92,9 @@
 | POST | `/api/episodes/{id}/scenes/{sceneId}/keyframes` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/keyframes/reorder` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/pose` |
+| GET/POST/PUT | `/api/episodes/{id}/scenes/{sceneId}/reference-pack` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/reference-pack/reroll` |
+| POST | `/api/episodes/{id}/scenes/{sceneId}/reference-pack/review` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/restore` |
 | GET/POST/PUT | `/api/episodes/{id}/scenes/{sceneId}/segments` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/segments/generate` |
@@ -1109,24 +1112,78 @@ POST /api/episodes/{id}/scenes/{sceneId}/keyframe
 {"sceneIds": ["s1"], "count": 2, "size": "2048x1152", "model": ""}
 ```
 
-- `count` 1–4；每张一次 Seedream 调用。
-- 候选保存为普通图片资产，并写入 `scene.keyframeCandidates` / `keyframeImageIds`。
+- `count` 1–4；每张一次 Seedream 调用；受每镜参考包预算限制（`reference_max_images`，
+  默认 8，0 不限），额度用完的镜头进 `budgetSkipped[]` 并附警告，不出图。
+- 候选保存为普通图片资产，并写入 `scene.keyframeCandidates` / `keyframeImageIds`；
+  带 `source="generate"` 与 `packFingerprint`。
 - 每张候选带 `score`（色板接近度 0–1）和 `scoreNote`；**不是人脸相似度**。
 - `size` 缺省按比例：16:9 → 2048x1152，9:16 → 1152x2048。
+- 提示词在镜头契约块之后注入参考包块；出图后把参考包保存到 `scene.referencePacks.first`。
 - 生成不会自动锁首帧，人工选择。
 
-设为首帧：
+设为首帧/尾帧：
 
 ```json
-{"imageId": "i0040", "role": "first"}
+{"imageId": "i0040", "role": "first", "source": "human"}
 ```
 
 - `role=first/key` 写入 `firstFrameImageId`，`firstFrameKind=keyframe`。
 - `role=last/key` 写入 `lastFrameImageId`。
+- `source` 缺省 `human`，支持 `auto / reroll / review` 等短标识（正则 `^[a-z][a-z0-9_-]{0,23}$`，
+  非法 400「source 只能是 …」）；每次改选追加一条 `scene.selectionHistory`
+  （`previous / autoPicked / override / grade / reviewVerdict / packFingerprint`，保留最近 20 条）。
 - 视频生成时 `firstFrameImageId` 会作为 Seedance 首帧图传入。
 - 提示词区分 `firstFrameKind`：
   - `chain`：上一镜最后一帧，必须无缝继续；
   - `keyframe`：本镜已选关键帧，锁起始画面但不锁动作。
+
+`GET /api/episodes/{id}/keyframes` 的每个 `scenes[]` 除候选外还会返回
+`referencePack`（兼容首帧包）、`referencePacks`（`first` / `last`）、`referencePackUpdatedAt`、
+`candidateReviews`、`candidateReview`、`selectionHistory` 与 `candidateUsage`（若有）。
+
+## 参考包与候选评审（ReferencePack）
+
+```http
+GET  /api/episodes/{id}/scenes/{sceneId}/reference-pack?role=first|last
+PUT  /api/episodes/{id}/scenes/{sceneId}/reference-pack   {"role": "first"}
+POST /api/episodes/{id}/scenes/{sceneId}/reference-pack   （同 PUT，刷新保存）
+POST /api/episodes/{id}/scenes/{sceneId}/reference-pack/review
+POST /api/episodes/{id}/scenes/{sceneId}/reference-pack/reroll
+```
+
+- `GET` 只读：现场构建 fresh 参考包并与已存包比较，返回
+  `{episodeId, sceneId, role, pack, stored, storedAt, stale, changes, budget, review, episode}`。
+  首次读取 `stored=null`、`stale=false`、`changes=[{slot:"pack", change:"added"}]`；
+  槽位/参考图/契约漂移时 `stale=true` 且 `changes` 列出逐项变化，**不覆盖已存包**。
+  镜头不存在 404，回收站中镜头 400。
+- `PUT` / `POST`：刷新并保存 fresh 包到 `scene.referencePacks[role]`（同时兼容写入
+  `scene.referencePack` 与 `referencePackUpdatedAt`），返回 `stale=false, changes=[]`。
+- `POST .../review` body：`{"role":"first","runVlm":true,"force":false,"maxImages":8,"maxRerolls":2,"limitYuan":0}`
+  （字段均可选）。复用 `ShotScorer` + `contract.grade_shot` 评分，可选调
+  `VisualAuditor.review_shot` 复查；同一 `packFingerprint` 的成功 VLM 结果会缓存复用，
+  `force=true` 强制重跑，VLM 异常记 `vision.status="error"` 并回退评分（不淘汰候选）。
+  返回 `{review, pack, budget, episode}`；`review` 含 `candidates[] / ranked[] / best /
+  counts{A,B,C,F,...} / vlm{ran,passed,warned,failed,errors,skipped} / summary{hasUsable,
+  needsReroll,bestImageId,problems,corrections} / recommendation{action:use|reroll|generate|manual,
+  imageId, reasons} / weights`。落盘写 `referencePacks[role]`、候选 `review`、
+  `candidateReviews[role]`、`candidateReview`；评审不消耗出图预算。离线/测试传 `runVlm:false`。
+- `POST .../reroll` body：`{"role":"first","count":2,"problems":["服装颜色偏暗"],
+  "corrections":["把雨衣改成米色"],"force":false,"runVlm":true,"maxImages":8,"maxRerolls":2,
+  "limitYuan":0,"model":"","size":""}`。未显式给 `problems/corrections` 且非 `force` 时先评审；
+  最佳候选为 A 且无问题/修正、VLM 非 warn/fail 时返回
+  `{ok:true, generated:0, skipped:"review_passed", ...}` 不花钱。否则按剩余预算夹 `count`（1–4）
+  与 `allowedImages`，在提示词末尾追加「定向重抽修正…问题：…；修正：…」，只追加候选
+  （`source="reroll"`, `rerollRound`）、`rerollHistory`、`lastReroll`、成本账
+  `label="keyframe-reroll"` 与决策日志 `kind="reference_reroll"`；**不覆盖已选首尾帧**。
+  成功 201，返回 `{ok, generated, skipped, role, round, candidates, prompt, problems,
+  corrections, pack, budget, review, lastReroll, episode}`；预算耗尽、重抽关闭、非法尺寸
+  「图片尺寸格式应为 1K/2K/4K 或 宽x高」、契约预检失败、回收站/不存在均为 400/404/400。
+- 每镜预算账 `scene.candidateUsage = {images, rerolls, costYuan, updated}`（旧项目从历史候选推导）；
+  设置项 `reference_max_images`（默认 8，0 不限图）、`reference_max_rerolls`（默认 2，0 关闭重抽）、
+  `reference_budget_yuan`（默认 0 不限金额），单价取成本卡 image 单价。
+  `budget` 返回 `{usage, limits, remainingImages, remainingRerolls, remainingYuan, allowedImages,
+  canGenerate, canReroll, exhaustedReasons}`。
+- 槽位、指纹/血缘、提示词块、评审字段与限制详见 [REFERENCE_PACK.md](REFERENCE_PACK.md)。
 
 ## 资产 ID 分镜（P3）
 

@@ -5545,6 +5545,15 @@ textarea.source-reader-text:focus { border-color: var(--line-strong); }
 .keyframe-meta { display: flex; justify-content: space-between; gap: 5px; font: 8px var(--mono); color: var(--muted); }
 .keyframe-meta span { color: var(--gold); }
 .keyframe-card .keyframe-actions { justify-content: space-between; }
+.kf-grade { font: 8px var(--mono); color: var(--gold); }
+.kf-problem { font: 8px var(--mono); color: #d58b72; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.keyframe-refpack { border: 1px solid var(--line); padding: 7px 9px; margin-top: 8px; display: flex; flex-direction: column; gap: 4px; background: rgba(255,255,255,.015); }
+.keyframe-refpack-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.keyframe-refpack-head .keyframe-actions { margin-left: auto; }
+.keyframe-refpack-slots { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.keyframe-refpack-slots small, .keyframe-refpack > small { font: 8px var(--mono); color: var(--muted); }
+.keyframe-refpack-warn { color: #d58b72 !important; }
+.keyframe-refpack button[disabled] { opacity: .4; cursor: not-allowed; }
 
 /* quality gates (P5) */
 .quality-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; border: 1px solid var(--line); padding: 8px 10px; }

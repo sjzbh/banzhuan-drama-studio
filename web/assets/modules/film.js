@@ -1904,6 +1904,18 @@ export function renderFilmScenes(episode) {
     const styleChip = scene.styleStale
       ? `<span class="mini-tag is-stale" title="这组关键帧是按旧画风出的；重出关键帧就会换成新画风">旧画风</span>`
       : "";
+    const refPack = scene.referencePack && typeof scene.referencePack === "object" ? scene.referencePack : null;
+    const candidateReview = scene.candidateReview && typeof scene.candidateReview === "object" ? scene.candidateReview : null;
+    const refPackStale = Boolean(
+      refPack && candidateReview?.packFingerprint && candidateReview.packFingerprint !== refPack.fingerprint
+    );
+    const refPackChip = refPack || candidateReview
+      ? `<span class="mini-tag${refPackStale ? " is-stale" : ""}" title="${escapeAttr(
+          `参考包 ${refPack?.id || "未保存"}${refPackStale ? " · 候选评审基于旧绑定" : ""}${
+            candidateReview ? ` · 评审 ${candidateReview.counts?.total || 0} 张 · 建议 ${candidateReview.recommendation?.action || "?"}` : ""
+          }`
+        )}">参考包${refPack?.id ? ` ${escapeHtml(String(refPack.id).slice(3))}` : ""}${candidateReview?.best ? ` · ${escapeHtml(String(candidateReview.best.grade || "?"))}` : ""}</span>`
+      : "";
     const sceneKeyframes = Array.isArray(scene.keyframes)
       ? scene.keyframes.slice().sort((a, b) => Number(a.order || 0) - Number(b.order || 0))
       : [];
@@ -1957,6 +1969,7 @@ export function renderFilmScenes(episode) {
         ${stagingBadge}
         ${graphicBadge}
         ${styleChip}
+        ${refPackChip}
       </div>
       <div class="film-scene-characters">${(scene.characters || []).map((name) => `<span>@${escapeHtml(name)}</span>`).join("")}${hasScript ? `<span class="film-script-badge">SCRIPT</span>` : ""}</div>
       ${(() => {

@@ -149,6 +149,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_retry_keyframe": True,
     # 自动重试轮数，1 轮约等于多花 2 张图；上限 2。
     "auto_retry_rounds": 1,
+    # 镜头级参考包预算：单镜累计候选图上限（0 表示不限图数）。
+    "reference_max_images": 8,
+    # 单镜定向重抽次数上限（0 表示关闭定向重抽，不是无限）。
+    "reference_max_rerolls": 2,
+    # 单镜累计花费上限（元；0 表示不按金额限制）。价格取成本卡 image 单价。
+    "reference_budget_yuan": 0.0,
     # 配音层已接回流水线；voiceRoot 指向可选的本地 TTS 引擎/venv 目录。
     # 留空时用 doubao-api（Seed-Audio）或自动探测。
     "voiceRoot": "",

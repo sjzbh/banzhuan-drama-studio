@@ -31,6 +31,8 @@ darkroom/cost.py                   成本账本与单集成本报告：单价/�
 darkroom/golden.py                 离线黄金集回归：固定 fixture → 成本/质量门/身份命中/可用窗口/关键帧/镜头契约指标
 darkroom/animatic.py               零成本 Animatic 2.0：分镜卡 + 2.5D ffmpeg/HTML 预览、音轨、时间线手调、批注审看、OTIO/FCPXML/EDL/CSV 导出、contentDigest、确认状态与付费前闸门
 darkroom/shot_contract.py          镜头契约（Shot Contract）+ 连续性账本：推导/规整/生成前校验/生成后漂移/跨镜连续性/提示词锁定块/服务混入
+darkroom/reference_pack.py         镜头级参考包（六槽位/指纹/血统/差异）、候选评审（scoring + VLM 复查缓存）、预算账与定向重抽、人工改选追溯
+darkroom/vision.py                 视觉复查：VisualAuditor.review_shot（按镜头契约与参考包）、normalize_shot_review / judge_shot_review
 darkroom/jobs.py                  JobStore + JobWorker（registry.sqlite / WAL）
 darkroom/providers.py             统一请求、错误分类、退避、主备路由
 darkroom/routes/manifest.py       自动生成的路由清单（不要手改）

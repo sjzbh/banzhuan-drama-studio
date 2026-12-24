@@ -2772,6 +2772,23 @@ export function openKeyframeModal(sceneId) {
   const episode = state.film.episode;
   let scene = (episode?.scenes || []).find((item) => item.id === sceneId);
   if (!episode || !scene) return;
+  const packState = { first: null, last: null };
+  const refreshPackInfo = async (role, layer, { render = true } = {}) => {
+    try {
+      const info = await api(
+        `/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/reference-pack?role=${encodeURIComponent(role)}`
+      );
+      packState[role] = info;
+      if (info?.episode) {
+        state.film.episode = info.episode;
+        scene = (info.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+      }
+      if (render) renderRoot(layer);
+      return info;
+    } catch (error) {
+      return null;
+    }
+  };
   const renderRoot = (layer) => {
     const root = $("#keyframe-root", layer);
     if (!root) return;
@@ -2808,8 +2825,94 @@ export function openKeyframeModal(sceneId) {
     const sourceLabel = (source) => source === "prev_last"
       ? ` · 取自上一镜${scene.firstFrameFromSceneId ? `（${scene.firstFrameFromSceneId}）` : ""}尾帧`
       : source === "generated_from_prev" ? " · 按上一镜续画" : "";
+    const refPackBlock = (role) => {
+      const info = packState[role];
+      const roleName = role === "last" ? "尾帧" : "首帧";
+      if (!info) {
+        return `<div class="keyframe-refpack"><div class="keyframe-refpack-head"><span class="mini-label">REFERENCE PACK / 参考包</span><small>${roleName}参考包读取中…</small></div></div>`;
+      }
+      const pack = info.pack || {};
+      const slots = pack.slots || {};
+      const budget = info.budget || {};
+      const usage = budget.usage || {};
+      const limits = budget.limits || {};
+      const review = info.review || null;
+      const stale = info.stale
+        ? `<span class="mini-tag is-stale" title="${escapeAttr((info.changes || []).map((c) => `${c.slot}:${c.name || c.key || ""} ${c.change}`).join("；"))}">已漂移 ${(info.changes || []).length} 项</span>`
+        : (info.stored ? `<span class="mini-tag is-ready">绑定一致</span>` : `<span class="mini-tag">未刷新保存</span>`);
+      const identity = (slots.identity || []).map((item) => item.name).filter(Boolean).join("、") || "—";
+      const outfit = (slots.outfit || []).map((item) => `${item.name}:${item.outfit || "缺服装锁定"}`).join("；") || "—";
+      const loc = slots.location || {};
+      const props = (slots.prop || []).map((item) => item.name).join("、") || "—";
+      const style = slots.style || {};
+      const negative = String(pack.negative || "").slice(0, 48);
+      const notes = [...(pack.missing || []), ...(pack.warnings || [])]
+        .map((item) => item?.message)
+        .filter(Boolean)
+        .slice(0, 3);
+      const changes = info.stale && (info.changes || []).length
+        ? `<small class="keyframe-refpack-warn">漂移：${escapeHtml((info.changes || []).slice(0, 4).map((c) => `${c.slot}·${c.name || c.key || ""} ${c.change}`).join("；"))}</small>`
+        : "";
+      const budgetText = `预算：图 ${usage.images || 0}/${limits.maxImages ?? "∞"} · 重抽 ${usage.rerolls || 0}/${limits.maxRerolls ?? 0} · ¥${Number(usage.costYuan || 0).toFixed(2)}${limits.limitYuan ? ` / ¥${Number(limits.limitYuan).toFixed(2)}` : ""}${budget.canReroll ? "" : " · 已用尽"}`;
+      const reviewText = review
+        ? `候选评审：${review.counts?.total || 0} 张 · A${review.counts?.A || 0}/B${review.counts?.B || 0}/C${review.counts?.C || 0}/F${review.counts?.F || 0} · VLM 过${review.vlm?.passed || 0}/警${review.vlm?.warned || 0}/否${review.vlm?.failed || 0} · 建议 ${review.recommendation?.action || "?"}${review.best ? `（${review.best.grade || "?"} ${review.best.imageId}）` : ""}`
+        : "候选评审：尚未评审（复用 scoring 评分 + 可选 VLM 复查）";
+      const recReasons = review?.recommendation?.reasons?.length
+        ? `<small>${escapeHtml((review.recommendation.reasons || []).slice(0, 2).join("；"))}</small>`
+        : "";
+      const reviewProblems = review?.summary?.problems?.length
+        ? `<small class="keyframe-refpack-warn">问题：${escapeHtml((review.summary.problems || []).slice(0, 3).join("；"))}</small>`
+        : "";
+      const disabled = budget.canReroll === false ? " disabled" : "";
+      return `<div class="keyframe-refpack" data-refpack-role="${role}">
+        <div class="keyframe-refpack-head">
+          <span class="mini-label">REFERENCE PACK / 参考包 ${escapeHtml(pack.id || "")}</span>
+          ${stale}<span class="mini-tag">${roleName}</span>
+          <div class="keyframe-actions">
+            <button type="button" class="text-link" data-refpack-refresh="${role}">刷新绑定</button>
+            <button type="button" class="text-link" data-refpack-review="${role}">评审候选</button>
+            <button type="button" class="text-link" data-refpack-reroll="${role}"${disabled}>按评审定向重抽</button>
+          </div>
+        </div>
+        <div class="keyframe-refpack-slots">
+          <small>身份：${escapeHtml(identity)}</small>
+          <small>服装：${escapeHtml(outfit)}</small>
+          <small>场景：${escapeHtml(loc.name || "—")}${loc.imageId ? "（有场景卡）" : "（缺场景图）"}</small>
+          <small>道具：${escapeHtml(props)}</small>
+          <small>画风：${escapeHtml(style.label || style.styleKey || "—")} v${escapeHtml(String(style.revision ?? ""))}</small>
+          <small>反向：${escapeHtml(negative)}${negative.length >= 48 ? "…" : ""}</small>
+        </div>
+        ${notes.length ? `<small class="keyframe-refpack-warn">${escapeHtml(notes.join("；"))}</small>` : ""}
+        ${changes}
+        <small>${escapeHtml(budgetText)}</small>
+        <small>${escapeHtml(reviewText)}</small>
+        ${recReasons}${reviewProblems}
+      </div>`;
+    };
+    const selectionTrace = (role) => {
+      const rows = (scene.selectionHistory || []).filter((item) => item.role === role).slice(-3).reverse();
+      if (!rows.length) return "";
+      const text = rows.map((item) => `${item.source || "human"}${item.grade ? `·${item.grade}` : ""}${item.reviewVerdict ? `·VLM ${item.reviewVerdict}` : ""} ${item.imageId}${item.override ? "（改选）" : ""}`).join(" / ");
+      return `<p class="field-hint">最近选择：${escapeHtml(text)}</p>`;
+    };
     const grid = (list, role, selectedId) => list.length
-      ? `<div class="keyframe-grid">${list.map((candidate) => `<article class="keyframe-card${selectedId === candidate.imageId ? " is-selected" : ""}"><img src="${escapeAttr(candidate.thumbUrl || candidate.imageUrl || "")}" alt="${role === "last" ? "尾帧候选" : "首帧候选"}" loading="lazy"><div class="keyframe-meta"><span>SCORE ${Math.round(Number(candidate.score || 0) * 100)}%</span><small>${escapeHtml(candidate.scoreNote || "")}</small>${role === "last" && candidate.similarity != null ? `<small>与首帧 ${Math.round(Number(candidate.similarity) * 100)}%</small>` : ""}</div><div class="keyframe-actions"><button type="button" class="text-link" data-keyframe-set="${escapeAttr(candidate.imageId)}" data-keyframe-role="${role}">${role === "last" ? "设为尾帧" : "设为首帧"}</button><button type="button" class="text-link" data-frame-candidate-delete="${escapeAttr(candidate.imageId)}" data-frame-candidate-role="${role}">删除</button></div></article>`).join("")}</div>`
+      ? `<div class="keyframe-grid">${list.map((candidate) => {
+          const review = candidate.review && typeof candidate.review === "object" ? candidate.review : {};
+          const vision = review.vision && typeof review.vision === "object" ? review.vision : {};
+          const sourceNote = candidate.source === "reroll"
+            ? `重抽#${candidate.rerollRound || "?"}`
+            : candidate.retryRound ? `自动重试#${candidate.retryRound}` : "";
+          const badges = [
+            review.grade ? `G${review.grade}` : "",
+            vision.status === "ok" && vision.verdict ? `VLM ${vision.verdict}` : "",
+            sourceNote,
+          ].filter(Boolean).join(" · ");
+          const problems = Array.isArray(review.problems) ? review.problems : [];
+          const problemLine = problems.length
+            ? `<small class="kf-problem" title="${escapeAttr(problems.join("；"))}">${escapeHtml(problems[0])}</small>`
+            : "";
+          return `<article class="keyframe-card${selectedId === candidate.imageId ? " is-selected" : ""}"><img src="${escapeAttr(candidate.thumbUrl || candidate.imageUrl || "")}" alt="${role === "last" ? "尾帧候选" : "首帧候选"}" loading="lazy"><div class="keyframe-meta"><span>SCORE ${Math.round(Number(candidate.score || 0) * 100)}%</span><small>${escapeHtml(candidate.scoreNote || "")}</small>${role === "last" && candidate.similarity != null ? `<small>与首帧 ${Math.round(Number(candidate.similarity) * 100)}%</small>` : ""}</div>${badges ? `<small class="kf-grade">${escapeHtml(badges)}</small>` : ""}${problemLine}<div class="keyframe-actions"><button type="button" class="text-link" data-keyframe-set="${escapeAttr(candidate.imageId)}" data-keyframe-role="${role}">${role === "last" ? "设为尾帧" : "设为首帧"}</button><button type="button" class="text-link" data-frame-candidate-delete="${escapeAttr(candidate.imageId)}" data-frame-candidate-role="${role}">删除</button></div></article>`;
+        }).join("")}</div>`
       : `<div class="film-empty"><span class="empty-glyph">▣</span><h3>还没有${role === "last" ? "尾帧" : "首帧"}候选</h3><p>点上面的「生成${role === "last" ? "尾帧" : "首帧"}候选」；每张消耗一次 Seedream 额度。</p></div>`;
     const chain = (scene.keyframes || []).slice().sort((a, b) => Number(a.order || 0) - Number(b.order || 0));
     const roleLabel = (role) => (role === "first" ? "首帧" : role === "last" ? "尾帧" : "事件");
@@ -2856,13 +2959,17 @@ export function openKeyframeModal(sceneId) {
       <div class="keyframe-frame-block">
         <div class="keyframe-toolbar"><div><span class="mini-label">FIRST FRAME / 首帧 · 起幅</span><small>画这一镜开始的一瞬（entryState）；大远景/航拍不把人物放大成特写</small></div>${lockedThumb(scene.firstFrameImageId, "首帧")}${escapeHtml(sourceLabel(scene.firstFrameSource || scene.firstFrameKind === "chain" ? (scene.firstFrameSource || "prev_last") : ""))}</small></div>
         <div class="keyframe-actions"><button type="button" class="text-link" id="keyframe-clear-first">清空首帧候选</button><button type="button" class="text-link" id="keyframe-unlock-first">取消首帧锁定</button><button type="button" class="button button-ghost" id="keyframe-link-prev"${prevLastId ? "" : " disabled"} title="${escapeAttr(prevScene ? `上一镜 ${prevScene.id} 的尾帧` : "这是第一镜，前面没有上一镜")}">用上一镜尾帧作首帧${prevScene ? `（${prevScene.id}）` : ""}</button><button type="button" class="button button-ghost" id="keyframe-gen-first-prev"${prevLastId ? "" : " disabled"} title="把上一镜尾帧当参考图续画一张新的首帧（会消耗一次 Seedream 额度）">按上一镜续画首帧</button><small>${prevLastId ? "上一镜尾帧已就绪：直接沿用=0 成本、切点严丝合缝；续画=保留构图但重新出一张图" : "上一镜还没有尾帧，先去出尾帧"}</small></div>
+        ${refPackBlock("first")}
         ${grid(firstCandidates, "first", scene.keyframeImageId)}
+        ${selectionTrace("first")}
         <details><summary class="text-link">首帧提示词</summary><p class="field-hint">${escapeHtml(scene.keyframePrompt || "还没有生成过首帧提示词")}</p></details>
       </div>
       <div class="keyframe-frame-block">
         <div class="keyframe-toolbar"><div><span class="mini-label">LAST FRAME / 尾帧 · 落幅</span><small>画这一镜结束的一瞬（exitState）：动作已经完成、人物停在落幅位置</small></div>${lockedThumb(scene.lastFrameImageId, "尾帧")}${scene.needsLastFrame ? `<span class="mini-tag">这一镜起落幅跨度大，建议出尾帧</span>` : ""}</div>
         ${frameModeHint ? `<p class="field-hint">${escapeHtml(frameModeHint)}</p>` : ""}
+        ${refPackBlock("last")}
         ${grid(lastCandidates, "last", scene.lastFrameImageId)}
+        ${selectionTrace("last")}
         <div class="keyframe-actions"><button type="button" class="text-link" id="keyframe-check-consistency">检查首尾帧一致性</button><button type="button" class="text-link" id="keyframe-clear-last">清空尾帧候选</button><button type="button" class="text-link" id="keyframe-unlock-last">取消尾帧锁定</button></div>
         <details><summary class="text-link">尾帧提示词</summary><p class="field-hint">${escapeHtml(scene.lastFramePrompt || "还没有生成过尾帧提示词")}</p></details>
       </div>
@@ -2878,7 +2985,114 @@ export function openKeyframeModal(sceneId) {
     onMount: (layer) => {
       const root = $("#keyframe-root", layer);
       renderRoot(layer);
+      refreshPackInfo("first", layer, { render: false }).then(() => refreshPackInfo("last", layer, { render: true }));
       root.addEventListener("click", async (event) => {
+        const packRefresh = event.target.closest("[data-refpack-refresh]");
+        if (packRefresh) {
+          const role = packRefresh.dataset.refpackRefresh || "first";
+          packRefresh.disabled = true;
+          try {
+            const data = await api(
+              `/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/reference-pack`,
+              { method: "PUT", body: { role } }
+            );
+            packState[role] = data;
+            if (data?.episode) {
+              state.film.episode = data.episode;
+              scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+              renderFilm();
+            }
+            renderRoot(layer);
+            toast("参考包绑定已刷新保存。", "success", 3500);
+          } catch (error) {
+            toast(error.message, "error", 6000);
+            packRefresh.disabled = false;
+          }
+          return;
+        }
+        const packReview = event.target.closest("[data-refpack-review]");
+        if (packReview) {
+          const role = packReview.dataset.refpackReview || "first";
+          const original = packReview.textContent;
+          packReview.disabled = true;
+          packReview.textContent = "评审中…";
+          try {
+            const data = await api(
+              `/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/reference-pack/review`,
+              { method: "POST", body: { role, runVlm: true, force: false } }
+            );
+            if (data?.episode) {
+              state.film.episode = data.episode;
+              scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+            }
+            packState[role] = {
+              ...(packState[role] || {}),
+              pack: data?.pack || packState[role]?.pack || null,
+              stored: data?.pack || packState[role]?.stored || null,
+              stale: false,
+              changes: [],
+              budget: data?.budget || packState[role]?.budget || null,
+              review: data?.review || null,
+            };
+            renderFilm();
+            renderRoot(layer);
+            const review = data?.review || {};
+            const best = review.best;
+            const action = review.recommendation?.action || "";
+            toast(
+              best
+                ? `评审完成：最优 ${best.grade || "?"}（${best.imageId}），建议 ${action}。`
+                : `评审完成：${review.summary?.hasUsable ? "有可用候选" : "没有合格候选"}，建议 ${action}。`,
+              best ? "success" : "info",
+              6000
+            );
+          } catch (error) {
+            toast(error.message, "error", 7000);
+            packReview.disabled = false;
+            packReview.textContent = original;
+          }
+          return;
+        }
+        const packReroll = event.target.closest("[data-refpack-reroll]");
+        if (packReroll) {
+          const role = packReroll.dataset.refpackReroll || "first";
+          const budget = packState[role]?.budget || {};
+          if (budget.canReroll === false) {
+            toast("重抽预算或次数已用尽，请人工改选或调整设置。", "info", 6000);
+            return;
+          }
+          const ok = window.confirm(
+            `按评审问题对「${scene.title || scene.id}」的${role === "last" ? "尾帧" : "首帧"}定向重抽 2 张候选？\n` +
+            "会消耗 Seedream 额度；只追加候选与修正记录，不覆盖已锁定的帧。"
+          );
+          if (!ok) return;
+          const original = packReroll.textContent;
+          packReroll.disabled = true;
+          packReroll.textContent = "重抽中…";
+          try {
+            const data = await api(
+              `/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/reference-pack/reroll`,
+              { method: "POST", body: { role, count: 2, runVlm: true, force: false } }
+            );
+            if (data?.episode) {
+              state.film.episode = data.episode;
+              scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;
+            }
+            await refreshPackInfo(role, layer, { render: false });
+            renderFilm();
+            renderRoot(layer);
+            if (data?.skipped === "review_passed") {
+              toast("评审已通过，没有重抽（未消耗额度）。", "info", 5000);
+            } else {
+              toast(`已定向重抽 ${data?.generated || 0} 张候选（第 ${data?.round || "?"} 轮）。`, "success", 5500);
+            }
+          } catch (error) {
+            toast(error.message, "error", 7000);
+            packReroll.disabled = false;
+            packReroll.textContent = original;
+          }
+          return;
+        }
         const regen = event.target.closest("[data-kf-regen]");
         if (regen) {
           regen.disabled = true;
@@ -2954,7 +3168,7 @@ export function openKeyframeModal(sceneId) {
           try {
             const data = await api(`/api/episodes/${encodeURIComponent(episode.id)}/scenes/${encodeURIComponent(scene.id)}/keyframe`, {
               method: "POST",
-              body: { imageId: setButton.dataset.keyframeSet, role: setButton.dataset.keyframeRole || "first" },
+              body: { imageId: setButton.dataset.keyframeSet, role: setButton.dataset.keyframeRole || "first", source: "human" },
             });
             state.film.episode = data.episode;
             scene = (data.episode.scenes || []).find((item) => item.id === scene.id) || scene;

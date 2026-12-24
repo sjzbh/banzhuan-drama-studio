@@ -29,6 +29,7 @@ from .. import keyframe_chain
 from .. import situation as situation_layer
 from .. import semantic as semantic_layer
 from .. import shot_contract as shot_contract_layer
+from .. import reference_pack as reference_pack_layer
 from .. import frame_check
 from .. import voice_style
 from ..seed_audio import SeedAudioClient, extract_audio
@@ -194,6 +195,7 @@ class StoryboardMixin:
         role: str = "first",
         prev_frame_note: str = "",
         anchor_note: str = "",
+        reference_pack: dict[str, Any] | None = None,
     ) -> str:
         plan = self._frame_plan(scene, role)
         style_key = _episode_style_key(episode)
@@ -359,6 +361,9 @@ class StoryboardMixin:
         contract_block = shot_contract_layer.prompt_block(
             shot_contract_layer.contract_of(scene, episode)
         )
+        reference_block = (
+            reference_pack_layer.prompt_block(reference_pack) if reference_pack else ""
+        )
         return "\n".join(
             part for part in (
                 "单帧关键画面，电影级构图，画面只表现一个瞬间，不要多格/分镜排版/漫画格。",
@@ -369,6 +374,7 @@ class StoryboardMixin:
                 timing_lock,
                 framing_lock,
                 contract_block,
+                reference_block,
                 tone_lock,
                 f"场景：{scene.get('setting') or ''}",
                 *prop_locks,
@@ -616,6 +622,7 @@ class StoryboardMixin:
         role = "last" if str(role or "").strip().lower() == "last" else "first"
         plans: list[dict[str, Any]] = []
         deferred_warnings: list[tuple[str, str]] = []
+        budget_skipped: list[dict[str, Any]] = []
 
         # ── 1. 规划：锁内只读，把每镜要发的 prompt / 参考图先算好 ──────────
         with self.lock:
@@ -641,6 +648,8 @@ class StoryboardMixin:
             style_key = _episode_style_key(episode)
             style_data = self.style_bible.load(episode_id)
             palette = style_data.get("palette") or resolve_style(style_key).get("palette") or []
+            budget_cfg = self.reference_budget_settings()
+            budget_kwargs = self._budget_kwargs(budget_cfg)
             cast_by_name = {
                 str(member.get("name")): member
                 for member in (episode.get("cast") or [])
@@ -668,6 +677,29 @@ class StoryboardMixin:
                             f"{scene.get('id')}「{scene.get('title') or ''}」：{warning['message']}",
                         )
                     )
+                scene_budget = reference_pack_layer.budget_state(scene, **budget_kwargs)
+                allowed_count = count
+                if scene_budget.get("allowedImages") is not None:
+                    allowed_count = min(count, int(scene_budget["allowedImages"]))
+                if allowed_count <= 0:
+                    reasons = "；".join(
+                        scene_budget.get("exhaustedReasons") or ["没有剩余预算"]
+                    )
+                    deferred_warnings.append(
+                        (
+                            f"{scene.get('id')}：参考包预算已用完",
+                            f"{scene.get('id')}「{scene.get('title') or ''}」跳过出图：{reasons}",
+                        )
+                    )
+                    budget_skipped.append(
+                        {
+                            "sceneId": str(scene.get("id") or ""),
+                            "title": str(scene.get("title") or ""),
+                            "reasons": list(scene_budget.get("exhaustedReasons") or []),
+                            "budget": scene_budget,
+                        }
+                    )
+                    continue
                 refs: list[str] = []
                 for name in scene.get("characters") or []:
                     member = cast_by_name.get(str(name))
@@ -687,6 +719,7 @@ class StoryboardMixin:
                 if blockout and blockout not in refs:
                     refs.insert(1 if scene_ref else 0, blockout)
                 prev_note = ""
+                prev_image = ""
                 chain_patch: dict[str, Any] = {}
                 if role == "first" and use_prev_last:
                     position = next(
@@ -730,6 +763,16 @@ class StoryboardMixin:
                             )
                         )
                 refs = refs[:4]
+                pack = self._build_scene_pack(
+                    episode,
+                    scene,
+                    role=role,
+                    refs=refs,
+                    contract=contract_check["contract"],
+                    style_data=style_data,
+                    palette=palette,
+                    previous_last_image_id=prev_image if role == "first" else "",
+                )
                 prompt = self._keyframe_prompt(
                     episode,
                     scene,
@@ -738,6 +781,7 @@ class StoryboardMixin:
                     role=role,
                     prev_frame_note=prev_note,
                     anchor_note=anchor_note,
+                    reference_pack=pack,
                 )
                 plans.append(
                     {
@@ -746,6 +790,8 @@ class StoryboardMixin:
                         "prompt": prompt,
                         "refs": refs,
                         "chain": chain_patch,
+                        "pack": pack,
+                        "allowedCount": allowed_count,
                     }
                 )
 
@@ -753,7 +799,7 @@ class StoryboardMixin:
         batches: list[dict[str, Any]] = []
         for plan in plans:
             entries: list[dict[str, Any]] = []
-            for index in range(count):
+            for index in range(int(plan.get("allowedCount") or count)):
                 result = _pipeline_live().ImageGenerationService(self.library, self.config).generate(
                     prompt=plan["prompt"],
                     prompt_id=None,
@@ -788,6 +834,8 @@ class StoryboardMixin:
                             "score": score,
                             "scoreNote": note,
                             "created": now_iso(),
+                            "source": "generate",
+                            "packFingerprint": (plan.get("pack") or {}).get("fingerprint"),
                         }
                     )
             batches.append({**plan, "entries": entries})
@@ -809,11 +857,27 @@ class StoryboardMixin:
                     continue
                 if batch["chain"]:
                     scene.update(batch["chain"])
+                usage_before = reference_pack_layer.candidate_usage(
+                    scene, budget_cfg["unit_price"]
+                )
                 candidates = list(scene.get(candidate_key) or [])
                 candidates.extend(batch["entries"])
                 scene[candidate_key] = candidates[-16:]
                 image_ids = [item.get("imageId") for item in scene[candidate_key] if item.get("imageId")]
                 generated += len(batch["entries"])
+                if batch.get("pack"):
+                    self._save_pack_to_scene(
+                        scene, role, batch["pack"], at=now_iso()
+                    )
+                if batch["entries"]:
+                    reference_pack_layer.consume_budget(
+                        scene,
+                        images=len(batch["entries"]),
+                        rerolls=0,
+                        unit_price=budget_cfg["unit_price"],
+                        updated=now_iso(),
+                        base=usage_before,
+                    )
                 if role == "last":
                     first_id = str(scene.get("firstFrameImageId") or "").strip()
                     first_image = self.library.get_image(first_id) if first_id else None
@@ -889,6 +953,7 @@ class StoryboardMixin:
                 "autoPicked": auto_picked,
                 "autoPickedLast": auto_picked_last,
                 "role": role,
+                "budgetSkipped": budget_skipped,
                 "alerts": alerts[-1:],
             }
 
@@ -989,7 +1054,28 @@ class StoryboardMixin:
             if not result:
                 continue
             if not result.get("imageId"):
+                budget_stopped = False
+                budget_reason = ""
                 for round_index in range(1, rounds + 1):
+                    current_budget = reference_pack_layer.budget_state(
+                        scene, **self._budget_kwargs(self.reference_budget_settings())
+                    )
+                    if (
+                        not current_budget.get("canGenerate")
+                        or not current_budget.get("canReroll")
+                        or (
+                            current_budget.get("allowedImages") is not None
+                            and int(current_budget.get("allowedImages")) <= 0
+                        )
+                    ):
+                        budget_stopped = True
+                        budget_reason = "；".join(
+                            current_budget.get("exhaustedReasons")
+                            or ["重抽预算已用尽"]
+                        )
+                        scene["keyframeError"] = "自动重试预算已用完：" + budget_reason
+                        self._save(episode)
+                        break
                     try:
                         generated = self._retry_keyframe_round(
                             episode,
@@ -1002,6 +1088,17 @@ class StoryboardMixin:
                         scene["keyframeError"] = f"自动重试失败：{type(exc).__name__}"
                         generated = 0
                     if not generated:
+                        current_budget = reference_pack_layer.budget_state(
+                            scene, **self._budget_kwargs(self.reference_budget_settings())
+                        )
+                        if not current_budget.get("canReroll") or not current_budget.get("canGenerate"):
+                            budget_stopped = True
+                            budget_reason = "；".join(
+                                current_budget.get("exhaustedReasons")
+                                or ["重抽预算已用尽"]
+                            )
+                            scene["keyframeError"] = "自动重试预算已用完：" + budget_reason
+                            self._save(episode)
                         break
                     episode = self._load(episode_id)
                     scene = next(
@@ -1031,16 +1128,23 @@ class StoryboardMixin:
                     self._save(episode)
                 if not result.get("imageId"):
                     # 重试也用完了：留一条状态给 UI 看，等人有空再点，但绝不是审批门。
-                    scene["keyframeError"] = "自动重试后仍没有合格候选；可稍后重跑，或直接在 UI 里点一张"
+                    if not budget_stopped:
+                        scene["keyframeError"] = "自动重试后仍没有合格候选；可稍后重跑，或直接在 UI 里点一张"
+                    problems_extra = (
+                        [f"预算停止：{budget_reason}"] if budget_stopped and budget_reason else []
+                    )
                     exhausted.append(
                         {
                             "sceneId": scene_id,
                             "title": str(scene.get("title") or scene_id),
-                            "problems": [
-                                problem
-                                for row in ranked
-                                for problem in (row.get("problems") or [])
-                            ][:5],
+                            "problems": (
+                                problems_extra
+                                + [
+                                    problem
+                                    for row in ranked
+                                    for problem in (row.get("problems") or [])
+                                ]
+                            )[:5],
                         }
                     )
                     self._save(episode)
@@ -1142,15 +1246,39 @@ class StoryboardMixin:
         ratio = str(episode.get("ratio") or "16:9")
         size = "1152x2048" if ratio == "9:16" else ("2048x2048" if ratio == "1:1" else "2048x1152")
         style_key = _episode_style_key(episode)
+        budget_cfg = self.reference_budget_settings()
+        budget = reference_pack_layer.budget_state(
+            scene, **self._budget_kwargs(budget_cfg)
+        )
+        if not budget.get("canGenerate") or not budget.get("canReroll"):
+            return 0
+        requested = max(1, min(4, int(count)))
+        allowed_images = budget.get("allowedImages")
+        if allowed_images is not None:
+            requested = min(requested, int(allowed_images))
+        if requested <= 0:
+            return 0
         refs, scene_ref = self._scene_frame_refs(episode, scene)
+        pack = self._stored_pack(scene, "first") or self._build_scene_pack(
+            episode, scene, role="first", refs=refs
+        )
         base_prompt = str(scene.get("keyframePrompt") or "").strip()
         if not base_prompt:
-            base_prompt = self._keyframe_prompt(episode, scene, refs, scene_ref=scene_ref)
+            base_prompt = self._keyframe_prompt(
+                episode, scene, refs, scene_ref=scene_ref, reference_pack=pack
+            )
+        else:
+            pack_prompt = str(pack.get("prompt") or "").strip()
+            if pack_prompt and pack_prompt not in base_prompt:
+                base_prompt = base_prompt.rstrip() + "\n" + pack_prompt
         note, problems = self._corrective_note(blocked)
         prompt = f"{base_prompt}\n{note}" if note else base_prompt
         candidates = list(scene.get("keyframeCandidates") or [])
+        usage_before = reference_pack_layer.candidate_usage(
+            scene, budget_cfg["unit_price"]
+        )
         generated = 0
-        for index in range(max(1, min(4, int(count)))):
+        for index in range(requested):
             result = _pipeline_live().ImageGenerationService(self.library, self.config).generate(
                 prompt=prompt,
                 prompt_id=None,
@@ -1179,6 +1307,8 @@ class StoryboardMixin:
                         "scoreNote": score_note,
                         "created": now_iso(),
                         "retryRound": round_index,
+                        "source": "auto_retry",
+                        "packFingerprint": pack.get("fingerprint"),
                     }
                 )
                 generated += 1
@@ -1191,6 +1321,16 @@ class StoryboardMixin:
             "problems": problems[:5],
             "at": now_iso(),
         }
+        self._save_pack_to_scene(scene, "first", pack, at=now_iso())
+        if generated:
+            reference_pack_layer.consume_budget(
+                scene,
+                images=generated,
+                rerolls=1,
+                unit_price=budget_cfg["unit_price"],
+                updated=now_iso(),
+                base=usage_before,
+            )
         self._save(episode)
         if generated:
             self.costs.record(
@@ -1583,6 +1723,7 @@ class StoryboardMixin:
             if not image:
                 raise KeyError("关键帧图片不存在")
             previous_first = str(scene.get("firstFrameImageId") or "")
+            previous_last = str(scene.get("lastFrameImageId") or "")
             role = str(role or "first").strip().lower()
             if role not in {"first", "last", "key", "event"}:
                 raise ValueError("关键帧角色只能是 first / last / event")
@@ -1649,6 +1790,59 @@ class StoryboardMixin:
             }
             if source == "auto":
                 scene["autoPickedFrame"] = str(image_id)
+            try:
+                chosen_candidate = next(
+                    (
+                        item
+                        for item in (scene.get(candidate_key) or [])
+                        if isinstance(item, dict) and str(item.get("imageId")) == str(image_id)
+                    ),
+                    None,
+                ) or {}
+                candidate_review = (
+                    chosen_candidate.get("review")
+                    if isinstance(chosen_candidate.get("review"), dict)
+                    else {}
+                )
+                pack_fp = str(candidate_review.get("packFingerprint") or "")
+                if not pack_fp:
+                    stored = self._stored_pack(scene, normalized if normalized in {"first", "last"} else "first")
+                    pack_fp = str((stored or {}).get("fingerprint") or "")
+                vision_info = (
+                    candidate_review.get("vision")
+                    if isinstance(candidate_review.get("vision"), dict)
+                    else {}
+                )
+                auto_pick = str(scene.get("autoPickedFrame") or "")
+                history = [
+                    item for item in (scene.get("selectionHistory") or []) if isinstance(item, dict)
+                ]
+                history.append(
+                    {
+                        "at": now_iso(),
+                        "role": normalized,
+                        "imageId": str(image_id),
+                        "previous": (
+                            previous_first
+                            if normalized == "first"
+                            else (previous_last if normalized == "last" else "")
+                        ),
+                        "source": str(source or "human"),
+                        "autoPicked": source == "auto",
+                        "override": bool(
+                            normalized == "first"
+                            and source != "auto"
+                            and auto_pick
+                            and auto_pick != str(image_id)
+                        ),
+                        "grade": str(candidate_review.get("grade") or ""),
+                        "reviewVerdict": str(vision_info.get("verdict") or ""),
+                        "packFingerprint": pack_fp,
+                    }
+                )
+                scene["selectionHistory"] = history[-20:]
+            except Exception:
+                pass
             self._save(episode)
             if normalized == "first":
                 try:

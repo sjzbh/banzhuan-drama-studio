@@ -71,6 +71,41 @@ from .util import open_local_path, open_url
 LOGGER = logging.getLogger("darkroom.routes.drama")
 
 
+def _text_list(value: Any) -> list[str] | None:
+    if isinstance(value, str):
+        items = re.split(r"[\r\n]+", value)
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return None
+    result: list[str] = []
+    for item in items:
+        text = str(item or "").strip()[:240]
+        if text and text not in result:
+            result.append(text)
+        if len(result) >= 8:
+            break
+    return result
+
+
+def _opt_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("参数必须是整数") from exc
+
+
+def _opt_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("参数必须是数字") from exc
+
+
 def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> bool:
     """Handle this domain's routes. Return True when a response was written."""
     if route == ["episodes"] and method == "GET":
@@ -377,6 +412,16 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
                         "chainFromExitState": scene.get("chainFromExitState") or "",
                         "keyframeStatus": scene.get("keyframeStatus") or "none",
                         "lastFrameStatus": scene.get("lastFrameStatus") or "none",
+                        "referencePack": scene.get("referencePack") or None,
+                        "referencePacks": scene.get("referencePacks") or {},
+                        "referencePackUpdatedAt": scene.get("referencePackUpdatedAt") or "",
+                        "candidateReviews": scene.get("candidateReviews") or {},
+                        "candidateReview": scene.get("candidateReview") or None,
+                        "candidateUsage": scene.get("candidateUsage") or None,
+                        "selectionHistory": scene.get("selectionHistory") or [],
+                        "lastReroll": scene.get("lastReroll") or None,
+                        "rerollHistory": scene.get("rerollHistory") or [],
+                        "keyframeRetry": scene.get("keyframeRetry") or None,
                     }
                     for scene in (episode.get("scenes") or [])
                     if isinstance(scene, dict) and not scene.get("trashed")
@@ -612,16 +657,94 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         len(route) == 5
         and route[0] == "episodes"
         and route[2] == "scenes"
+        and route[4] == "reference-pack"
+        and method in {"GET", "PUT", "POST"}
+    ):
+        if method == "GET":
+            role = self._query(query, "role", "first").strip() or "first"
+            result = self.app.episodes.scene_reference_pack(
+                route[1], route[3], role=role, refresh=False
+            )
+            self._json(result)
+            return True
+        data = self._read_json()
+        role = str(data.get("role") or self._query(query, "role", "first") or "first").strip() or "first"
+        result = self.app.episodes.scene_reference_pack(
+            route[1], route[3], role=role, refresh=True
+        )
+        self._json(result)
+        return True
+
+    if (
+        len(route) == 6
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "reference-pack"
+        and route[5] == "review"
+        and method == "POST"
+    ):
+        data = self._read_json()
+        role = str(data.get("role") or "first").strip() or "first"
+        result = self.app.episodes.review_scene_candidates(
+            route[1],
+            route[3],
+            role=role,
+            run_vlm=parse_bool(data.get("runVlm"), True),
+            force=parse_bool(data.get("force")),
+            max_images=_opt_int(data.get("maxImages")),
+            max_rerolls=_opt_int(data.get("maxRerolls")),
+            limit_yuan=_opt_float(data.get("limitYuan")),
+        )
+        self._json(result)
+        return True
+
+    if (
+        len(route) == 6
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "reference-pack"
+        and route[5] == "reroll"
+        and method == "POST"
+    ):
+        data = self._read_json()
+        role = str(data.get("role") or "first").strip() or "first"
+        count = _opt_int(data.get("count"))
+        result = self.app.episodes.reroll_scene_candidates(
+            route[1],
+            route[3],
+            role=role,
+            count=2 if count is None else count,
+            problems=_text_list(data.get("problems")),
+            corrections=_text_list(data.get("corrections")),
+            force=parse_bool(data.get("force")),
+            run_vlm=parse_bool(data.get("runVlm"), True),
+            max_images=_opt_int(data.get("maxImages")),
+            max_rerolls=_opt_int(data.get("maxRerolls")),
+            limit_yuan=_opt_float(data.get("limitYuan")),
+            model=str(data.get("model") or ""),
+            size=str(data.get("size") or ""),
+        )
+        self._json(result, status=201)
+        return True
+
+    if (
+        len(route) == 5
+        and route[0] == "episodes"
+        and route[2] == "scenes"
         and route[4] == "keyframe"
         and method == "POST"
     ):
         data = self._read_json()
+        source = str(data.get("source") or "human").strip().lower()[:24] or "human"
+        if not re.match(r"^[a-z][a-z0-9_-]{0,23}$", source):
+            raise ValueError("source 只能是 human / auto / reroll / review 等短标识")
         episode = self.app.episodes.set_keyframe(
             route[1],
             route[3],
             str(data.get("imageId") or ""),
             str(data.get("role") or "first"),
             str(data.get("event") or ""),
+            source=source,
         )
         self._json({"episode": episode})
         return True

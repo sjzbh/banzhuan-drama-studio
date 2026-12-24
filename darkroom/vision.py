@@ -79,6 +79,49 @@ FRAME_REVIEW_PROMPT = """你是短视频首帧质检。只根据这张图回答�
 }}
 """
 
+SHOT_REVIEW_PROMPT = """你是漫剧关键帧复查员。只根据这张候选图、镜头契约与参考包判断，不要凭常识补全，不要评价剧情好坏。
+
+镜头契约（这一镜必须怎么拍）：
+{contract_block}
+
+参考包（这一镜绑定的人物/服装/场景/道具/画风/反向约束）：
+{pack_brief}
+
+本镜角色：
+{cast_block}
+
+逐项核对以下槽位，能看见就判，看不见或画面里不涉及就判 ok 并在 note 写「不适用」：
+1. shot_size：景别、人物占画面比例是否符合镜头契约；
+2. camera_angle / axis：机位、朝向、轴线与契约是否一致；
+3. lighting：光线方向、明暗、时间感是否符合契约；
+4. location_anchors：场景锚点（门、窗、招牌等）是否出现且没被替换；
+5. identity：每个绑定角色的脸型、发型、体型、身份特征是否与参考包身份槽位一致，是否重复出现或混入陌生人；
+6. outfit：服装颜色、款式是否符合参考包服装槽位；
+7. prop：道具外形、颜色、材质、持有人说是否符合参考包道具槽位，是否被画成禁止的样子；
+8. style：画风、色板是否贴合参考包画风槽位；
+9. negative：是否出现参考包反向槽位禁止的内容（文字/水印/多余人物/现代物品等）；
+10. people：画面总人数是否等于本镜绑定角色数（背景路人也要指出）。
+
+只输出一个 JSON：
+{{
+  "verdict": "pass / warn / fail",
+  "checks": [
+    {{"slot": "shot_size / camera_angle / lighting / location_anchors / identity / outfit / prop / style / negative / people", "ok": true, "note": "一句中文"}}
+  ],
+  "issues": [
+    {{
+      "code": "shot_size / identity / outfit / prop / style / negative / people / other",
+      "slot": "shot_size / identity / outfit / location / prop / style / negative / other",
+      "level": "error / warning",
+      "message": "一句中文说清哪里不对",
+      "correction": "一句中文说清下一轮怎么改"
+    }}
+  ],
+  "summary": "一句话结论"
+}}
+硬错误用 error（会判 fail），轻微偏差用 warning；完全符合时 issues 为空数组。
+"""
+
 EXPRESSION_EMOTIONS = (
     "开心", "愤怒", "悲伤", "惊讶", "恐惧", "疑惑",
     "无语", "尴尬", "得意", "呆滞", "晕眩", "平静",
@@ -329,6 +372,51 @@ class VisualAuditor:
                 last_error = exc
         raise RuntimeError(f"首帧审查失败：{type(last_error).__name__}: {last_error}")
 
+    def review_shot(
+        self,
+        path: Path | str,
+        *,
+        contract: dict[str, Any] | None = None,
+        reference_pack: dict[str, Any] | None = None,
+        cast: list[dict[str, str]] | None = None,
+        max_side: int = 1024,
+        attempts: int = 2,
+    ) -> dict[str, Any]:
+        """按镜头契约 + 参考包复查一张候选关键帧，返回定向修正项。"""
+        from . import reference_pack as ref_pack
+        from . import shot_contract as contract_layer
+
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        if not self.key:
+            raise RuntimeError("没有配置 DeepSeek Key，无法做镜头审查")
+        encoded = _encode(path, max_side)
+        contract_data = contract if isinstance(contract, dict) else {}
+        contract_block = contract_layer.prompt_block(contract_data, force=True)
+        if not contract_block:
+            contract_block = "（镜头契约缺失：按画面人物、服装、场景与道具本身核对一致性）"
+        prompt = SHOT_REVIEW_PROMPT.format(
+            contract_block=contract_block[:2400],
+            pack_brief=ref_pack.review_brief(reference_pack)[:3000],
+            cast_block=_cast_block(cast or []),
+        )
+        last_error: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            budget = 5200 if attempt == 0 else 7200
+            try:
+                content = self._chat(prompt, encoded, budget)
+                if not content:
+                    last_error = RuntimeError("视觉模型返回空内容（推理占满 max_tokens）")
+                    continue
+                data = _parse_json(content)
+                normalized = normalize_shot_review(data)
+                normalized["raw"] = content[:800]
+                return normalized
+            except (urllib.error.URLError, ValueError, KeyError, json.JSONDecodeError, TimeoutError) as exc:
+                last_error = exc
+        raise RuntimeError(f"镜头审查失败：{type(last_error).__name__}: {last_error}")
+
     def expression(self, path: Path | str, *, max_side: int = 1024, attempts: int = 2) -> dict[str, Any]:
         """读一张图里的情绪 + 搞笑手法（给喜剧分镜做复核用）。
 
@@ -435,6 +523,160 @@ def normalize_expression(data: dict[str, Any]) -> dict[str, Any]:
         "devices": devices,
         "evidence": str(data.get("evidence") or "")[:120],
         "confidence": round(confidence, 2),
+    }
+
+
+_SHOT_REVIEW_SLOTS = {
+    "shot_size": "shot_size",
+    "camera_angle": "camera",
+    "axis": "camera",
+    "camera": "camera",
+    "lighting": "lighting",
+    "location_anchors": "location",
+    "location": "location",
+    "identity": "identity",
+    "outfit": "outfit",
+    "prop": "prop",
+    "style": "style",
+    "negative": "negative",
+    "people": "identity",
+    "other": "other",
+}
+
+
+def normalize_shot_review(data: dict[str, Any]) -> dict[str, Any]:
+    """把 VLM 返回的镜头复查收成固定结构；本身幂等，可直接喂回已规范化的结果。"""
+    data = data if isinstance(data, dict) else {}
+    raw_checks = data.get("checks")
+    checks: list[dict[str, Any]] = []
+    if isinstance(raw_checks, dict):
+        raw_checks = [
+            {"slot": key, "ok": bool(value) if not isinstance(value, dict) else value.get("ok"), "note": value.get("note", "") if isinstance(value, dict) else ""}
+            for key, value in raw_checks.items()
+        ]
+    for item in raw_checks or []:
+        if isinstance(item, str):
+            checks.append({"slot": item[:40], "ok": True, "note": ""})
+            continue
+        if not isinstance(item, dict):
+            continue
+        slot = str(item.get("slot") or item.get("code") or "other").strip().lower()[:40] or "other"
+        checks.append(
+            {
+                "slot": slot,
+                "ok": bool(item.get("ok", True)),
+                "note": str(item.get("note") or item.get("message") or "")[:160],
+            }
+        )
+        if len(checks) >= 20:
+            break
+    issues: list[dict[str, Any]] = []
+    for item in data.get("issues") or []:
+        if isinstance(item, str):
+            item = {"message": item}
+        if not isinstance(item, dict):
+            continue
+        message = str(item.get("message") or "").strip()[:240]
+        if not message:
+            continue
+        level = str(item.get("level") or "warning").strip().lower()
+        if level not in {"error", "warning"}:
+            level = "warning"
+        slot_raw = str(item.get("slot") or "").strip().lower()
+        slot = _SHOT_REVIEW_SLOTS.get(slot_raw, slot_raw or "other")[:40]
+        code = str(item.get("code") or "").strip().lower().replace(" ", "_")
+        if not code:
+            code = f"shot_{slot}"
+        elif not code.startswith("shot_"):
+            code = f"shot_{code}"
+        code = code[:48]
+        correction = str(item.get("correction") or item.get("fix") or "").strip()[:240]
+        if not correction:
+            correction = message
+        issues.append(
+            {
+                "code": code,
+                "slot": slot,
+                "level": level,
+                "message": message,
+                "correction": correction,
+            }
+        )
+        if len(issues) >= 12:
+            break
+    verdict = str(data.get("verdict") or "").strip().lower()
+    if verdict not in {"pass", "warn", "fail"}:
+        if any(item["level"] == "error" for item in issues):
+            verdict = "fail"
+        elif issues:
+            verdict = "warn"
+        else:
+            verdict = "pass"
+    if verdict == "fail" and not any(item["level"] == "error" for item in issues):
+        if issues:
+            issues[0]["level"] = "error"
+        else:
+            issues.append(
+                {
+                    "code": "shot_other",
+                    "slot": "other",
+                    "level": "error",
+                    "message": "视觉复查判定不合格，但未列出具体问题",
+                    "correction": "按镜头契约与参考包逐项核对后重画",
+                }
+            )
+    elif verdict == "warn" and not issues:
+        issues.append(
+            {
+                "code": "shot_other",
+                "slot": "other",
+                "level": "warning",
+                "message": "视觉复查有警告，但未列出具体问题",
+                "correction": "按镜头契约与参考包逐项核对后重画",
+            }
+        )
+    corrections: list[str] = []
+    seen: set[str] = set()
+
+    def add_correction(value: Any) -> None:
+        text = str(value or "").strip()[:240]
+        if text and text not in seen:
+            seen.add(text)
+            corrections.append(text)
+
+    for item in issues:
+        if item["level"] == "error":
+            add_correction(item.get("correction") or item.get("message"))
+    for item in issues:
+        add_correction(item.get("correction") or item.get("message"))
+    extra = data.get("corrections")
+    if isinstance(extra, str):
+        add_correction(extra)
+    elif isinstance(extra, (list, tuple)):
+        for item in extra:
+            add_correction(item)
+    summary = str(data.get("summary") or "").strip()[:300]
+    if not summary and issues:
+        summary = "；".join(item["message"] for item in issues[:3])[:300]
+    return {
+        "verdict": verdict,
+        "ok": verdict != "fail",
+        "checks": checks,
+        "issues": issues,
+        "corrections": corrections[:8],
+        "summary": summary,
+    }
+
+
+def judge_shot_review(review: dict[str, Any] | None) -> dict[str, Any]:
+    """把复查结果压成可判定的 {ok, problems, corrections, verdict}。"""
+    data = normalize_shot_review(review if isinstance(review, dict) else {})
+    problems = [item["message"] for item in data["issues"] if item.get("message")]
+    return {
+        "ok": data["verdict"] != "fail",
+        "verdict": data["verdict"],
+        "problems": problems,
+        "corrections": list(data["corrections"]),
     }
 
 
