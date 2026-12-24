@@ -685,7 +685,10 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         if not re.match(r"^[A-Za-z0-9_-]{1,60}$", slug):
             self._serve_404()
             return
-        if not re.match(r"^(?:preview\.(?:html|mp4)|animatic\.json|cards/[A-Za-z0-9_.-]+\.png)$", filename):
+        if not re.match(
+            r"^(?:preview\.(?:html|mp4)|animatic\.json|audio\.wav|timeline\.(?:otio|fcpxml|edl)|shotlist\.csv|cards/[A-Za-z0-9_.-]+\.png)$",
+            filename,
+        ):
             self._serve_404()
             return
         if ".." in filename or "\\" in filename:
@@ -705,6 +708,16 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._send_file(target, content_type="image/png", no_store=True)
         elif suffix == ".json":
             self._send_file(target, content_type="application/json; charset=utf-8", no_store=True)
+        elif suffix == ".wav":
+            self._send_file(target, content_type="audio/wav", no_store=True)
+        elif suffix in {".otio", ".fcpxml", ".edl", ".csv"}:
+            from .animatic import EXPORT_MEDIA_TYPES
+
+            self._send_file(
+                target,
+                content_type=EXPORT_MEDIA_TYPES.get(suffix, "application/octet-stream"),
+                no_store=True,
+            )
         else:
             self._serve_404()
 
@@ -727,7 +740,7 @@ class DarkroomHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
+            "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; "
             "script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'self'",
         )
         self.end_headers()

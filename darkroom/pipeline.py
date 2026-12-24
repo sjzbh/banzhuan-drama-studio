@@ -851,6 +851,178 @@ class EpisodeService(
             )
         return current
 
+    def update_animatic_timeline(
+        self,
+        episode_id: str,
+        *,
+        durations: dict[str, Any] | None = None,
+        moves: dict[str, Any] | None = None,
+        transitions: dict[str, Any] | None = None,
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """保存预演时间线手调（时长/运镜/转场）。改动会让旧预演与确认变 stale。"""
+        from . import animatic as animatic_layer
+
+        changes: dict[str, Any] = {}
+        if durations is not None:
+            changes["durations"] = durations
+        if moves is not None:
+            changes["moves"] = moves
+        if transitions is not None:
+            changes["transitions"] = transitions
+        if not changes:
+            raise ValueError("没有要保存的时间线改动（durations / moves / transitions）")
+        with self.lock:
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            edits = animatic_layer.merge_edits(episode.get("animaticEdits"), changes)
+            if any(edits[key] for key in animatic_layer.EDIT_KEYS):
+                episode["animaticEdits"] = edits
+            else:
+                episode.pop("animaticEdits", None)
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+
+    def add_animatic_comment(
+        self,
+        episode_id: str,
+        *,
+        scene_id: str = "",
+        time: float = 0.0,
+        text: str,
+        author: str = "",
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """追加一条预演评论/逐帧批注；返回评论与最新状态。"""
+        from . import animatic as animatic_layer
+
+        with self.lock:
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            comment = animatic_layer.comment_record(
+                episode,
+                scene_id=scene_id,
+                time=time,
+                text=text,
+                author=author,
+            )
+            episode["updated"] = now_iso()
+            self._save(episode)
+            current = animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+            return {"comment": comment, "animatic": current}
+
+    def delete_animatic_comment(
+        self,
+        episode_id: str,
+        comment_id: str,
+        *,
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """删除一条预演评论。"""
+        from . import animatic as animatic_layer
+
+        with self.lock:
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            animatic_layer.delete_comment(episode, comment_id)
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+
+    def review_animatic(
+        self,
+        episode_id: str,
+        decision: str,
+        *,
+        note: str = "",
+        reviewer: str = "",
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """提交预演审看结论（通过 / 要求修改）；绑定当前 manifest digest。"""
+        from . import animatic as animatic_layer
+
+        with self.lock:
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            current = animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+            episode["animaticReview"] = animatic_layer.review_record(
+                current,
+                decision,
+                note=note,
+                reviewer=reviewer,
+            )
+            episode["updated"] = now_iso()
+            self._save(episode)
+            return animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+
+    def export_animatic(
+        self,
+        episode_id: str,
+        *,
+        out_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """把当前已生成的预演重新导出为 OTIO / FCPXML / EDL / 镜头表 CSV。"""
+        from . import animatic as animatic_layer
+
+        with self.lock:
+            self.get(episode_id)
+            episode = self._load(episode_id)
+            current = animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+            if current.get("status") == "none":
+                raise ValueError("还没有 Animatic 预演，请先生成预演")
+            if current.get("status") == "stale":
+                raise ValueError("预演已过期，请重新生成后再导出")
+            out_path = Path(str(current.get("outputDir") or ""))
+            manifest = read_json(out_path / "animatic.json", None)
+            if not isinstance(manifest, dict):
+                raise ValueError("预演 manifest 不存在，请重新生成预演")
+            comments = animatic_layer._normalize_comments(episode.get("animaticComments"))
+            exports = animatic_layer.write_exports(manifest, out_path, comments)
+            manifest["exports"] = exports
+            atomic_write_json(out_path / "animatic.json", manifest)
+            updated = animatic_layer.state(
+                self.config,
+                episode,
+                library=self.library,
+                out_dir=out_dir,
+            )
+            return {
+                "exports": exports,
+                "urls": {key: updated["urls"].get(key, "") for key in exports},
+                "animatic": updated,
+            }
+
     def guard_animatic(self, episode: dict[str, Any], *, action: str = "付费生成") -> dict[str, Any]:
         """付费/生成前闸门；设置关闭时是无操作。"""
         from . import animatic as animatic_layer

@@ -3,7 +3,7 @@ import { $, $$, clamp, copyText, debounce } from "./utils.js";
 import { state } from "./store.js";
 import { closeModal, toast } from "./ui.js";
 import { CAST_FIELD_MAP, addCharacterTags, addTags, addTaxonomyValue, autoGrowPrompt, bindPackEvents, cleanCharacterStyleWords, clearAllFilters, clearLibrarySearch, closeCategoryPopover, closeFilterDrawer, copyCharacterDescription, createCharacter, createCharacterWithReference, createPrompt, createPromptFromCharacter, currentReferenceImage, deleteArchiveImage, deleteCharacter, deleteCurrentPrompt, fillCastBaseLook, generateImage, handleFileSelected, isLibraryView, loadCharacters, loadImages, loadPrompts, markArchivePromptDirty, markCastDirty, markDirty, openAddDimensionModal, openCategoryPopover, openCharacterBible, openCharacterById, openCharacterFromPrompt, openCharacterImageGenerator, openCharacterImagePicker, openCharacterLab, openCharacterLookGenerator, openCharacterPromptPicker, openCharacterVideoGenerator, openFilePicker, openFilterDrawer, openImageLightbox, openPromptFromCharacter, openRegistryModal, openSeedanceModal, openSettings, openStyleBibleModal, rebuildIndex, removeCategory, removeCharacterTag, removeFilter, removeFlag, removeTag, renderCastPeopleFilters, renderExposure, renderFacetGroups, saveArchivePrompt, saveCurrentCharacter, saveCurrentPrompt, searchLibraryAssets, selectCharacter, selectImage, selectPrompt, setView, splitFilterKey, splitLegacyLook, stateFor, toggleArchiveFavorite, toggleCategory, toggleCharacterFavorite, toggleCharacterPeople, toggleFacet, toggleFacetExpanded, togglePromptFavorite, toggleRag, updatePromptCounts, updateQuickFilters } from "./library.js";
-import { applyAssetToCharacter, attachFilmGraphicLayer, bindFilmFileDrop, bringFlowWindowToFront, buildSeason, cancelSeason, clearFilmAnimaticConfirm, closeFilmCastAdd, closeFlowWindow, confirmFilmAnimatic, copyFilmChapter, copySourceText, deleteAsset, detachFilmGraphicLayer, generateFilmAnimatic, generateLocationScene, generateMissingWorldAssets, importSourceFiles, mapTake, newAsset, openAsset, openAssetImagePicker, openEpisodeChapter, openFilmCastAdd, openFilmCastLook, openFilmEpisode, openFilmWorldEditor, openFlowWindow, openSeasonEpisode, openSourceChapter, openSourceSeason, primaryTake, removeFilmCastMember, renderAssetDetail, renderAssets, renderFilm, renderFilmStagebar, renderFlowCards, renderSource, renderSourceFiles, reorderScenes, resetFlowSlots, restoreTrash, saveAsset, scheduleFlowLayoutSync, setFilmAnimaticRequire, setFilmAudio, setFilmResolution, snapFlowWindowTo, startAssetSearch, startFlowWindowDrag, startSeasonScan, submitFilmCastAdd, toggleFlowWindowMax, trashScene, trashTake, updateFilmChapterCount } from "./film.js";
+import { addFilmAnimaticComment, applyAssetToCharacter, attachFilmGraphicLayer, bindFilmFileDrop, bringFlowWindowToFront, buildSeason, cancelSeason, clearFilmAnimaticConfirm, closeFilmCastAdd, deleteFilmAnimaticComment, closeFlowWindow, confirmFilmAnimatic, copyFilmChapter, copySourceText, deleteAsset, detachFilmGraphicLayer, exportFilmAnimatic, generateFilmAnimatic, generateLocationScene, generateMissingWorldAssets, importSourceFiles, mapTake, newAsset, openAsset, openAssetImagePicker, openEpisodeChapter, openFilmCastAdd, openFilmCastLook, openFilmEpisode, openFilmWorldEditor, openFlowWindow, openSeasonEpisode, openSourceChapter, openSourceSeason, primaryTake, removeFilmCastMember, renderAssetDetail, renderAssets, renderFilm, renderFilmStagebar, renderFlowCards, renderSource, renderSourceFiles, reorderScenes, resetFlowSlots, restoreTrash, reviewFilmAnimatic, saveAsset, saveFilmAnimaticTimeline, scheduleFlowLayoutSync, setFilmAnimaticRequire, setFilmAudio, setFilmResolution, snapFlowWindowTo, startAssetSearch, startFlowWindowDrag, startSeasonScan, submitFilmCastAdd, toggleFlowWindowMax, trashScene, trashTake, updateFilmChapterCount } from "./film.js";
 import { analyzeFilmChapter, breakdownFilmBeats, composeFilm, directFilmBeats, generateFilmChain, generateFilmScenes, jumpToBeatShots, markFilmDirty, newFilmProject, newFilmProjectFromChapter, openDirectorKb, openFilmBeatEditor, openFilmCharacter, openFilmDirectorEditor, openFilmShotInspector, openFilmTone, openFilmVoice, openKeyframeModal, openNarrativeModal, openQualityModal, planFilmVoice, pollFilmScenesNow, prepareFilmCast, rebreakAllFilmBeats, rebreakFilmBeat, redirectAllFilmBeats, redirectFilmBeat, redoFilmCastMember, replanFilmFromChapter, replanFilmInPlace, retriageFilmBeat, retryFilmScene, runFilmAutomation, saveFilmStoryboard, scanFilmSources, scriptifyFilmScenes, setFilmScenesSelected, splitFilmEpisode, syncFilmStoryboardFromDom, toggleFilmVideoPreview, triageFilmBeats, updateFilmDirectorStyle, updateFilmGag, updateFilmStyle, viewFilmChapter } from "./voice.js";
 import { bindLora, ensureWorkbench, loadPoses, loraStrength, openFilmCastPicker, openLoraPicker, openPoseGenerate, openScenePosePicker, runWorkbenchAction, unmountLora } from "./workbench.js";
 
@@ -721,6 +721,42 @@ export function bindEvents() {
   $("#film-animatic-confirm")?.addEventListener("click", confirmFilmAnimatic);
   $("#film-animatic-unconfirm")?.addEventListener("click", clearFilmAnimaticConfirm);
   $("#film-animatic-require")?.addEventListener("change", (event) => setFilmAnimaticRequire(event.target.checked));
+  $("#film-animatic-comment-add")?.addEventListener("click", addFilmAnimaticComment);
+  $("#film-animatic-export")?.addEventListener("click", exportFilmAnimatic);
+  $("#film-animatic-timeline")?.addEventListener("change", (event) => {
+    const input = event.target.closest(".film-animatic-duration, .film-animatic-motion, .film-animatic-transition");
+    if (!input) return;
+    const sceneId = input.dataset.sceneId || "";
+    if (!sceneId) return;
+    if (input.classList.contains("film-animatic-duration")) {
+      const raw = String(input.value || "").trim();
+      if (!raw) {
+        saveFilmAnimaticTimeline({ durations: { [sceneId]: null } });
+        return;
+      }
+      const seconds = Number(raw);
+      if (!Number.isFinite(seconds) || seconds < 0.1 || seconds > 600) {
+        toast("镜头时长必须在 0.1–600 秒之间。", "error", 4500);
+        input.value = input.defaultValue;
+        return;
+      }
+      saveFilmAnimaticTimeline({ durations: { [sceneId]: Math.round(seconds * 1000) / 1000 } });
+      return;
+    }
+    if (input.classList.contains("film-animatic-motion")) {
+      saveFilmAnimaticTimeline({ moves: { [sceneId]: input.value || null } });
+      return;
+    }
+    saveFilmAnimaticTimeline({ transitions: { [sceneId]: input.value || null } });
+  });
+  $("#film-animatic-comments")?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-animatic-comment-delete]");
+    if (button) deleteFilmAnimaticComment(button.dataset.animaticCommentDelete || "");
+  });
+  $("#film-animatic-review-actions")?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-animatic-review]");
+    if (button) reviewFilmAnimatic(button.dataset.animaticReview || "");
+  });
 
   // assets
   startAssetSearch();

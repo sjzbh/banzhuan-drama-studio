@@ -29,7 +29,7 @@ darkroom/semantic.py               语义 beat（S1）与停顿归属（S2）：
 darkroom/keyframe_chain.py         关键帧链：共享中间帧、帧距定时与一镜多段（segments 读写/校验/时间）
 darkroom/cost.py                   成本账本与单集成本报告：单价/计费秒数、元每可用秒、每分钟成片、返工率
 darkroom/golden.py                 离线黄金集回归：固定 fixture → 成本/质量门/身份命中/可用窗口/关键帧指标
-darkroom/animatic.py               零成本 Animatic 预演：分镜卡 + ffmpeg/HTML 预览、contentDigest、确认状态与付费前闸门
+darkroom/animatic.py               零成本 Animatic 2.0：分镜卡 + 2.5D ffmpeg/HTML 预览、音轨、时间线手调、批注审看、OTIO/FCPXML/EDL/CSV 导出、contentDigest、确认状态与付费前闸门
 darkroom/jobs.py                  JobStore + JobWorker（registry.sqlite / WAL）
 darkroom/providers.py             统一请求、错误分类、退避、主备路由
 darkroom/routes/manifest.py       自动生成的路由清单（不要手改）
@@ -43,8 +43,9 @@ darkroom/mcp_server.py            stdio MCP Server
 
 - 所有路由都从 `_handle_api` 迁出；新路由只能加到 `darkroom/routes/<domain>.py`。
 - `/animatic-media/<episodeId>/...` 由 `http_api.py` 单独分发（不走 JSON API）：
-  只允许 `preview.html` / `preview.mp4` / `animatic.json` / `cards/*.png`，禁止路径穿越；
-  `preview.html` 下发最小 CSP，允许同源 iframe 内联播放。
+  只允许 `preview.html` / `preview.mp4` / `animatic.json` / `audio.wav` /
+  `timeline.(otio|fcpxml|edl)` / `shotlist.csv` / `cards/*.png`，禁止路径穿越；
+  `preview.html` 下发最小 CSP（含 `media-src 'self'`），允许同源 iframe 内联播放与音轨。
 - `tools/check_api_docs.py` 用 AST 读取路由函数中的 `route` / `method` 约束，
   生成 `darkroom/routes/manifest.py`，并同步 `docs/API.md` 的索引表。
 - CI 的 `python tools/check_api_docs.py` 同时校验：

@@ -151,13 +151,11 @@ class AnimaticGoldenFixtureTests(unittest.TestCase):
         self.assertFalse((out / "preview.mp4").exists())
         self.assertIn(result["preview"]["fallbackReason"], result["warnings"])
 
-    def test_ffmpeg_command_builds_concat_video(self) -> None:
+    def test_ffmpeg_command_builds_2_5d_video(self) -> None:
         captured: dict[str, object] = {}
 
         def fake_run(cmd, **kwargs):
             captured["cmd"] = cmd
-            list_path = Path(cmd[cmd.index("-i") + 1])
-            captured["concat"] = list_path.read_text(encoding="utf-8")
             video_path = Path(cmd[-1])
             video_path.write_bytes(b"fake-mp4")
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -178,21 +176,28 @@ class AnimaticGoldenFixtureTests(unittest.TestCase):
 
         cmd = captured["cmd"]
         self.assertEqual(cmd[0], "/fake/ffmpeg")
-        self.assertIn("-f", cmd)
-        self.assertEqual(cmd[cmd.index("-f") + 1], "concat")
-        self.assertEqual(cmd[cmd.index("-safe") + 1], "0")
-        vf = cmd[cmd.index("-vf") + 1]
-        self.assertIn("fps=24", vf)
-        self.assertIn("format=yuv420p", vf)
-        self.assertEqual(cmd[cmd.index("-c:v") + 1], "libx264")
-        self.assertTrue(str(cmd[-1]).endswith("preview.mp4"))
+        self.assertNotIn("concat", [str(part) for part in cmd if part == "concat"])
+        self.assertNotIn("-f", cmd)
+        self.assertNotIn("-vf", cmd)
+        self.assertEqual(cmd.count("-loop"), 2)
+        inputs = [cmd[index + 1] for index, part in enumerate(cmd) if part == "-i"]
+        self.assertEqual(len(inputs), 2)
+        self.assertTrue(str(inputs[0]).endswith("01-s1.png"))
+        self.assertTrue(str(inputs[1]).endswith("02-s2.png"))
 
-        concat = str(captured["concat"])
-        self.assertIn("01-s1.png'", concat)
-        self.assertIn("02-s2.png'", concat)
-        self.assertIn("duration 1.500", concat)
-        self.assertIn("duration 2.000", concat)
-        self.assertEqual(concat.count("02-s2.png'"), 2)
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        self.assertIn("[0:v]scale=2560:1440,zoompan=", graph)
+        self.assertIn("z='1+0.08*on/36'", graph)
+        self.assertIn("s=1280x720:fps=24", graph)
+        self.assertIn("[1:v]scale=2560:1440,zoompan=", graph)
+        self.assertIn("setsar=1,format=yuv420p", graph)
+        self.assertIn("[v0][v1]concat=n=2:v=1:a=0[vout]", graph)
+        self.assertEqual(cmd[cmd.index("-map") + 1], "[vout]")
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "libx264")
+        self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
+        self.assertEqual(cmd[cmd.index("-t") + 1], "1.500")
+        self.assertEqual(cmd[-1], str(out / "preview.mp4"))
+        self.assertNotIn("-c:a", cmd)
 
     def test_ffmpeg_failure_falls_back_and_cleans_stale_video(self) -> None:
         out_dir = Path(self.tmp.name) / "out-fail"

@@ -3306,12 +3306,18 @@ export function renderFilmAnimatic(episode) {
     } else {
       parts.push(`预演待确认（${cardCount} 镜 · ${secondsLabel}，${mode}）${current.required ? " · 本集强制付费前确认" : ""}`);
     }
+    const audio = current.audio || {};
+    parts.push(audio.mode === "voice"
+      ? `音轨 ${Number(audio.lines || 0)} 句`
+      : "静音预演");
     parts.push(`产出路径：${outputDir || "—"}`);
     if (current.preview?.fallbackReason) parts.push(`回退原因：${current.preview.fallbackReason}`);
     if (warnings.length) parts.push(`⚠ ${warnings.join("；")}`);
     text = parts.join("｜");
   }
   if (summary.textContent !== text) summary.textContent = text;
+  renderFilmAnimaticTimeline(current);
+  renderFilmAnimaticReview(current);
 
   if (generateBtn) {
     generateBtn.disabled = busy || !episode || !scenes.length;
@@ -3352,6 +3358,225 @@ export function renderFilmAnimatic(episode) {
       + `<p class="film-animatic-meta">${cardCount} 镜 · ${secondsLabel} · 离线 HTML 幻灯片 · 空格播放/暂停，←/→ 切镜</p>`;
   } else {
     preview.innerHTML = `<p class="flow-card-note">没有可用的预览文件，请重新生成预演。</p>`;
+  }
+}
+
+const ANIMATIC_MOTION_OPTIONS = [
+  ["none", "固定"],
+  ["push_in", "推近"],
+  ["pull_out", "拉远"],
+  ["pan_left", "左摇"],
+  ["pan_right", "右摇"],
+  ["tilt_up", "上摇"],
+  ["tilt_down", "下摇"],
+];
+
+const ANIMATIC_TRANSITION_OPTIONS = [
+  ["cut", "硬切"],
+  ["fade", "淡入"],
+  ["dissolve", "叠化"],
+];
+
+export function renderFilmAnimaticTimeline(current) {
+  const host = $("#film-animatic-timeline");
+  if (!host) return;
+  const rows = Array.isArray(current?.timeline) ? current.timeline : [];
+  const signature = JSON.stringify(rows.map((row) => [
+    row.id, row.duration, row.durationOverride, row.motionOverride, row.transitionOverride,
+  ]));
+  if (host.dataset.signature === signature) return;
+  host.dataset.signature = signature;
+  if (!rows.length) {
+    host.innerHTML = `<p class="flow-card-note">拆出分镜后可以在这里按镜头调整预演时长、运镜和转场。</p>`;
+    return;
+  }
+  host.innerHTML = rows.map((row) => {
+    const motionValue = row.motionOverride ?? "";
+    const transitionValue = row.transitionOverride ?? "";
+    const motionOptions = [`<option value="">跟随（${escapeHtml(row.motionLabel || "固定")}）</option>`]
+      .concat(ANIMATIC_MOTION_OPTIONS.map(([value, label]) =>
+        `<option value="${value}" ${motionValue === value ? "selected" : ""}>${label}</option>`));
+    const transitionOptions = [`<option value="">跟随（${escapeHtml(row.transitionLabel || "硬切")}）</option>`]
+      .concat(ANIMATIC_TRANSITION_OPTIONS.map(([value, label]) =>
+        `<option value="${value}" ${transitionValue === value ? "selected" : ""}>${label}</option>`));
+    return `<div class="film-animatic-row" data-animatic-row="${escapeAttr(row.id)}">`
+      + `<span class="film-animatic-order">${String(row.order).padStart(2, "0")}</span>`
+      + `<span class="film-animatic-title">${escapeHtml(row.title || row.id)}</span>`
+      + `<label>时长 <input class="film-animatic-duration" type="number" min="0.1" max="600" step="0.1" value="${Number(row.duration || 0).toFixed(2)}" data-scene-id="${escapeAttr(row.id)}" title="原计划 ${Number(row.plannedSeconds || 0).toFixed(2)}s；清空恢复"></label>`
+      + `<label>运镜 <select class="film-animatic-motion" data-scene-id="${escapeAttr(row.id)}">${motionOptions.join("")}</select></label>`
+      + `<label>转场 <select class="film-animatic-transition" data-scene-id="${escapeAttr(row.id)}">${transitionOptions.join("")}</select></label>`
+      + `<span class="film-animatic-row-meta">${escapeHtml(row.shotSize || "")}${row.camera ? ` · ${escapeHtml(row.camera)}` : ""}</span>`
+      + `</div>`;
+  }).join("");
+}
+
+export function renderFilmAnimaticReview(current) {
+  const host = $("#film-animatic-comments");
+  if (!host) return;
+  const rows = Array.isArray(current?.timeline) ? current.timeline : [];
+  const comments = Array.isArray(current?.comments) ? current.comments : [];
+  const review = current?.review || null;
+  const reviewEl = $("#film-animatic-review-state");
+  if (reviewEl) {
+    if (!review) reviewEl.textContent = "还没有审看结论。";
+    else {
+      const label = review.decision === "approved" ? "审看通过" : "要求修改";
+      const fresh = review.current ? "有效" : "已过期";
+      reviewEl.textContent = `${label}（${fresh}${review.reviewer ? ` · ${review.reviewer}` : ""}${review.note ? ` · ${review.note}` : ""}）`;
+    }
+  }
+  const select = $("#film-animatic-comment-scene");
+  if (select) {
+    const previous = select.value;
+    select.innerHTML = `<option value="">整集</option>` + rows.map((row) =>
+      `<option value="${escapeAttr(row.id)}">${String(row.order).padStart(2, "0")} ${escapeHtml(row.title || row.id)}</option>`).join("");
+    if (rows.some((row) => row.id === previous)) select.value = previous;
+  }
+  const signature = JSON.stringify([
+    comments,
+    review,
+    current?.urls || {},
+    rows.map((row) => [row.id, row.order, row.title]),
+  ]);
+  if (host.dataset.signature === signature) return;
+  host.dataset.signature = signature;
+  if (!comments.length) {
+    host.innerHTML = `<p class="flow-card-note">还没有批注。生成预演后可以按镜头/时间点记录修改意见。</p>`;
+  } else {
+    host.innerHTML = comments.map((comment) => {
+      const scene = rows.find((row) => row.id === comment.sceneId);
+      const where = scene ? `${String(scene.order).padStart(2, "0")} ${scene.title || scene.id}` : (comment.sceneId || "整集");
+      return `<div class="film-animatic-comment">`
+        + `<span class="film-animatic-comment-meta">${escapeHtml(where)} · ${Number(comment.time || 0).toFixed(2)}s${comment.author ? ` · ${escapeHtml(comment.author)}` : ""}</span>`
+        + `<span class="film-animatic-comment-text">${escapeHtml(comment.text)}</span>`
+        + `<button type="button" class="text-link" data-animatic-comment-delete="${escapeAttr(comment.id)}">删除</button>`
+        + `</div>`;
+    }).join("");
+  }
+  const links = $("#film-animatic-export-links");
+  if (links) {
+    const urls = current?.urls || {};
+    const entries = [
+      ["MP4", urls.video], ["HTML", urls.html], ["音轨", urls.audio],
+      ["OTIO", urls.otio], ["FCPXML", urls.fcpxml], ["EDL", urls.edl], ["镜头表 CSV", urls.shotlist],
+    ].filter(([, url]) => url);
+    links.innerHTML = entries.length
+      ? entries.map(([label, url]) =>
+        `<a class="button button-ghost" href="${escapeAttr(url)}" target="_blank" rel="noopener">${label} ↗</a>`).join("")
+      : `<span class="flow-card-note">生成预演后会导出 MP4 / HTML / 音轨 / OTIO / FCPXML / EDL / 镜头表 CSV。</span>`;
+  }
+}
+
+function applyFilmAnimaticData(data, episodeId) {
+  if (String(state.film.episode?.id || "") !== String(episodeId)) return;
+  if (data?.animatic) state.film.animatic = data.animatic;
+  else if (data?.status) state.film.animatic = data;
+  renderFilmAnimatic(state.film.episode);
+  renderFlowCards(state.film.episode);
+}
+
+export async function saveFilmAnimaticTimeline(patch) {
+  if (!state.film.episode) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+  }
+  const episodeId = state.film.episode.id;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic/timeline`, {
+      method: "PUT",
+      body: patch,
+    });
+    applyFilmAnimaticData(data, episodeId);
+    toast("预演时间线已保存；请重新生成预演，旧确认会自动失效。", "info", 4500);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+    const host = $("#film-animatic-timeline");
+    if (host) host.dataset.signature = "";
+    await refreshFilmAnimatic(episodeId);
+  }
+}
+
+export async function addFilmAnimaticComment() {
+  if (!state.film.episode) return;
+  const textEl = $("#film-animatic-comment-text");
+  const timeEl = $("#film-animatic-comment-time");
+  const sceneEl = $("#film-animatic-comment-scene");
+  const text = String(textEl?.value || "").trim();
+  if (!text) {
+    toast("先写一句批注/修改意见。", "info", 3500);
+    textEl?.focus();
+    return;
+  }
+  const episodeId = state.film.episode.id;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic/comments`, {
+      method: "POST",
+      body: {
+        sceneId: sceneEl?.value || "",
+        time: Number(timeEl?.value || 0),
+        text,
+        author: "导演",
+      },
+    });
+    if (textEl) textEl.value = "";
+    if (timeEl) timeEl.value = "";
+    applyFilmAnimaticData(data, episodeId);
+    toast("批注已保存。", "success", 3500);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export async function deleteFilmAnimaticComment(commentId) {
+  if (!state.film.episode || !commentId) return;
+  const episodeId = state.film.episode.id;
+  try {
+    const data = await api(
+      `/api/episodes/${encodeURIComponent(episodeId)}/animatic/comments/${encodeURIComponent(commentId)}`,
+      { method: "DELETE", body: {} },
+    );
+    applyFilmAnimaticData(data, episodeId);
+    toast("批注已删除。", "info", 3000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export async function reviewFilmAnimatic(decision) {
+  if (!state.film.episode) return;
+  const noteEl = $("#film-animatic-review-note");
+  const episodeId = state.film.episode.id;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic/review`, {
+      method: "POST",
+      body: { decision, note: String(noteEl?.value || "").trim(), reviewer: "导演" },
+    });
+    if (noteEl) noteEl.value = "";
+    applyFilmAnimaticData(data, episodeId);
+    toast(decision === "approved" ? "已记录审看通过。" : "已记录修改意见。", "success", 4000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  }
+}
+
+export async function exportFilmAnimatic() {
+  if (!state.film.episode) return;
+  const current = state.film.animatic;
+  if (!current || !["ready", "confirmed"].includes(current.status)) {
+    toast(current?.status === "stale" ? "预演已过期，请重新生成后再导出。" : "请先生成预演再导出。", "info", 4500);
+    return;
+  }
+  const episodeId = state.film.episode.id;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/animatic/export`, {
+      method: "POST",
+      body: {},
+    });
+    applyFilmAnimaticData(data, episodeId);
+    toast("已重新导出 OTIO / FCPXML / EDL / 镜头表 CSV。", "success", 4000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
   }
 }
 

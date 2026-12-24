@@ -112,6 +112,57 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
             self._json({"animatic": self.app.episodes.clear_animatic_confirm(route[1])})
             return True
 
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "animatic" and route[3] == "timeline":
+        if method in {"PUT", "POST"}:
+            data = self._read_json()
+            current = self.app.episodes.update_animatic_timeline(
+                route[1],
+                durations=data.get("durations") if isinstance(data.get("durations"), dict) else None,
+                moves=data.get("moves") if isinstance(data.get("moves"), dict) else None,
+                transitions=data.get("transitions") if isinstance(data.get("transitions"), dict) else None,
+            )
+            self._json({"animatic": current})
+            return True
+
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "animatic" and route[3] == "comments":
+        if method == "POST":
+            data = self._read_json()
+            result = self.app.episodes.add_animatic_comment(
+                route[1],
+                scene_id=str(data.get("sceneId") or ""),
+                time=data.get("time", 0),
+                text=str(data.get("text") or ""),
+                author=str(data.get("author") or ""),
+            )
+            self._json(result, status=201)
+            return True
+
+    if len(route) == 5 and route[0] == "episodes" and route[2] == "animatic" and route[3] == "comments":
+        if method == "DELETE":
+            self._read_json()
+            current = self.app.episodes.delete_animatic_comment(route[1], route[4])
+            self._json({"animatic": current})
+            return True
+
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "animatic" and route[3] == "review":
+        if method == "POST":
+            data = self._read_json()
+            current = self.app.episodes.review_animatic(
+                route[1],
+                str(data.get("decision") or ""),
+                note=str(data.get("note") or ""),
+                reviewer=str(data.get("reviewer") or ""),
+            )
+            self._json({"animatic": current})
+            return True
+
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "animatic" and route[3] == "export":
+        if method == "POST":
+            self._read_json()
+            result = self.app.episodes.export_animatic(route[1])
+            self._json(result)
+            return True
+
     if route == ["narrative-kb"] and method == "GET":
         self._json(
             {

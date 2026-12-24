@@ -950,6 +950,28 @@
                   <div class="flow-card-note film-animatic-summary" id="flow-animatic-summary">还没有读取预演状态。</div>
                   <label class="film-checkbox-line film-animatic-gate"><input type="checkbox" id="film-animatic-require"> <span>付费生成前要求先确认本集预演（未确认时拦住关键帧 / 视频生成；默认跟随全局设置）</span></label>
                   <div class="film-animatic-preview" id="film-animatic-preview"><p class="flow-card-note">生成后在这里预览整集节奏；产出路径会显示在上方摘要里。</p></div>
+                  <div class="film-animatic-section">
+                    <div class="film-animatic-section-head">时间线（手调时长 / 2.5D 运镜 / 转场；保存后需重新生成预演）</div>
+                    <div class="film-animatic-timeline" id="film-animatic-timeline"><p class="flow-card-note">拆出分镜后可以在这里按镜头调整预演时长、运镜和转场。</p></div>
+                  </div>
+                  <div class="film-animatic-section">
+                    <div class="film-animatic-section-head">逐帧批注与审看</div>
+                    <div class="film-animatic-comments" id="film-animatic-comments"><p class="flow-card-note">还没有批注。生成预演后可以按镜头/时间点记录修改意见。</p></div>
+                    <div class="film-animatic-comment-form">
+                      <select id="film-animatic-comment-scene" aria-label="批注镜头"></select>
+                      <input id="film-animatic-comment-time" type="number" min="0" step="0.1" placeholder="时间点（秒）">
+                      <input id="film-animatic-comment-text" type="text" maxlength="1000" placeholder="修改意见 / 批注">
+                      <button type="button" class="button button-ghost" id="film-animatic-comment-add">添加批注</button>
+                    </div>
+                    <div class="film-animatic-review-actions" id="film-animatic-review-actions">
+                      <input id="film-animatic-review-note" type="text" maxlength="1000" placeholder="审看说明（可选）">
+                      <button type="button" class="button button-outline" data-animatic-review="changes_requested">要求修改</button>
+                      <button type="button" class="button button-accent" data-animatic-review="approved">审看通过</button>
+                      <button type="button" class="button button-ghost" id="film-animatic-export">重新导出时间线</button>
+                      <span class="flow-card-note" id="film-animatic-review-state"></span>
+                    </div>
+                    <div class="film-animatic-export-links" id="film-animatic-export-links"></div>
+                  </div>
                 </div>
               </article>
 
@@ -1048,7 +1070,7 @@
   <div id="modal-root"></div>
   <div class="toast-stack" id="toast-root" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/assets/app.js?v=20261224-animatic1"></script>
+  <script type="module" src="/assets/app.js?v=20261224-animatic2"></script>
 </body>
 </html>
 

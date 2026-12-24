@@ -16,8 +16,11 @@
 from __future__ import annotations
 
 import argparse
+import array
+import csv
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -25,9 +28,12 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
+import wave
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 from . import keyframe_chain, timing
 from .config import Config
@@ -45,10 +51,42 @@ except Exception:  # pragma: no cover
 CARD_WIDTH = 1280
 CARD_HEIGHT = 720
 CARD_FPS = 24
+MANIFEST_SCHEMA_VERSION = 2
+AUDIO_RATE = 24000
 
 # 预演确认用 digest：只覆盖节奏/景别/台词等“人审过的内容”，
 # 不含预览图片与卡片文件名——否则先确认预演、后补关键帧会让确认无故失效。
 DIGEST_EXCLUDED_KEYS = {"card", "previewSource", "previewImageId"}
+
+# Animatic 2.0：2.5D 运镜 / 转场 / 时间线手调与导出
+MOTIONS = ("none", "push_in", "pull_out", "pan_left", "pan_right", "tilt_up", "tilt_down")
+MOTION_LABELS = {
+    "none": "固定",
+    "push_in": "推近",
+    "pull_out": "拉远",
+    "pan_left": "左摇",
+    "pan_right": "右摇",
+    "tilt_up": "上摇",
+    "tilt_down": "下摇",
+}
+TRANSITION_EFFECTS = ("cut", "fade", "dissolve")
+TRANSITION_LABELS = {"cut": "硬切", "fade": "淡入", "dissolve": "叠化"}
+EDIT_KEYS = ("durations", "moves", "transitions")
+
+# 导出文件清单（manifest.exports / 静态媒体路由共用）
+EXPORT_FILES = {
+    "otio": "timeline.otio",
+    "fcpxml": "timeline.fcpxml",
+    "edl": "timeline.edl",
+    "shotlist": "shotlist.csv",
+}
+EXPORT_MEDIA_TYPES = {
+    ".otio": "application/json; charset=utf-8",
+    ".fcpxml": "application/xml; charset=utf-8",
+    ".edl": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".wav": "audio/wav",
+}
 
 # 和成片/交付的暗色界面一致的预演配色
 BG = (18, 22, 28)
@@ -167,6 +205,115 @@ def staging_label(staging: Any) -> str:
     if between:
         parts.append(f"隔 {between}")
     return " · ".join(parts)
+
+
+def motion_from_camera(camera: Any) -> str:
+    """从镜头语言文本推断一个保守的 2.5D 运镜；只做本地关键词匹配。"""
+    text = str(camera or "").strip().lower()
+    if not text:
+        return "none"
+    rules = (
+        ("push_in", ("推近", "推进", "推镜", "缓慢推", "zoom in", "push in", "dolly in")),
+        ("pull_out", ("拉远", "拉开", "后拉", "拉镜", "zoom out", "pull out", "dolly out")),
+        ("pan_left", ("左摇", "向左", "左移", "pan left")),
+        ("pan_right", ("右摇", "向右", "右移", "pan right")),
+        ("tilt_up", ("上摇", "升起", "上升", "仰摇", "tilt up", "crane up")),
+        ("tilt_down", ("下摇", "下降", "俯摇", "tilt down", "crane down")),
+    )
+    for motion, words in rules:
+        if any(word in text for word in words):
+            return motion
+    return "none"
+
+
+def transition_effect_from_text(text: Any) -> str:
+    value = str(text or "").strip().lower()
+    if not value:
+        return "cut"
+    if any(word in value for word in ("叠化", "dissolve", "溶入", "溶接")):
+        return "dissolve"
+    if any(word in value for word in ("淡入", "淡出", "渐隐", "fade", "黑场")):
+        return "fade"
+    return "cut"
+
+
+def normalize_edits(raw: Any) -> dict[str, dict[str, Any]]:
+    """宽松读取 episode.animaticEdits；非法/过期镜头条目直接忽略。"""
+    result: dict[str, dict[str, Any]] = {key: {} for key in EDIT_KEYS}
+    if not isinstance(raw, dict):
+        return result
+    durations = raw.get("durations")
+    if isinstance(durations, dict):
+        for scene_id, value in durations.items():
+            sid = str(scene_id or "").strip()
+            if not sid:
+                continue
+            try:
+                seconds = float(value)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(seconds) and 0.1 <= seconds <= 600:
+                result["durations"][sid] = round(seconds, 3)
+    moves = raw.get("moves")
+    if isinstance(moves, dict):
+        for scene_id, value in moves.items():
+            sid = str(scene_id or "").strip()
+            motion = str(value or "").strip().lower()
+            if sid and motion in MOTIONS:
+                result["moves"][sid] = motion
+    transitions = raw.get("transitions")
+    if isinstance(transitions, dict):
+        for scene_id, value in transitions.items():
+            sid = str(scene_id or "").strip()
+            effect = str(value or "").strip().lower()
+            if sid and effect in TRANSITION_EFFECTS:
+                result["transitions"][sid] = effect
+    return result
+
+
+def merge_edits(raw: Any, changes: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """校验并合并时间线编辑；仅更新 changes 里出现的键，空值删除覆盖。"""
+    if not isinstance(changes, dict):
+        raise ValueError("时间线编辑必须是对象")
+    result = normalize_edits(raw)
+    for key in EDIT_KEYS:
+        if key not in changes:
+            continue
+        table = changes.get(key)
+        if table is None:
+            result[key] = {}
+            continue
+        if not isinstance(table, dict):
+            raise ValueError(f"{key} 必须是 {{sceneId: value}} 对象")
+        for scene_id, value in table.items():
+            sid = str(scene_id or "").strip()
+            if not sid:
+                raise ValueError("镜头 ID 不能为空")
+            is_clear = value is None or (
+                isinstance(value, str) and value.strip().lower() in {"", "auto", "reset"}
+            )
+            if is_clear:
+                result[key].pop(sid, None)
+                continue
+            if key == "durations":
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    raise ValueError(f"镜头 {sid} 的时长必须是数字")
+                if not math.isfinite(seconds) or seconds < 0.1 or seconds > 600:
+                    raise ValueError(f"镜头 {sid} 的时长必须在 0.1–600 秒之间")
+                result[key][sid] = round(seconds, 3)
+            elif key == "moves":
+                motion = str(value or "").strip().lower()
+                if motion not in MOTIONS:
+                    raise ValueError(f"镜头 {sid} 的运镜必须是：{', '.join(MOTIONS)}")
+                result[key][sid] = motion
+            else:
+                effect = str(value or "").strip().lower()
+                if effect not in TRANSITION_EFFECTS:
+                    raise ValueError(f"镜头 {sid} 的转场必须是：{', '.join(TRANSITION_EFFECTS)}")
+                result[key][sid] = effect
+    return result
 
 
 def _number(value: Any, default: float) -> float:
@@ -339,6 +486,126 @@ def _normalize_manifest_preview(preview: Any) -> dict[str, Any]:
     }
 
 
+def _finite_seconds(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(number) or number < 0:
+        return default
+    return number
+
+
+def _normalize_manifest_audio(audio: Any) -> dict[str, Any]:
+    raw = audio if isinstance(audio, dict) else {}
+    cues = []
+    for item in raw.get("cues") or []:
+        if not isinstance(item, dict):
+            continue
+        cues.append(
+            {
+                "sceneId": str(item.get("sceneId") or ""),
+                "start": round(_finite_seconds(item.get("start")), 3),
+                "end": round(_finite_seconds(item.get("end")), 3),
+                "speaker": str(item.get("speaker") or ""),
+                "text": str(item.get("text") or "")[:200],
+                "source": str(item.get("source") or ""),
+            }
+        )
+    try:
+        lines = max(0, int(raw.get("lines") if raw.get("lines") is not None else len(cues)))
+    except (TypeError, ValueError):
+        lines = len(cues)
+    return {
+        "mode": "voice" if str(raw.get("mode") or "") == "voice" else "silent",
+        "track": str(raw.get("track") or ""),
+        "duration": round(_finite_seconds(raw.get("duration")), 3),
+        "lines": lines,
+        "cues": cues,
+        "reason": str(raw.get("reason") or ""),
+    }
+
+
+def _normalize_comments(raw: Any) -> list[dict[str, Any]]:
+    comments: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return comments
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            time_value = float(item.get("time") or 0)
+        except (TypeError, ValueError):
+            time_value = 0.0
+        comments.append(
+            {
+                "id": str(item.get("id") or f"c-{index + 1}"),
+                "sceneId": str(item.get("sceneId") or ""),
+                "time": round(max(0.0, time_value), 3),
+                "text": text[:1000],
+                "author": str(item.get("author") or "")[:60],
+                "createdAt": str(item.get("createdAt") or ""),
+                "resolved": bool(item.get("resolved", False)),
+            }
+        )
+    return comments
+
+
+def _normalize_review(raw: Any, *, manifest_digest: str, status: str) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    decision = str(raw.get("decision") or "")
+    if decision not in {"approved", "changes_requested"}:
+        return None
+    digest = str(raw.get("digest") or "")
+    return {
+        "decision": decision,
+        "note": str(raw.get("note") or "")[:1000],
+        "reviewer": str(raw.get("reviewer") or "")[:60],
+        "digest": digest,
+        "createdAt": str(raw.get("createdAt") or ""),
+        "current": bool(
+            digest and manifest_digest and digest == manifest_digest and status in {"ready", "confirmed"}
+        ),
+    }
+
+
+def _timeline_rows(public_cards: list[dict[str, Any]], edits: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for card in public_cards:
+        scene_id = str(card.get("id") or "")
+        rows.append(
+            {
+                "id": scene_id,
+                "order": int(card.get("order") or len(rows) + 1),
+                "title": str(card.get("title") or ""),
+                "start": round(float(card.get("start") or 0), 3),
+                "end": round(float(card.get("end") or 0), 3),
+                "duration": round(float(card.get("duration") or 0), 3),
+                "plannedSeconds": round(float(card.get("plannedSeconds") or 0), 3),
+                "timingLabel": str(card.get("timingLabel") or ""),
+                "shotSize": str(card.get("shotSize") or ""),
+                "camera": str(card.get("camera") or ""),
+                "motion": str(card.get("motion") or "none"),
+                "motionLabel": str(card.get("motionLabel") or MOTION_LABELS.get(str(card.get("motion") or "none"), "")),
+                "motionSource": str(card.get("motionSource") or "default"),
+                "transitionEffect": str(card.get("transitionEffect") or "cut"),
+                "transitionLabel": str(card.get("transitionLabel") or TRANSITION_LABELS.get("cut", "硬切")),
+                "transitionSource": str(card.get("transitionSource") or "default"),
+                "cast": list(card.get("cast") or []),
+                "location": str(card.get("location") or ""),
+                "dialogue": list(card.get("dialogue") or []),
+                "durationOverride": edits["durations"].get(scene_id),
+                "motionOverride": edits["moves"].get(scene_id),
+                "transitionOverride": edits["transitions"].get(scene_id),
+            }
+        )
+    return rows
+
+
 def state(
     config: Config,
     episode: dict[str, Any],
@@ -380,6 +647,7 @@ def state(
         sum(float(card.get("duration") or 0) for card in public_planned),
         3,
     )
+    edits = normalize_edits(episode.get("animaticEdits"))
 
     saved = episode.get("animatic") if isinstance(episode.get("animatic"), dict) else {}
     confirmed_digest = str(saved.get("digest") or "")
@@ -390,6 +658,8 @@ def state(
     card_count = planned_count
     total_seconds = planned_total
     preview: dict[str, Any] | None = None
+    audio: dict[str, Any] | None = None
+    exports: dict[str, str] = {}
     warnings: list[str] = []
     urls: dict[str, str] = {}
     if manifest is not None:
@@ -401,6 +671,13 @@ def state(
         except (TypeError, ValueError):
             total_seconds = 0.0
         preview = _normalize_manifest_preview(manifest.get("preview"))
+        audio = _normalize_manifest_audio(manifest.get("audio"))
+        raw_exports = manifest.get("exports") if isinstance(manifest.get("exports"), dict) else {}
+        exports = {
+            str(key): str(value)
+            for key, value in raw_exports.items()
+            if str(key) in EXPORT_FILES and str(value)
+        }
         warnings = [str(item) for item in (manifest.get("warnings") or []) if str(item).strip()]
         manifest_episode = str(manifest.get("episodeId") or "")
         if (manifest_episode and manifest_episode != episode_id) or manifest_digest != current_digest:
@@ -414,7 +691,17 @@ def state(
             urls["html"] = f"/animatic-media/{slug}/{preview['html'].lstrip('/')}"
         if preview.get("video"):
             urls["video"] = f"/animatic-media/{slug}/{preview['video'].lstrip('/')}"
+        if audio.get("track"):
+            urls["audio"] = f"/animatic-media/{slug}/{audio['track'].lstrip('/')}"
+        for key, filename in exports.items():
+            urls[key] = f"/animatic-media/{slug}/{filename.lstrip('/')}"
 
+    comments = _normalize_comments(episode.get("animaticComments"))
+    review = _normalize_review(
+        episode.get("animaticReview"),
+        manifest_digest=manifest_digest,
+        status=status,
+    )
     confirmed = status == "confirmed"
     required = _episode_requires_confirm(config, episode, settings)
     return {
@@ -434,8 +721,106 @@ def state(
         "outputDir": str(out_path),
         "manifestPath": str(manifest_path),
         "preview": preview,
+        "audio": audio,
+        "exports": exports,
+        "edits": edits,
+        "timeline": _timeline_rows(public_planned, edits),
+        "comments": comments,
+        "review": review,
         "urls": urls,
         "warnings": warnings,
+    }
+
+
+def comment_record(
+    episode: dict[str, Any],
+    *,
+    scene_id: str = "",
+    time: float = 0.0,
+    text: str,
+    author: str = "",
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """构造并追加一条预演评论/逐帧批注（写入 episode.animaticComments）。"""
+    body = str(text or "").strip()
+    if not body:
+        raise ValueError("评论内容不能为空")
+    if len(body) > 1000:
+        raise ValueError("评论内容不能超过 1000 字")
+    try:
+        at = float(time or 0)
+    except (TypeError, ValueError):
+        raise ValueError("评论时间必须是数字（秒）")
+    if not math.isfinite(at) or at < 0:
+        raise ValueError("评论时间不能为负")
+    sid = str(scene_id or "").strip()
+    selected_ids = {
+        str(scene.get("id") or "")
+        for scene in selected_scenes(episode)
+        if isinstance(scene, dict)
+    }
+    if sid and selected_ids and sid not in selected_ids:
+        raise ValueError(f"镜头 {sid} 不在当前选中分镜里")
+    record = {
+        "id": f"c-{uuid.uuid4().hex[:10]}",
+        "sceneId": sid,
+        "time": round(at, 3),
+        "text": body[:1000],
+        "author": str(author or "").strip()[:60],
+        "createdAt": created_at or now_iso(),
+        "resolved": False,
+    }
+    existing = _normalize_comments(episode.get("animaticComments"))
+    existing.append(record)
+    episode["animaticComments"] = existing
+    return record
+
+
+def delete_comment(episode: dict[str, Any], comment_id: str) -> bool:
+    target = str(comment_id or "").strip()
+    existing = _normalize_comments(episode.get("animaticComments"))
+    kept = [item for item in existing if item.get("id") != target]
+    if len(kept) == len(existing):
+        raise ValueError(f"评论 {target or '（空）'} 不存在")
+    if kept:
+        episode["animaticComments"] = kept
+    else:
+        episode.pop("animaticComments", None)
+    return True
+
+
+def review_record(
+    current: dict[str, Any],
+    decision: str,
+    *,
+    note: str = "",
+    reviewer: str = "",
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    """构造审看结论（通过 / 要求修改）；绑定当前 manifest digest。"""
+    status = str(current.get("status") or "none")
+    if status == "none":
+        raise ValueError("还没有 Animatic 预演，请先生成预演")
+    if status == "stale":
+        raise ValueError("预演已过期，请重新生成后再审看")
+    if int(current.get("cardCount") or 0) <= 0:
+        raise ValueError("预演没有可审看的分镜")
+    choice = str(decision or "").strip().lower()
+    if choice in {"approve", "approved", "pass", "ok"}:
+        choice = "approved"
+    elif choice in {"changes", "changes_requested", "reject", "rejected", "revise"}:
+        choice = "changes_requested"
+    else:
+        raise ValueError("审看结论必须是 approved 或 changes_requested")
+    digest = str(current.get("digest") or "")
+    if not digest:
+        raise ValueError("预演缺少内容摘要，请重新生成预演")
+    return {
+        "decision": choice,
+        "note": str(note or "").strip()[:1000],
+        "reviewer": str(reviewer or "").strip()[:60],
+        "digest": digest,
+        "createdAt": created_at or now_iso(),
     }
 
 
@@ -514,6 +899,7 @@ def plan_cards(
     """只算元数据，不落盘；返回 (cards, warnings, card_filenames)。"""
     scenes = selected_scenes(episode)
     playable = _playable_seconds(episode, config)
+    edits = normalize_edits(episode.get("animaticEdits") if isinstance(episode, dict) else None)
     cards: list[dict[str, Any]] = []
     warnings: list[str] = []
     filenames: list[str] = []
@@ -533,11 +919,23 @@ def plan_cards(
         filenames.append(filename)
 
         duration = playable.get(scene_id) or _scene_seconds_fallback(scene)
+        duration_override = edits["durations"].get(scene_id)
+        if duration_override is not None:
+            duration = duration_override
         duration = round(max(0.05, duration), 3)
         start = round(cursor, 3)
         end = round(cursor + duration, 3)
         cursor = end
         planned, window, timing_label, segments = _timing_meta(scene, duration)
+        if duration_override is not None:
+            timing_label = f"{duration:.2f}s · 预演手调（原 {playable.get(scene_id) or _scene_seconds_fallback(scene):.2f}s）"
+        auto_motion = motion_from_camera(scene.get("camera"))
+        motion_override = edits["moves"].get(scene_id)
+        motion = motion_override if motion_override is not None else auto_motion
+        motion_source = "override" if motion_override is not None else ("camera" if auto_motion != "none" else "default")
+        effect_override = edits["transitions"].get(scene_id)
+        effect = effect_override if effect_override is not None else transition_effect_from_text(scene.get("transition"))
+        effect_source = "override" if effect_override is not None else ("text" if effect != "cut" else "default")
         preview_path, preview_source, preview_image_id = _preview_image(config, library, scene)
         dialogue = normalize_dialogue(scene)
         cast = scene_cast(scene)
@@ -571,6 +969,13 @@ def plan_cards(
             "previewSource": preview_source,
             "previewImageId": preview_image_id,
             "segments": segments,
+            "motion": motion,
+            "motionLabel": MOTION_LABELS.get(motion, motion),
+            "motionSource": motion_source,
+            "transitionEffect": effect,
+            "transitionLabel": TRANSITION_LABELS.get(effect, effect),
+            "transitionSource": effect_source,
+            "durationSource": "override" if duration_override is not None else "timeline",
             "card": f"cards/{filename}",
         }
         if not str(scene.get("prompt") or "").strip() and not card["action"] and not card["visualDetail"]:
@@ -949,6 +1354,504 @@ def render_card(
 # HTML 幻灯片回退
 # ---------------------------------------------------------------------------
 
+def _relative_source(path: Path, config: Config) -> str:
+    try:
+        return str(path.resolve().relative_to(Path(config.vault_dir).resolve())).replace("\\", "/")
+    except (ValueError, OSError):
+        return path.name
+
+
+def plan_audio(
+    config: Config,
+    episode: dict[str, Any],
+    cards: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    """按镜头时间线规划台词音轨（只读本地已有配音，不调用 TTS）。
+
+    优先使用 voicePlan 已就绪的台词；没有时退回 scene.dialogue[].audioFile。
+    返回 (public_meta, private_cues, warnings)。
+    """
+    warnings: list[str] = []
+    total = round(max((float(card.get("end") or 0) for card in cards), default=0.0), 3)
+    if not cards:
+        return {
+            "mode": "silent", "track": "", "duration": 0.0, "lines": 0, "cues": [],
+            "reason": "没有可预演的分镜",
+        }, [], warnings
+
+    try:
+        from . import voice as voice_layer
+    except Exception:  # pragma: no cover
+        voice_layer = None  # type: ignore
+
+    scenes_by_id: dict[str, dict[str, Any]] = {}
+    for scene in selected_scenes(episode):
+        scenes_by_id[str(scene.get("id") or "")] = scene
+    plan = episode.get("voicePlan") if isinstance(episode.get("voicePlan"), dict) else {}
+    voice_by_scene: dict[str, list[dict[str, Any]]] = {}
+    for line in plan.get("lines") or []:
+        if not isinstance(line, dict) or line.get("status") != "ready":
+            continue
+        voice_by_scene.setdefault(str(line.get("sceneId") or ""), []).append(line)
+
+    cues: list[dict[str, Any]] = []
+    missing = 0
+    for card in cards:
+        scene_id = str(card.get("id") or "")
+        scene = scenes_by_id.get(scene_id)
+        if not scene:
+            continue
+        card_start = float(card.get("start") or 0)
+        card_duration = max(0.05, float(card.get("duration") or 0))
+        card_end = card_start + card_duration
+        lines = voice_by_scene.get(scene_id) or []
+        if lines and voice_layer is not None:
+            playhead = float(getattr(voice_layer, "HEAD_PAD", 0.12))
+            for index, line in enumerate(lines):
+                try:
+                    path = voice_layer.line_wav(line, config)
+                except Exception:
+                    path = None
+                if path is None or not path.is_file():
+                    missing += 1
+                    continue
+                try:
+                    seconds = float(voice_layer.line_seconds(line) or 0)
+                except (TypeError, ValueError):
+                    seconds = 0.0
+                if seconds <= 0:
+                    seconds = float(voice_layer.audio_duration(path) or 0)
+                if seconds <= 0:
+                    missing += 1
+                    continue
+                pause_before = float(line.get("pauseBefore") or 0)
+                pause_after = float(line.get("pauseAfter") or 0)
+                overlap = float(line.get("overlap") or 0)
+                rel = max(0.0, playhead + pause_before - overlap)
+                if rel + seconds > card_duration:
+                    rel = max(0.0, card_duration - seconds - 0.02)
+                if rel >= card_duration:
+                    continue
+                start = round(card_start + rel, 3)
+                end = round(min(card_end, start + seconds), 3)
+                if end <= start:
+                    continue
+                cues.append(
+                    {
+                        "sceneId": scene_id,
+                        "lineIndex": index,
+                        "speaker": str(line.get("speaker") or "")[:40],
+                        "text": str(line.get("text") or "")[:200],
+                        "start": start,
+                        "end": end,
+                        "duration": round(end - start, 3),
+                        "source": _relative_source(path, config),
+                        "_path": path,
+                    }
+                )
+                playhead = rel + seconds + pause_after
+        else:
+            playhead = float(getattr(voice_layer, "HEAD_PAD", 0.12)) if voice_layer else 0.12
+            for index, line in enumerate(scene.get("dialogue") or []):
+                if not isinstance(line, dict):
+                    continue
+                value = str(line.get("audioFile") or "").strip()
+                if not value:
+                    continue
+                path = Path(value)
+                if not path.is_absolute():
+                    path = config.vault_dir / path
+                if not path.is_file():
+                    missing += 1
+                    continue
+                seconds = float(line.get("audioSeconds") or 0)
+                if seconds <= 0 and voice_layer is not None:
+                    seconds = float(voice_layer.audio_duration(path) or 0)
+                if seconds <= 0:
+                    missing += 1
+                    continue
+                rel = max(0.0, playhead)
+                if rel + seconds > card_duration:
+                    rel = max(0.0, card_duration - seconds - 0.02)
+                if rel >= card_duration:
+                    continue
+                start = round(card_start + rel, 3)
+                end = round(min(card_end, start + seconds), 3)
+                if end <= start:
+                    continue
+                cues.append(
+                    {
+                        "sceneId": scene_id,
+                        "lineIndex": index,
+                        "speaker": str(line.get("speaker") or "")[:40],
+                        "text": str(line.get("line") or line.get("text") or "")[:200],
+                        "start": start,
+                        "end": end,
+                        "duration": round(end - start, 3),
+                        "source": _relative_source(path, config),
+                        "_path": path,
+                    }
+                )
+                playhead = rel + seconds
+
+    if missing:
+        warnings.append(f"{missing} 句台词音频不存在或无法读取，未进入预演音轨")
+    public_cues = [
+        {key: value for key, value in cue.items() if not str(key).startswith("_")}
+        for cue in cues
+    ]
+    if not cues:
+        return {
+            "mode": "silent",
+            "track": "",
+            "duration": total,
+            "lines": 0,
+            "cues": [],
+            "reason": "还没有可用的配音/台词音频；预演保持静音",
+        }, [], warnings
+    return {
+        "mode": "voice",
+        "track": "",
+        "duration": total,
+        "lines": len(cues),
+        "cues": public_cues,
+        "reason": "",
+    }, cues, warnings
+
+
+def _build_audio_track(cues: list[dict[str, Any]], total_seconds: float, out_path: Path) -> bool:
+    """把已有台词 WAV 按时间线拼成一条 24k 单声道 PCM 轨（纯本地，无 ffmpeg）。"""
+    frames_total = int(round(max(0.0, float(total_seconds)) * AUDIO_RATE))
+    if frames_total <= 0 or not cues:
+        return False
+    mixer = array.array("h", [0]) * frames_total
+    if sys.byteorder != "little":
+        mixer.byteswap()
+    mixed = 0
+    for cue in cues:
+        path = cue.get("_path")
+        if not isinstance(path, Path) or not path.is_file():
+            continue
+        try:
+            with wave.open(str(path), "rb") as handle:
+                if (
+                    handle.getframerate() != AUDIO_RATE
+                    or handle.getnchannels() != 1
+                    or handle.getsampwidth() != 2
+                ):
+                    continue
+                raw = handle.readframes(handle.getnframes())
+        except (wave.Error, OSError):
+            continue
+        samples = array.array("h")
+        samples.frombytes(raw)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        start = max(0, int(round(float(cue.get("start") or 0) * AUDIO_RATE)))
+        max_frames = min(len(samples), frames_total - start)
+        if max_frames <= 0:
+            continue
+        for index in range(max_frames):
+            value = mixer[start + index] + samples[index]
+            if value > 32767:
+                value = 32767
+            elif value < -32768:
+                value = -32768
+            mixer[start + index] = value
+        mixed += 1
+    if mixed <= 0:
+        return False
+    if sys.byteorder != "little":
+        mixer.byteswap()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(AUDIO_RATE)
+        handle.writeframes(mixer.tobytes())
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 时间线导出：OTIO / FCPXML / EDL / 镜头表 CSV
+# ---------------------------------------------------------------------------
+
+
+def _frame_count(seconds: Any, fps: int = CARD_FPS) -> int:
+    try:
+        value = float(seconds or 0)
+    except (TypeError, ValueError):
+        value = 0.0
+    return max(0, int(round(value * fps)))
+
+
+def _timecode(seconds: Any, fps: int = CARD_FPS) -> str:
+    frames = _frame_count(seconds, fps)
+    ff = frames % fps
+    total_seconds = frames // fps
+    ss = total_seconds % 60
+    mm = (total_seconds // 60) % 60
+    hh = total_seconds // 3600
+    return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+
+def export_otio(manifest: dict[str, Any], comments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """OpenTimelineIO 时间线（JSON），视频轨每个镜头一个 Clip，评论写入 Marker。"""
+    fps = int(manifest.get("fps") or CARD_FPS)
+    clips = []
+    for card in manifest.get("cards") or []:
+        duration = float(card.get("duration") or 0)
+        clips.append(
+            {
+                "OTIO_SCHEMA": "Clip.1",
+                "name": f"{int(card.get('order') or 0):02d} {card.get('title') or card.get('id') or ''}".strip(),
+                "source_range": {
+                    "OTIO_SCHEMA": "RationalTime.1",
+                    "rate": fps,
+                    "value": _frame_count(duration, fps),
+                },
+                "media_reference": {
+                    "OTIO_SCHEMA": "ExternalReference.1",
+                    "target_url": str(card.get("card") or ""),
+                    "available_range": {
+                        "OTIO_SCHEMA": "TimeRange.1",
+                        "start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": 0},
+                        "duration": {
+                            "OTIO_SCHEMA": "RationalTime.1",
+                            "rate": fps,
+                            "value": _frame_count(duration, fps),
+                        },
+                    },
+                    "metadata": {
+                        "banzhuan": {
+                            "sceneId": str(card.get("id") or ""),
+                            "motion": str(card.get("motion") or "none"),
+                            "transitionEffect": str(card.get("transitionEffect") or "cut"),
+                            "shotSize": str(card.get("shotSize") or ""),
+                            "camera": str(card.get("camera") or ""),
+                        }
+                    },
+                },
+                "metadata": {
+                    "banzhuan": {
+                        "sceneId": str(card.get("id") or ""),
+                        "motion": str(card.get("motion") or "none"),
+                        "transitionEffect": str(card.get("transitionEffect") or "cut"),
+                        "startSeconds": round(float(card.get("start") or 0), 3),
+                        "endSeconds": round(float(card.get("end") or 0), 3),
+                    }
+                },
+            }
+        )
+    markers = []
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        markers.append(
+            {
+                "OTIO_SCHEMA": "Marker.2",
+                "name": str(comment.get("author") or "comment")[:40],
+                "color": "RED" if not comment.get("resolved") else "GREEN",
+                "marked_range": {
+                    "OTIO_SCHEMA": "TimeRange.1",
+                    "start_time": {
+                        "OTIO_SCHEMA": "RationalTime.1",
+                        "rate": fps,
+                        "value": _frame_count(comment.get("time") or 0, fps),
+                    },
+                    "duration": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": 0},
+                },
+                "metadata": {
+                    "banzhuan": {
+                        "commentId": str(comment.get("id") or ""),
+                        "sceneId": str(comment.get("sceneId") or ""),
+                        "text": str(comment.get("text") or ""),
+                    }
+                },
+            }
+        )
+    return {
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": str(manifest.get("title") or manifest.get("episodeId") or "Animatic"),
+        "global_start_time": {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": 0},
+        "metadata": {
+            "banzhuan": {
+                "episodeId": str(manifest.get("episodeId") or ""),
+                "contentDigest": str(manifest.get("contentDigest") or ""),
+                "fps": fps,
+                "totalSeconds": float(manifest.get("totalSeconds") or 0),
+            }
+        },
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "name": "tracks",
+            "children": [
+                {
+                    "OTIO_SCHEMA": "Track.1",
+                    "name": "V1",
+                    "kind": "Video",
+                    "metadata": {"banzhuan": {"fps": fps}},
+                    "markers": markers,
+                    "children": clips,
+                }
+            ],
+        },
+    }
+
+
+def export_fcpxml(manifest: dict[str, Any], comments: list[dict[str, Any]] | None = None) -> str:
+    """FCPXML 1.9 时间线（可供 Final Cut Pro / DaVinci Resolve 导入的简化版本）。"""
+    fps = int(manifest.get("fps") or CARD_FPS)
+    title = xml_escape(str(manifest.get("title") or manifest.get("episodeId") or "Animatic"))
+    cards = [card for card in (manifest.get("cards") or []) if isinstance(card, dict)]
+    resources = [
+        f'    <format id="r1" name="FFVideoFormat720p{int(manifest.get("fps") or 24)}" '
+        f'frameDuration="1/{fps}s" width="{CARD_WIDTH}" height="{CARD_HEIGHT}"/>'
+    ]
+    clips_xml = []
+    offset_frames = 0
+    for index, card in enumerate(cards, start=1):
+        duration = float(card.get("duration") or 0)
+        frames = max(1, _frame_count(duration, fps))
+        asset_id = f"a{index}"
+        name = xml_escape(f"{int(card.get('order') or index):02d} {card.get('title') or card.get('id') or ''}".strip())
+        src = xml_escape(str(card.get("card") or "").replace("\\", "/"))
+        resources.append(
+            f'    <asset id="{asset_id}" name="{name}" start="0s" duration="{frames}/{fps}s" '
+            f'hasVideo="1" format="r1">\n'
+            f'      <media-rep kind="original-media" src="{src}"/>\n'
+            f"    </asset>"
+        )
+        start = f"{offset_frames}/{fps}s" if offset_frames else "0s"
+        clips_xml.append(
+            f'        <asset-clip ref="{asset_id}" offset="{start}" name="{name}" '
+            f'duration="{frames}/{fps}s" start="0s"/>'
+        )
+        offset_frames += frames
+    markers = []
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        at = max(0, _frame_count(comment.get("time") or 0, fps))
+        text = xml_escape(str(comment.get("text") or "")[:400])
+        note = str(comment.get("sceneId") or "")
+        markers.append(
+            f'      <marker start="{at}/{fps}s" duration="0s" value="{xml_escape(note or "comment")}" note="{text}"/>'
+        )
+    total = f"{max(offset_frames, 1)}/{fps}s"
+    spine = "\n".join(clips_xml)
+    marker_xml = ("\n" + "\n".join(markers)) if markers else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<fcpxml version="1.9">\n'
+        "  <resources>\n"
+        + "\n".join(resources)
+        + "\n  </resources>\n"
+        "  <library>\n"
+        f'    <event name="{title}">\n'
+        f'      <project name="{title}">\n'
+        f'        <sequence format="r1" duration="{total}" tcStart="0s" tcFormat="NDF">\n'
+        "          <spine>\n"
+        f"{spine}\n"
+        "          </spine>\n"
+        f"{marker_xml}\n"
+        "        </sequence>\n"
+        "      </project>\n"
+        "    </event>\n"
+        "  </library>\n"
+        "</fcpxml>\n"
+    )
+
+
+def export_edl(manifest: dict[str, Any], comments: list[dict[str, Any]] | None = None) -> str:
+    """CMX3600 EDL（非丢帧 24fps），每个镜头一个视频事件。"""
+    fps = int(manifest.get("fps") or CARD_FPS)
+    title = str(manifest.get("title") or manifest.get("episodeId") or "ANIMATIC").upper()[:60]
+    lines = [f"TITLE: {title}", "FCM: NON-DROP FRAME", ""]
+    comments_by_scene: dict[str, list[str]] = {}
+    for comment in comments or []:
+        if isinstance(comment, dict) and comment.get("sceneId"):
+            comments_by_scene.setdefault(str(comment.get("sceneId")), []).append(str(comment.get("text") or ""))
+    for index, card in enumerate([item for item in (manifest.get("cards") or []) if isinstance(item, dict)], start=1):
+        start = float(card.get("start") or 0)
+        end = float(card.get("end") or start + float(card.get("duration") or 0))
+        label = str(card.get("title") or card.get("id") or "").replace("\n", " ")[:60]
+        lines.append(
+            f"{index:03d}  AX       V     C        "
+            f"{_timecode(start, fps)} {_timecode(end, fps)} "
+            f"{_timecode(start, fps)} {_timecode(end, fps)}"
+        )
+        lines.append(f"* FROM CLIP NAME: {label}")
+        for note in comments_by_scene.get(str(card.get("id") or ""), []):
+            lines.append(f"* NOTE: {note.replace(chr(10), ' ')[:200]}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_shotlist_csv(manifest: dict[str, Any], comments: list[dict[str, Any]] | None = None) -> str:
+    """镜头表 CSV：顺序、时间码、时长、景别、运镜、转场、人物、地点、台词、批注数。"""
+    counts: dict[str, int] = {}
+    for comment in comments or []:
+        if isinstance(comment, dict):
+            sid = str(comment.get("sceneId") or "")
+            counts[sid] = counts.get(sid, 0) + 1
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(
+        [
+            "order", "sceneId", "title", "startSec", "endSec", "durationSec",
+            "startTC", "endTC", "shotSize", "camera", "motion", "transition",
+            "cast", "location", "dialogue", "comments",
+        ]
+    )
+    for card in manifest.get("cards") or []:
+        if not isinstance(card, dict):
+            continue
+        sid = str(card.get("id") or "")
+        dialogue = " / ".join(
+            f"{item.get('speaker') or ''}：{item.get('line') or ''}".strip("：")
+            for item in (card.get("dialogue") or [])
+            if isinstance(item, dict)
+        )
+        start = float(card.get("start") or 0)
+        end = float(card.get("end") or start + float(card.get("duration") or 0))
+        writer.writerow(
+            [
+                int(card.get("order") or 0),
+                sid,
+                str(card.get("title") or ""),
+                f"{start:.3f}",
+                f"{end:.3f}",
+                f"{float(card.get('duration') or 0):.3f}",
+                _timecode(start),
+                _timecode(end),
+                str(card.get("shotSize") or ""),
+                str(card.get("camera") or ""),
+                str(card.get("motion") or "none"),
+                str(card.get("transitionEffect") or "cut"),
+                "、".join(str(name) for name in (card.get("cast") or [])),
+                str(card.get("location") or ""),
+                dialogue,
+                counts.get(sid, 0),
+            ]
+        )
+    return buffer.getvalue()
+
+
+def write_exports(
+    manifest: dict[str, Any],
+    out_dir: Path,
+    comments: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    """把 OTIO / FCPXML / EDL / 镜头表写到预演目录，返回 manifest.exports。"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out_dir / EXPORT_FILES["otio"], json.dumps(export_otio(manifest, comments), ensure_ascii=False, indent=2))
+    atomic_write_text(out_dir / EXPORT_FILES["fcpxml"], export_fcpxml(manifest, comments))
+    atomic_write_text(out_dir / EXPORT_FILES["edl"], export_edl(manifest, comments))
+    atomic_write_text(out_dir / EXPORT_FILES["shotlist"], export_shotlist_csv(manifest, comments))
+    return dict(EXPORT_FILES)
+
+
 _HTML_TEMPLATE = """<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -969,9 +1872,28 @@ _HTML_TEMPLATE = """<!doctype html>
   h1 { margin: 4px 0 0; font-size: clamp(20px, 3vw, 30px); }
   .meta { color: #9ea6b2; font-size: 14px; white-space: nowrap; display: flex; gap: 14px; }
   .stage { background: #1d222b; border: 1px solid #3a4250; border-radius: 14px; overflow: hidden; aspect-ratio: 16 / 9; }
-  .slide { display: none; width: 100%; height: 100%; }
+  .slide { display: none; width: 100%; height: 100%; position: relative; overflow: hidden; background: #12161c; }
   .slide.active { display: block; }
-  .slide img { width: 100%; height: 100%; object-fit: contain; display: block; background: #12161c; }
+  .slide img {
+    width: 100%; height: 100%; object-fit: contain; display: block; background: #12161c;
+    transform-origin: 50% 50%; will-change: transform;
+  }
+  .slide.active.motion-push_in img { animation: kb-in var(--dur, 2s) linear both; }
+  .slide.active.motion-pull_out img { animation: kb-out var(--dur, 2s) linear both; }
+  .slide.active.motion-pan_left img { animation: kb-pan-left var(--dur, 2s) linear both; }
+  .slide.active.motion-pan_right img { animation: kb-pan-right var(--dur, 2s) linear both; }
+  .slide.active.motion-tilt_up img { animation: kb-tilt-up var(--dur, 2s) linear both; }
+  .slide.active.motion-tilt_down img { animation: kb-tilt-down var(--dur, 2s) linear both; }
+  .slide.active.trans-fade, .slide.active.trans-dissolve { animation: fade-in .28s ease both; }
+  @keyframes kb-in { from { transform: scale(1); } to { transform: scale(1.08); } }
+  @keyframes kb-out { from { transform: scale(1.08); } to { transform: scale(1); } }
+  @keyframes kb-pan-left { from { transform: scale(1.08) translateX(4%); } to { transform: scale(1.08) translateX(-4%); } }
+  @keyframes kb-pan-right { from { transform: scale(1.08) translateX(-4%); } to { transform: scale(1.08) translateX(4%); } }
+  @keyframes kb-tilt-up { from { transform: scale(1.08) translateY(4%); } to { transform: scale(1.08) translateY(-4%); } }
+  @keyframes kb-tilt-down { from { transform: scale(1.08) translateY(-4%); } to { transform: scale(1.08) translateY(4%); } }
+  @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+  .audio-row { display: flex; align-items: center; gap: 10px; color: #9ea6b2; font-size: 12px; }
+  .audio-row audio { width: 100%; height: 36px; }
   .empty { color: #9ea6b2; padding: 48px; text-align: center; }
   .progress { height: 8px; border-radius: 999px; background: #232934; overflow: hidden; }
   #bar { height: 100%; width: 0; background: #e0a458; transition: width .08s linear; }
@@ -997,6 +1919,9 @@ _HTML_TEMPLATE = """<!doctype html>
   <div class="stage" id="stage">
 __SLIDES__
   </div>
+  <div class="audio-row">
+__AUDIO__
+  </div>
   <div class="progress"><div id="bar"></div></div>
   <footer class="controls">
     <button id="prev" type="button">← 上一镜</button>
@@ -1017,6 +1942,7 @@ __SLIDES__
   const clock = document.getElementById('clock');
   const bar = document.getElementById('bar');
   const playBtn = document.getElementById('play');
+  const track = document.getElementById('voice-track');
   if (!slides.length) return;
   let index = 0;
   let playing = true;
@@ -1038,6 +1964,21 @@ __SLIDES__
     const local = offset + (now - started) / 1000;
     return prefix[index] + Math.min(durations[index], Math.max(0, local));
   }
+  function syncTrack(now) {
+    if (!track) return;
+    try {
+      const at = elapsedNow(now);
+      if (playing && !track.paused) return;
+      track.currentTime = Math.min(total, at);
+    } catch (err) { /* 音频元数据未就绪时忽略 */ }
+  }
+  function playTrack() {
+    if (!track) return;
+    track.play().catch(() => {});
+  }
+  function pauseTrack() {
+    if (track) track.pause();
+  }
   function tick(now) {
     if (playing) {
       const local = offset + (now - started) / 1000;
@@ -1050,11 +1991,15 @@ __SLIDES__
         } else {
           offset = durations[index];
           playing = false;
+          pauseTrack();
           show(index);
           paint(total);
           requestAnimationFrame(tick);
           return;
         }
+      } else if (track && track.paused && track.readyState >= 2) {
+        syncTrack(now);
+        playTrack();
       }
     }
     paint(elapsedNow(now));
@@ -1065,16 +2010,21 @@ __SLIDES__
     if (delta > 0 && index < slides.length - 1) { index += 1; offset = 0; started = now; show(index); }
     if (delta < 0 && index > 0) { index -= 1; offset = 0; started = now; show(index); }
     if (!playing) paint(prefix[index]);
+    syncTrack(now);
+    if (playing) { playTrack(); }
   }
   function toggle() {
     const now = performance.now();
     if (playing) {
       offset = Math.min(durations[index], offset + (now - started) / 1000);
       playing = false;
+      pauseTrack();
     } else {
       if (offset >= durations[index]) { offset = 0; }
       started = now;
       playing = true;
+      syncTrack(now);
+      playTrack();
     }
     show(index);
   }
@@ -1102,7 +2052,7 @@ def _html_number(value: float) -> str:
 
 
 def render_html(manifest: dict[str, Any]) -> str:
-    """离线 HTML 幻灯片：卡片用相对路径引用，无外部 CDN。"""
+    """离线 HTML 幻灯片：卡片用相对路径引用，支持 2.5D 运镜/转场与音轨，无外部 CDN。"""
     title = html.escape(str(manifest.get("title") or manifest.get("episodeId") or "未命名"))
     cards = manifest.get("cards") or []
     slides: list[str] = []
@@ -1112,14 +2062,32 @@ def render_html(manifest: dict[str, Any]) -> str:
         src = html.escape(str(card.get("card") or "").replace("\\", "/"))
         alt_title = html.escape(f"镜头 {card.get('order')}：{card.get('title') or ''}")
         duration = _html_number(card.get("duration") or 0)
+        motion = str(card.get("motion") or "none")
+        if motion not in MOTIONS:
+            motion = "none"
+        effect = str(card.get("transitionEffect") or "cut")
+        if effect not in TRANSITION_EFFECTS:
+            effect = "cut"
+        classes = f"slide motion-{motion} trans-{effect}"
         slides.append(
-            f'    <section class="slide" data-duration="{duration}" data-shot="{html.escape(str(card.get("id") or ""))}">'
+            f'    <section class="{classes}" data-duration="{duration}" '
+            f'data-shot="{html.escape(str(card.get("id") or ""))}" '
+            f'data-motion="{motion}" style="--dur:{duration}s">'
             f'<img src="{src}" alt="{alt_title}"></section>'
         )
+    audio = manifest.get("audio") if isinstance(manifest.get("audio"), dict) else {}
+    track_name = str(audio.get("track") or "")
+    audio_html = (
+        f'<audio id="voice-track" controls preload="auto" src="{html.escape(track_name)}">'
+        "你的浏览器不支持音频播放。</audio>"
+        if track_name
+        else '<span>静音预演（未检测到可用台词音频）</span>'
+    )
     return (
         _HTML_TEMPLATE.replace("__TITLE__", title)
         .replace("__TOTAL__", _html_number(manifest.get("totalSeconds") or 0))
         .replace("__SLIDES__", "\n".join(slides))
+        .replace("__AUDIO__", audio_html)
     )
 
 
@@ -1161,45 +2129,107 @@ def _write_concat_list(cards: list[dict[str, Any]], out_dir: Path, list_path: Pa
     list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _render_video(ffmpeg: str, cards: list[dict[str, Any]], out_dir: Path, video_path: Path) -> None:
-    list_path = out_dir / ".cards.ffconcat"
-    try:
-        _write_concat_list(cards, out_dir, list_path)
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(list_path),
-            "-vf",
-            f"fps={CARD_FPS},format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-an",
+def _motion_expressions(motion: str, frames: int) -> tuple[str, str, str]:
+    """给 zoompan 返回 (z, x, y) 表达式；frames 是镜头总帧数。"""
+    total = max(1, int(frames))
+    center_x = "iw/2-(iw/zoom/2)"
+    center_y = "ih/2-(ih/zoom/2)"
+    if motion == "push_in":
+        return f"1+0.08*on/{total}", center_x, center_y
+    if motion == "pull_out":
+        return f"1.08-0.08*on/{total}", center_x, center_y
+    if motion == "pan_left":
+        return "1.08", f"(iw-iw/zoom)*(1-on/{total})", center_y
+    if motion == "pan_right":
+        return "1.08", f"(iw-iw/zoom)*on/{total}", center_y
+    if motion == "tilt_up":
+        return "1.08", center_x, f"(ih-ih/zoom)*(1-on/{total})"
+    if motion == "tilt_down":
+        return "1.08", center_x, f"(ih-ih/zoom)*on/{total}"
+    return "1", "0", "0"
+
+
+def _render_video(
+    ffmpeg: str,
+    cards: list[dict[str, Any]],
+    out_dir: Path,
+    video_path: Path,
+    *,
+    audio_path: Path | None = None,
+) -> None:
+    """渲染 2.5D 预演 MP4：每镜 Ken Burns 运镜、可选淡入转场与台词音轨。
+
+    只使用本地 ffmpeg；镜头图片仍复用 ``cards/*.png``，不产生额外付费调用。
+    """
+    inputs: list[str] = []
+    filters: list[str] = []
+    labels: list[str] = []
+    total_seconds = 0.0
+    for index, card in enumerate(cards):
+        duration = max(0.05, float(card.get("duration") or 0))
+        total_seconds += duration
+        image_path = (out_dir / str(card.get("card") or "")).resolve().as_posix()
+        inputs.extend(
+            [
+                "-loop", "1",
+                "-framerate", str(CARD_FPS),
+                "-t", f"{duration:.3f}",
+                "-i", image_path,
+            ]
+        )
+        frames = max(1, int(round(duration * CARD_FPS)))
+        z, x, y = _motion_expressions(str(card.get("motion") or "none"), frames)
+        chain = (
+            f"[{index}:v]scale={CARD_WIDTH * 2}:{CARD_HEIGHT * 2},"
+            f"zoompan=z='{z}':x='{x}':y='{y}':d=1:s={CARD_WIDTH}x{CARD_HEIGHT}:fps={CARD_FPS},"
+            "setsar=1,format=yuv420p"
+        )
+        effect = str(card.get("transitionEffect") or "cut")
+        if effect in {"fade", "dissolve"}:
+            chain += ",fade=t=in:st=0:d=0.22"
+        chain += f"[v{index}]"
+        filters.append(chain)
+        labels.append(f"[v{index}]")
+    filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0[vout]")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *inputs,
+    ]
+    if audio_path is not None:
+        cmd.extend(["-i", str(audio_path)])
+    cmd.extend(["-filter_complex", ";".join(filters), "-map", "[vout]"])
+    if audio_path is not None:
+        cmd.extend(
+            [
+                "-map", f"{len(cards)}:a",
+                "-c:a", "aac",
+                "-b:a", "128k",
+            ]
+        )
+    cmd.extend(
+        [
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            "-t", f"{max(0.05, total_seconds):.3f}",
             str(video_path),
         ]
+    )
+    try:
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=180,
+            timeout=300,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode != 0 or not video_path.is_file() or video_path.stat().st_size <= 0:
@@ -1213,12 +2243,6 @@ def _render_video(ffmpeg: str, cards: list[dict[str, Any]], out_dir: Path, video
         except OSError:
             pass
         raise
-    finally:
-        try:
-            if list_path.exists():
-                list_path.unlink()
-        except OSError:
-            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1235,9 +2259,9 @@ def generate_animatic(
     ffmpeg: str | None = None,
     use_ffmpeg: bool = True,
 ) -> dict[str, Any]:
-    """生成逐镜分镜卡 + 整集预览（ffmpeg mp4 或 HTML 幻灯片回退）。
+    """生成逐镜分镜卡 + 整集预览（2.5D MP4/HTML 回退 + 音轨 + NLE 导出）。
 
-    只读 episode/图片库，不调用任何付费 API。返回 manifest（含 outputDir）。
+    只读 episode/图片库/已有配音与首帧/关键帧，不调用任何付费 API。返回 manifest（含 outputDir）。
     """
     if Image is None or ImageDraw is None:
         raise RuntimeError("Pillow 未安装，无法生成分镜卡（请先 pip install pillow）")
@@ -1259,7 +2283,8 @@ def generate_animatic(
             stale.unlink()
         except OSError:
             pass
-    for stale_name in ("preview.mp4", ".cards.ffconcat"):
+    stale_names = ["preview.mp4", "audio.wav", ".cards.ffconcat", *EXPORT_FILES.values()]
+    for stale_name in stale_names:
         stale_path = out_path / stale_name
         try:
             if stale_path.exists():
@@ -1283,6 +2308,26 @@ def generate_animatic(
         )
         image.save(cards_dir / Path(card["card"]).name, format="PNG")
 
+    audio_meta, audio_cues, audio_warnings = plan_audio(config, episode, cards)
+    warnings.extend(audio_warnings)
+    audio_path = out_path / "audio.wav"
+    if audio_cues:
+        try:
+            built = _build_audio_track(audio_cues, total_seconds, audio_path)
+        except Exception as exc:  # noqa: BLE001 - 音轨失败不应阻断预演
+            built = False
+            audio_meta["reason"] = f"音轨合成失败：{exc}"
+        if built:
+            audio_meta["mode"] = "voice"
+            audio_meta["track"] = "audio.wav"
+            audio_meta["reason"] = ""
+        else:
+            audio_meta["mode"] = "silent"
+            audio_meta["track"] = ""
+            if not audio_meta.get("reason"):
+                audio_meta["reason"] = "台词音频不是 24k 单声道 PCM16，未写入预演音轨"
+            warnings.append(audio_meta["reason"])
+
     preview: dict[str, Any] = {
         "mode": "html",
         "video": "",
@@ -1304,7 +2349,13 @@ def generate_animatic(
         else:
             video_path = out_path / "preview.mp4"
             try:
-                _render_video(binary, cards, out_path, video_path)
+                _render_video(
+                    binary,
+                    cards,
+                    out_path,
+                    video_path,
+                    audio_path=audio_path if audio_meta.get("track") else None,
+                )
                 preview["mode"] = "video"
                 preview["video"] = "preview.mp4"
             except Exception as exc:
@@ -1312,17 +2363,21 @@ def generate_animatic(
                 warnings.append(preview["fallbackReason"])
 
     manifest: dict[str, Any] = {
-        "schemaVersion": 1,
+        "schemaVersion": MANIFEST_SCHEMA_VERSION,
         "episodeId": episode_id,
         "title": str(episode.get("title") or ""),
         "totalSeconds": total_seconds,
         "cardCount": len(public_cards),
         "fps": CARD_FPS,
         "preview": preview,
+        "audio": audio_meta,
+        "edits": normalize_edits(episode.get("animaticEdits")),
         "contentDigest": digest,
         "cards": public_cards,
         "warnings": warnings,
     }
+    comments = _normalize_comments(episode.get("animaticComments"))
+    manifest["exports"] = write_exports(manifest, out_path, comments)
     atomic_write_text(out_path / "preview.html", render_html(manifest))
     atomic_write_json(out_path / "animatic.json", manifest)
     return {"outputDir": str(out_path), **manifest}
@@ -1342,6 +2397,17 @@ def format_summary(result: dict[str, Any]) -> str:
         lines.append(f"  HTML 回退：{Path(out_dir) / preview['html']}")
     if preview.get("fallbackReason"):
         lines.append(f"  提示：{preview['fallbackReason']}")
+    audio = result.get("audio") or {}
+    if audio.get("track"):
+        lines.append(
+            f"  预演音轨：{Path(out_dir) / audio['track']}（{int(audio.get('lines') or 0)} 句台词）"
+        )
+    elif audio:
+        lines.append(f"  预演音轨：静音（{audio.get('reason') or '无可用台词音频'}）")
+    exports = result.get("exports") or {}
+    if exports:
+        names = " / ".join(str(value) for value in exports.values())
+        lines.append(f"  时间线导出：{names}")
     for warning in result.get("warnings") or []:
         if warning and warning != preview.get("fallbackReason"):
             lines.append(f"  警告：{warning}")

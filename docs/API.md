@@ -38,7 +38,12 @@
 | POST | `/api/episodes/analyze` |
 | GET/PUT | `/api/episodes/{id}` |
 | GET/POST | `/api/episodes/{id}/animatic` |
+| POST | `/api/episodes/{id}/animatic/comments` |
+| DELETE | `/api/episodes/{id}/animatic/comments/{id}` |
 | POST/DELETE | `/api/episodes/{id}/animatic/confirm` |
+| POST | `/api/episodes/{id}/animatic/export` |
+| POST | `/api/episodes/{id}/animatic/review` |
+| POST/PUT | `/api/episodes/{id}/animatic/timeline` |
 | GET | `/api/episodes/{id}/assets` |
 | PUT | `/api/episodes/{id}/beats/{index}` |
 | GET | `/api/episodes/{id}/beats/{index}/action-plan` |
