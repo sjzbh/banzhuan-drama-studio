@@ -120,6 +120,7 @@ export const state = {
     animaticBusy: false,
     previs: null,
     previsBusy: false,
+    previsControl: { sceneId: "", busy: false, signature: "" },
     worldVideo: null,
     worldVideoBusy: false,
     worldVideoTimer: null,

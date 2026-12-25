@@ -3386,6 +3386,491 @@ export function renderFilmPrevis(episode) {
   }
 }
 
+const FILM_PREVIS_ACTIONS = [
+  "stand", "wait", "walk", "fast-walk", "run", "stop", "sit", "stand-up",
+  "turn", "look-back", "crouch", "kneel", "lie-down", "raise-hand", "wave",
+  "point", "pick-up", "put-down", "push", "pull", "open-door", "close-door",
+  "hug", "face-to-face", "pass-by", "follow", "dodge", "fall", "get-up",
+  "enter-car", "exit-car", "sew", "read", "write", "speak", "nod",
+  "shake-head", "look-up", "look-down", "look-at", "reach", "hold",
+  "idle-breathe", "listen", "hesitate", "bow", "cross-arms", "hands-on-hips",
+  "clap", "drink", "phone", "hand-over", "receive", "step-back",
+  "step-forward", "glance", "inspect", "knock",
+];
+const FILM_PREVIS_CAMERA_MOVES = [
+  ["fixed", "固定 · fixed"],
+  ["push_in", "推近 · push_in"],
+  ["pull_out", "拉远 · pull_out"],
+  ["pan_left", "左摇 · pan_left"],
+  ["pan_right", "右摇 · pan_right"],
+  ["tilt_up", "上仰 · tilt_up"],
+  ["tilt_down", "下俯 · tilt_down"],
+  ["track", "跟拍 · track"],
+  ["handheld", "手持 · handheld"],
+];
+const FILM_PREVIS_SHOT_SIZES = ["大远景", "远景", "全景", "中全景", "中景", "中近景", "近景", "特写"];
+const FILM_PREVIS_CAMERA_ANGLES = [
+  ["eye_level", "平视 · eye_level"],
+  ["high_angle", "俯拍 · high_angle"],
+  ["low_angle", "仰拍 · low_angle"],
+  ["over_shoulder", "过肩 · over_shoulder"],
+  ["pov", "主观 · pov"],
+  ["side", "侧面 · side"],
+  ["back", "背面 · back"],
+  ["top_down", "顶拍 · top_down"],
+];
+
+function filmPrevisNumText(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "";
+  return String(Math.round(value * 1000) / 1000);
+}
+
+function filmPrevisOptions(pairs, value) {
+  return pairs.map(([optionValue, label]) => (
+    `<option value="${escapeAttr(optionValue)}"${String(optionValue) === String(value) ? " selected" : ""}>${escapeHtml(label)}</option>`
+  )).join("");
+}
+
+function filmPrevisVisibleOptions(value) {
+  const current = value === true ? "true" : value === false ? "false" : "";
+  return filmPrevisOptions([["", "沿用默认"], ["true", "显示"], ["false", "隐藏"]], current);
+}
+
+function filmPrevisPointValue(point, axis, axes) {
+  if (Array.isArray(point)) {
+    const index = axes.indexOf(axis);
+    return index >= 0 ? point[index] : null;
+  }
+  if (point && typeof point === "object") return point[axis] ?? null;
+  return null;
+}
+
+function filmPrevisPointInputs(kind, name, axes, point) {
+  return axes.map((axis) => {
+    const value = filmPrevisPointValue(point, axis, axes);
+    return `<input type="number" step="0.1" data-${kind}="${escapeAttr(name)}" data-axis="${axis}" value="${escapeAttr(filmPrevisNumText(value))}" aria-label="${escapeAttr(`${name} ${axis.toUpperCase()}`)}">`;
+  }).join(" ");
+}
+
+function filmPrevisBlockingRowHtml(actor = "", rule = {}) {
+  const safeRule = rule && typeof rule === "object" ? rule : {};
+  return `<div class="film-previs-row" data-previs-row="blocking">
+    <input class="film-previs-name" data-field="actor" placeholder="角色名" value="${escapeAttr(actor)}">
+    <label title="世界坐标 [x, z]，单位米">起点 X/Z ${filmPrevisPointInputs("point", "start", ["x", "z"], safeRule.start)}</label>
+    <label title="终点不同时，镜头内自动走向终点">终点 X/Z ${filmPrevisPointInputs("point", "end", ["x", "z"], safeRule.end)}</label>
+    <label title="朝向目标点 [x, z]">朝向 X/Z ${filmPrevisPointInputs("point", "facing", ["x", "z"], safeRule.facing)}</label>
+    <button type="button" class="button button-ghost film-previs-row-remove" data-previs-remove>移除</button>
+  </div>`;
+}
+
+function filmPrevisActionRowHtml(action = {}) {
+  const safeAction = action && typeof action === "object" ? action : {};
+  const options = filmPrevisOptions([["", "选择动作"], ...FILM_PREVIS_ACTIONS.map((id) => [id, id])], String(safeAction.action || ""));
+  return `<div class="film-previs-row" data-previs-row="action">
+    <input class="film-previs-name" data-field="actor" placeholder="角色名" value="${escapeAttr(safeAction.actor || "")}">
+    <select data-field="action">${options}</select>
+    <label>开始秒 <input type="number" step="0.05" min="0" max="600" data-field="startSec" value="${escapeAttr(filmPrevisNumText(safeAction.startSec))}"></label>
+    <label>时长秒 <input type="number" step="0.05" min="0.05" max="600" data-field="durationSec" value="${escapeAttr(filmPrevisNumText(safeAction.durationSec))}"></label>
+    <label>起点 X/Z ${filmPrevisPointInputs("point", "from", ["x", "z"], safeAction.from)}</label>
+    <label>终点 X/Z ${filmPrevisPointInputs("point", "to", ["x", "z"], safeAction.to)}</label>
+    <button type="button" class="button button-ghost film-previs-row-remove" data-previs-remove>移除</button>
+  </div>`;
+}
+
+function filmPrevisPropRowHtml(name = "", rule = {}) {
+  const safeRule = rule && typeof rule === "object" ? rule : {};
+  return `<div class="film-previs-row" data-previs-row="prop">
+    <input class="film-previs-name" data-field="name" placeholder="道具名" value="${escapeAttr(name)}">
+    <label>显示 <select data-field="visible">${filmPrevisVisibleOptions(safeRule.visible)}</select></label>
+    <label>位置 X/Y/Z ${filmPrevisPointInputs("point", "position", ["x", "y", "z"], safeRule.position)}</label>
+    <label>朝向 Y° <input type="number" step="1" min="-720" max="720" data-field="rotationY" value="${escapeAttr(filmPrevisNumText(safeRule.rotationY))}"></label>
+    <button type="button" class="button button-ghost film-previs-row-remove" data-previs-remove>移除</button>
+  </div>`;
+}
+
+function filmPrevisControlFieldsHtml(scene) {
+  const previs = scene?.previs && typeof scene.previs === "object" ? scene.previs : {};
+  const blocking = previs.blocking && typeof previs.blocking === "object" ? previs.blocking : {};
+  const camera = previs.camera && typeof previs.camera === "object" ? previs.camera : {};
+  const actions = Array.isArray(previs.actions) ? previs.actions : [];
+  const props = previs.props && typeof previs.props === "object" ? previs.props : {};
+  const passers = previs.passers && typeof previs.passers === "object" ? previs.passers : {};
+  const blockingRows = Object.entries(blocking).map(([actor, rule]) => filmPrevisBlockingRowHtml(actor, rule)).join("");
+  const actionRows = actions.map((action) => filmPrevisActionRowHtml(action)).join("");
+  const propRows = Object.entries(props).map(([name, rule]) => filmPrevisPropRowHtml(name, rule)).join("");
+  const moveOptions = filmPrevisOptions([["", "沿用默认"], ...FILM_PREVIS_CAMERA_MOVES], String(camera.cameraMove || ""));
+  const shotSizeOptions = filmPrevisOptions([["", "沿用默认"], ...FILM_PREVIS_SHOT_SIZES.map((size) => [size, size])], String(camera.shotSize || ""));
+  const angleOptions = filmPrevisOptions([["", "沿用默认"], ...FILM_PREVIS_CAMERA_ANGLES], String(camera.cameraAngle || ""));
+  const passersVisible = filmPrevisVisibleOptions(passers.visible);
+  return `<section class="film-previs-control-section" data-previs-section="blocking">
+      <div class="film-previs-control-head">
+        <b>走位</b>
+        <span class="flow-card-note">x / z 为世界坐标（米）；填终点会在镜头内自动走向终点。</span>
+        <button type="button" class="button button-ghost" data-previs-add="blocking">+ 添加走位</button>
+      </div>
+      <div class="film-previs-rows" data-previs-rows="blocking">${blockingRows}</div>
+    </section>
+    <section class="film-previs-control-section" data-previs-section="camera">
+      <div class="film-previs-control-head">
+        <b>机位</b>
+        <span class="flow-card-note">p / t 为目标点；只填一组即固定机位，填终点即镜头运动。焦距优先于 FOV。</span>
+      </div>
+      <div class="film-previs-grid">
+        <label>起始机位 X/Y/Z ${filmPrevisPointInputs("camera-point", "position", ["x", "y", "z"], camera.position)}</label>
+        <label>起始目标 X/Y/Z ${filmPrevisPointInputs("camera-point", "target", ["x", "y", "z"], camera.target)}</label>
+        <label>结束机位 X/Y/Z ${filmPrevisPointInputs("camera-point", "endPosition", ["x", "y", "z"], camera.endPosition)}</label>
+        <label>结束目标 X/Y/Z ${filmPrevisPointInputs("camera-point", "endTarget", ["x", "y", "z"], camera.endTarget)}</label>
+        <label>FOV° <input type="number" step="1" min="10" max="120" data-camera-field="fov" value="${escapeAttr(filmPrevisNumText(camera.fov))}"></label>
+        <label>焦距 mm <input type="number" step="1" min="8" max="300" data-camera-field="focalLengthMm" value="${escapeAttr(filmPrevisNumText(camera.focalLengthMm))}"></label>
+        <label>运动方式 <select data-camera-field="cameraMove">${moveOptions}</select></label>
+        <label>景别 <select data-camera-field="shotSize">${shotSizeOptions}</select></label>
+        <label>机位角度 <select data-camera-field="cameraAngle">${angleOptions}</select></label>
+      </div>
+    </section>
+    <section class="film-previs-control-section" data-previs-section="actions">
+      <div class="film-previs-control-head">
+        <b>动作</b>
+        <span class="flow-card-note">设置后覆盖该角色的模板 / 镜头契约动作；可只给部分角色。</span>
+        <button type="button" class="button button-ghost" data-previs-add="action">+ 添加动作</button>
+      </div>
+      <div class="film-previs-rows" data-previs-rows="action">${actionRows}</div>
+    </section>
+    <section class="film-previs-control-section" data-previs-section="props">
+      <div class="film-previs-control-head">
+        <b>道具</b>
+        <span class="flow-card-note">按道具名覆盖显隐、位置与朝向；未填写的字段沿用默认。</span>
+        <button type="button" class="button button-ghost" data-previs-add="prop">+ 添加道具</button>
+      </div>
+      <div class="film-previs-rows" data-previs-rows="prop">${propRows}</div>
+    </section>
+    <section class="film-previs-control-section" data-previs-section="passers">
+      <div class="film-previs-control-head">
+        <b>路人</b>
+        <span class="flow-card-note">控制本镜路人数量、显隐与速度倍率（0.1–3.0）。</span>
+      </div>
+      <div class="film-previs-grid">
+        <label>显示 <select id="film-previs-passers-visible">${passersVisible}</select></label>
+        <label>数量（0–24） <input type="number" step="1" min="0" max="24" id="film-previs-passers-count" value="${escapeAttr(typeof passers.count === "number" ? String(passers.count) : "")}"></label>
+        <label>速度倍率 <input type="number" step="0.1" min="0.1" max="3" id="film-previs-passers-speed" value="${escapeAttr(filmPrevisNumText(passers.speedScale))}"></label>
+      </div>
+    </section>`;
+}
+
+function filmPrevisControlState() {
+  if (!state.film.previsControl || typeof state.film.previsControl !== "object") {
+    state.film.previsControl = { sceneId: "", busy: false, signature: "" };
+  }
+  if (typeof state.film.previsControl.sceneId !== "string") state.film.previsControl.sceneId = "";
+  return state.film.previsControl;
+}
+
+function filmPrevisSceneLabel(scene, index) {
+  const id = scene?.shotId || scene?.id || `镜 ${index + 1}`;
+  const title = String(scene?.title || scene?.summary || scene?.description || "").trim();
+  const controlled = scene?.previs && typeof scene.previs === "object" && Object.keys(scene.previs).length;
+  return `${id}${title ? ` · ${title.slice(0, 24)}` : ""}${controlled ? " · 已控制" : ""}`;
+}
+
+function filmPrevisSummaryText(previs) {
+  const parts = [];
+  const blockingCount = previs?.blocking && typeof previs.blocking === "object" ? Object.keys(previs.blocking).length : 0;
+  const cameraCount = previs?.camera && typeof previs.camera === "object" ? Object.keys(previs.camera).length : 0;
+  const actionCount = Array.isArray(previs?.actions) ? previs.actions.length : 0;
+  const propCount = previs?.props && typeof previs.props === "object" ? Object.keys(previs.props).length : 0;
+  const passerCount = previs?.passers && typeof previs.passers === "object" ? Object.keys(previs.passers).length : 0;
+  if (blockingCount) parts.push(`走位 ${blockingCount}`);
+  if (cameraCount) parts.push(`机位 ${cameraCount} 项`);
+  if (actionCount) parts.push(`动作 ${actionCount} 条`);
+  if (propCount) parts.push(`道具 ${propCount}`);
+  if (passerCount) parts.push(`路人 ${passerCount} 项`);
+  return parts.join(" / ");
+}
+
+function renderFilmPrevisControl(episode) {
+  const controlBox = $("#film-previs-control");
+  if (!controlBox) return;
+  const select = $("#film-previs-control-scene");
+  const fields = $("#film-previs-control-fields");
+  const stateEl = $("#film-previs-control-state");
+  const saveBtn = $("#film-previs-control-save");
+  const clearBtn = $("#film-previs-control-clear");
+  const scenes = (episode?.scenes || []).filter((scene) => !scene.trashed);
+  const control = filmPrevisControlState();
+  if (!scenes.some((scene) => String(scene.id || "") === control.sceneId)) {
+    control.sceneId = scenes.length ? String(scenes[0].id || "") : "";
+    control.signature = "";
+  }
+  const scene = scenes.find((item) => String(item.id || "") === control.sceneId) || null;
+  const hasOverride = Boolean(scene?.previs && typeof scene.previs === "object" && Object.keys(scene.previs).length);
+  if (select) {
+    const options = scenes.map((item, index) => (
+      `<option value="${escapeAttr(String(item.id || ""))}">${escapeHtml(filmPrevisSceneLabel(item, index))}</option>`
+    )).join("");
+    if (select.dataset.optionsSignature !== options) {
+      select.innerHTML = options;
+      select.dataset.optionsSignature = options;
+    }
+    select.value = control.sceneId;
+    select.disabled = Boolean(control.busy) || !scenes.length;
+  }
+  if (saveBtn) saveBtn.disabled = Boolean(control.busy) || !scene;
+  if (clearBtn) clearBtn.disabled = Boolean(control.busy) || !scene || !hasOverride;
+  if (stateEl) {
+    stateEl.textContent = !episode
+      ? "打开项目后可逐镜设置白模控制。"
+      : !scenes.length
+        ? "当前集还没有分镜；先到 05 分镜拆出镜头，或直接使用上方原文世界白模。"
+        : control.busy
+          ? "正在保存白模控制…"
+          : hasOverride
+            ? `本镜已设置白模控制：${filmPrevisSummaryText(scene.previs) || "已覆盖"}。`
+            : "本镜未设置覆盖；留空字段沿用镜头契约 / 原文推断。";
+  }
+  if (!fields) return;
+  if (!scene) {
+    fields.innerHTML = `<p class="flow-card-note">暂无可控制的分镜。</p>`;
+    fields.dataset.signature = "";
+    return;
+  }
+  const signature = `${episode?.id || ""}|${scene.id || ""}|${episode?.updated || ""}|${scene.updated || ""}|${JSON.stringify(scene.previs || {})}`;
+  if (fields.dataset.signature === signature) return;
+  fields.dataset.signature = signature;
+  fields.innerHTML = filmPrevisControlFieldsHtml(scene);
+}
+
+export function addFilmPrevisControlRow(kind) {
+  const builders = {
+    blocking: () => filmPrevisBlockingRowHtml(),
+    action: () => filmPrevisActionRowHtml(),
+    prop: () => filmPrevisPropRowHtml(),
+  };
+  const builder = builders[kind];
+  if (!builder) return;
+  const rows = $(`[data-previs-rows="${kind}"]`);
+  if (!rows) return;
+  rows.insertAdjacentHTML("beforeend", builder());
+}
+
+function filmPrevisReadNumber(root, selector, label) {
+  const input = root?.querySelector(selector);
+  if (!input) return null;
+  const raw = String(input.value ?? "").trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) throw new Error(`${label} 必须是数字`);
+  return value;
+}
+
+function filmPrevisReadPoint(root, dataName, pointName, axes, label) {
+  const raws = axes.map((axis) => {
+    const input = root?.querySelector(`[${dataName}="${pointName}"][data-axis="${axis}"]`);
+    return String(input?.value ?? "").trim();
+  });
+  if (raws.every((raw) => !raw)) return null;
+  if (raws.some((raw) => !raw)) {
+    throw new Error(`${label} 需同时填写 ${axes.map((axis) => axis.toUpperCase()).join(" / ")}`);
+  }
+  const values = raws.map((raw) => Number(raw));
+  if (values.some((value) => !Number.isFinite(value))) throw new Error(`${label} 必须是数字`);
+  return values;
+}
+
+function filmPrevisCollectPayload() {
+  const root = $("#film-previs-control-fields");
+  if (!root) return {};
+  const payload = {};
+
+  const blocking = {};
+  root.querySelectorAll('[data-previs-row="blocking"]').forEach((row) => {
+    const actor = String(row.querySelector('[data-field="actor"]')?.value || "").trim();
+    const start = filmPrevisReadPoint(row, "data-point", "start", ["x", "z"], "走位起点");
+    const end = filmPrevisReadPoint(row, "data-point", "end", ["x", "z"], "走位终点");
+    const facing = filmPrevisReadPoint(row, "data-point", "facing", ["x", "z"], "走位朝向");
+    if (!actor) {
+      if (start || end || facing) throw new Error("走位行缺少角色名");
+      return;
+    }
+    const rule = {};
+    if (start) rule.start = start;
+    if (end) rule.end = end;
+    if (facing) rule.facing = facing;
+    if (!Object.keys(rule).length) throw new Error(`角色「${actor}」的走位至少填写起点 / 终点 / 朝向之一`);
+    blocking[actor] = rule;
+  });
+  if (Object.keys(blocking).length) payload.blocking = blocking;
+
+  const camera = {};
+  for (const [pointName, label] of [
+    ["position", "起始机位"],
+    ["target", "起始目标"],
+    ["endPosition", "结束机位"],
+    ["endTarget", "结束目标"],
+  ]) {
+    const point = filmPrevisReadPoint(root, "data-camera-point", pointName, ["x", "y", "z"], label);
+    if (point) camera[pointName] = point;
+  }
+  const fov = filmPrevisReadNumber(root, '[data-camera-field="fov"]', "FOV");
+  if (fov !== null) camera.fov = fov;
+  const focal = filmPrevisReadNumber(root, '[data-camera-field="focalLengthMm"]', "焦距");
+  if (focal !== null) camera.focalLengthMm = focal;
+  for (const [key, label] of [
+    ["cameraMove", "运动方式"],
+    ["shotSize", "景别"],
+    ["cameraAngle", "机位角度"],
+  ]) {
+    const value = String(root.querySelector(`[data-camera-field="${key}"]`)?.value || "").trim();
+    if (value) camera[key] = value;
+  }
+  if (Object.keys(camera).length) payload.camera = camera;
+
+  const actions = [];
+  root.querySelectorAll('[data-previs-row="action"]').forEach((row) => {
+    const actor = String(row.querySelector('[data-field="actor"]')?.value || "").trim();
+    const action = String(row.querySelector('[data-field="action"]')?.value || "").trim();
+    const anyInput = Array.from(row.querySelectorAll("input")).some((input) => String(input.value || "").trim());
+    if (!actor && !action && !anyInput) return;
+    if (!actor) throw new Error("动作行缺少角色名");
+    if (!action) throw new Error(`角色「${actor}」的动作行缺少动作`);
+    const item = { actor, action };
+    const startSec = filmPrevisReadNumber(row, '[data-field="startSec"]', "动作开始秒");
+    if (startSec !== null) item.startSec = startSec;
+    const durationSec = filmPrevisReadNumber(row, '[data-field="durationSec"]', "动作时长秒");
+    if (durationSec !== null) item.durationSec = durationSec;
+    const from = filmPrevisReadPoint(row, "data-point", "from", ["x", "z"], "动作起点");
+    if (from) item.from = from;
+    const to = filmPrevisReadPoint(row, "data-point", "to", ["x", "z"], "动作终点");
+    if (to) item.to = to;
+    actions.push(item);
+  });
+  if (actions.length) payload.actions = actions;
+
+  const props = {};
+  root.querySelectorAll('[data-previs-row="prop"]').forEach((row) => {
+    const name = String(row.querySelector('[data-field="name"]')?.value || "").trim();
+    const visibleRaw = String(row.querySelector('[data-field="visible"]')?.value || "");
+    const position = filmPrevisReadPoint(row, "data-point", "position", ["x", "y", "z"], "道具位置");
+    const rotationY = filmPrevisReadNumber(row, '[data-field="rotationY"]', "道具朝向");
+    if (!name && !visibleRaw && !position && rotationY === null) return;
+    if (!name) throw new Error("道具行缺少道具名");
+    const rule = {};
+    if (visibleRaw === "true") rule.visible = true;
+    else if (visibleRaw === "false") rule.visible = false;
+    if (position) rule.position = position;
+    if (rotationY !== null) rule.rotationY = rotationY;
+    if (!Object.keys(rule).length) throw new Error(`道具「${name}」至少填写显示状态 / 位置 / 朝向之一`);
+    props[name] = rule;
+  });
+  if (Object.keys(props).length) payload.props = props;
+
+  const passersVisible = String($("#film-previs-passers-visible")?.value || "");
+  const passersCount = filmPrevisReadNumber(root, "#film-previs-passers-count", "路人数量");
+  if (passersCount !== null && (!Number.isInteger(passersCount) || passersCount < 0 || passersCount > 24)) {
+    throw new Error("路人数量需为 0 到 24 的整数");
+  }
+  const passersSpeed = filmPrevisReadNumber(root, "#film-previs-passers-speed", "路人速度倍率");
+  if (passersSpeed !== null && (passersSpeed < 0.1 || passersSpeed > 3)) {
+    throw new Error("路人速度倍率需在 0.1 到 3.0 之间");
+  }
+  const passers = {};
+  if (passersVisible === "true") passers.visible = true;
+  else if (passersVisible === "false") passers.visible = false;
+  if (passersCount !== null) passers.count = passersCount;
+  if (passersSpeed !== null) passers.speedScale = passersSpeed;
+  if (Object.keys(passers).length) payload.passers = passers;
+
+  return payload;
+}
+
+function filmPrevisApplyResult(data, episodeId) {
+  if (!data || String(state.film.episode?.id || "") !== String(episodeId)) return false;
+  if (data.episode) state.film.episode = data.episode;
+  const control = filmPrevisControlState();
+  if (data.sceneId) control.sceneId = String(data.sceneId);
+  control.signature = "";
+  return true;
+}
+
+export async function saveFilmScenePrevis() {
+  const episode = state.film.episode;
+  if (!episode?.id) return;
+  const control = filmPrevisControlState();
+  const sceneId = control.sceneId || String($("#film-previs-control-scene")?.value || "");
+  if (!sceneId) {
+    toast("请先选择要控制的分镜。", "info", 5000);
+    return;
+  }
+  let payload;
+  try {
+    payload = filmPrevisCollectPayload();
+  } catch (error) {
+    toast(error.message || "白模控制格式不正确", "error", 6500);
+    return;
+  }
+  if (!Object.keys(payload).length) {
+    toast("没有填写任何白模控制；如需取消覆盖请点「清除本镜覆盖」。", "info", 5500);
+    return;
+  }
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+  }
+  const episodeId = episode.id;
+  control.busy = true;
+  renderFilmPrevisControl(state.film.episode);
+  try {
+    const data = await api(
+      `/api/episodes/${encodeURIComponent(episodeId)}/scenes/${encodeURIComponent(sceneId)}/previs`,
+      { method: "PUT", body: { previs: payload } },
+    );
+    if (!filmPrevisApplyResult(data, episodeId)) return;
+    const summary = filmPrevisSummaryText(data.previs || {});
+    toast(
+      `已保存 ${sceneId} 白模控制${summary ? `：${summary}` : ""}。请回上方按最新原文更新并重建世界工程。`,
+      "success",
+      7000,
+    );
+    await refreshFilmPrevis(episodeId);
+  } catch (error) {
+    toast(error.message || "保存白模控制失败", "error", 7500);
+  } finally {
+    control.busy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFlowCards(state.film.episode);
+    }
+  }
+}
+
+export async function clearFilmScenePrevis() {
+  const episode = state.film.episode;
+  if (!episode?.id) return;
+  const control = filmPrevisControlState();
+  const sceneId = control.sceneId || String($("#film-previs-control-scene")?.value || "");
+  if (!sceneId) return;
+  if (state.film.dirty) {
+    const saved = await saveFilmStoryboard(true);
+    if (!saved) return;
+  }
+  const episodeId = episode.id;
+  control.busy = true;
+  renderFilmPrevisControl(state.film.episode);
+  try {
+    const data = await api(
+      `/api/episodes/${encodeURIComponent(episodeId)}/scenes/${encodeURIComponent(sceneId)}/previs`,
+      { method: "DELETE" },
+    );
+    if (!filmPrevisApplyResult(data, episodeId)) return;
+    toast(`已清除 ${sceneId} 的白模控制覆盖；该镜恢复按镜头契约 / 原文推断生成。`, "success", 6500);
+    await refreshFilmPrevis(episodeId);
+  } catch (error) {
+    toast(error.message || "清除白模控制失败", "error", 7500);
+  } finally {
+    control.busy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFlowCards(state.film.episode);
+    }
+  }
+}
+
 function renderFilmWorldPrevis(episode, current, { busy, engine, engineOk }) {
   const summary = $("#film-previs-world-summary");
   if (!summary) return;
@@ -3453,6 +3938,7 @@ function renderFilmWorldPrevis(episode, current, { busy, engine, engineOk }) {
     text = parts.join("｜");
   }
   if (summary.textContent !== text) summary.textContent = text;
+  renderFilmPrevisControl(episode);
 
   if (openBtn) {
     openBtn.hidden = !available;
@@ -4702,6 +5188,7 @@ export async function openFilmEpisode(episodeId) {
     state.film.animatic = null;
     state.film.previs = null;
     state.film.previsBusy = false;
+    state.film.previsControl = { sceneId: "", busy: false, signature: "" };
     state.film.worldVideo = null;
     state.film.worldVideoBusy = false;
     await syncFilmAnimaticState(data.episode.id);

@@ -100,6 +100,7 @@
 | POST | `/api/episodes/{id}/scenes/{sceneId}/keyframes` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/keyframes/reorder` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/pose` |
+| GET/POST/PUT/DELETE | `/api/episodes/{id}/scenes/{sceneId}/previs` |
 | GET/POST/PUT | `/api/episodes/{id}/scenes/{sceneId}/reference-pack` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/reference-pack/reroll` |
 | POST | `/api/episodes/{id}/scenes/{sceneId}/reference-pack/review` |

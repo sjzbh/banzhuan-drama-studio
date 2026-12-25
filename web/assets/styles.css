@@ -5993,6 +5993,23 @@ textarea.source-reader-text:focus { border-color: var(--line-strong); }
 }
 .film-previs-meta { margin: 0; color: var(--muted-dim); font-family: var(--mono); font-size: 9px; line-height: 1.6; word-break: break-all; }
 .film-previs-world { margin-top: 4px; padding-top: 10px; border-top: 1px dashed var(--line-soft); display: flex; flex-direction: column; gap: 9px; }
+.film-previs-control { border: 1px solid var(--line-soft); border-radius: 10px; background: var(--panel-raised); padding: 8px 10px; }
+.film-previs-control > summary { cursor: pointer; font-weight: 600; color: var(--paper-bright); }
+.film-previs-control-body { display: flex; flex-direction: column; gap: 9px; margin-top: 9px; }
+.film-previs-control-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.film-previs-control-scene { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.film-previs-control-scene select { max-width: 320px; }
+.film-previs-control-section { border-top: 1px dashed var(--line-soft); padding-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.film-previs-control-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.film-previs-control-head .flow-card-note { flex: 1 1 220px; margin: 0; }
+.film-previs-rows { display: flex; flex-direction: column; gap: 6px; }
+.film-previs-row, .film-previs-grid { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 12px; }
+.film-previs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 7px 10px; }
+.film-previs-row label, .film-previs-grid label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.film-previs-row input, .film-previs-row select, .film-previs-grid input, .film-previs-grid select { width: auto; max-width: 100%; padding: 4px 6px; font-size: 12px; }
+.film-previs-row input[type="number"], .film-previs-grid input[type="number"] { width: 74px; }
+.film-previs-row .film-previs-name { width: 110px; }
+.film-previs-row-remove { padding: 3px 7px; font-size: 12px; }
 .film-world-video { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line-soft); display: flex; flex-direction: column; gap: 8px; }
 .film-world-video-actions { justify-content: flex-start; }
 .film-world-video-summary { max-width: none; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }

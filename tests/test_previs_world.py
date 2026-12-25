@@ -20,6 +20,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from darkroom import previs, previs_video, previs_world
+from darkroom.config import Config
+from darkroom.pipeline import EpisodeService
+from darkroom.store import Library
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_FIXTURE = ROOT / "tests" / "golden" / "fixture"
@@ -564,6 +567,431 @@ class WorldStoryboardControlTests(unittest.TestCase):
         self.assertTrue(scene["engineCameraMove"])
 
 
+class PrevisOverrideNormalizeTests(unittest.TestCase):
+    def test_valid_override_normalizes_and_rounds(self) -> None:
+        raw = {
+            "blocking": {"莉娜": {"start": [1.23456, -2.34567], "end": [3, 4], "facing": [0, -1]}},
+            "camera": {
+                "position": [0.5, 1.8, 8.0],
+                "target": [0.0, 1.4, 0.0],
+                "endPosition": [0.5, 1.8, 5.0],
+                "endTarget": [0.0, 1.4, 0.0],
+                "fov": 42,
+                "focalLengthMm": 50,
+                "cameraMove": "push_in",
+                "shotSize": "近景",
+                "cameraAngle": "side",
+            },
+            "actions": [
+                {
+                    "actor": "莉娜",
+                    "action": "receive",
+                    "startSec": 0.2,
+                    "durationSec": 0.8,
+                    "from": [1, 2],
+                    "to": [3, 4],
+                }
+            ],
+            "props": {"黑面包": {"visible": True, "position": [0.0, 1.0, 0.0], "rotationY": 30}},
+            "passers": {"visible": True, "count": 4, "speedScale": 1.2},
+        }
+        normalized = previs_world.normalize_previs_override(raw)
+        self.assertEqual(normalized["blocking"]["莉娜"]["start"], [1.235, -2.346])
+        self.assertEqual(normalized["blocking"]["莉娜"]["end"], [3.0, 4.0])
+        self.assertEqual(normalized["camera"]["fov"], 42.0)
+        self.assertEqual(normalized["camera"]["cameraMove"], "push_in")
+        self.assertEqual(normalized["camera"]["shotSize"], "近景")
+        self.assertEqual(normalized["camera"]["cameraAngle"], "side")
+        self.assertEqual(normalized["actions"][0]["action"], "receive")
+        self.assertEqual(normalized["actions"][0]["startSec"], 0.2)
+        self.assertEqual(normalized["props"]["黑面包"]["visible"], True)
+        self.assertEqual(normalized["props"]["黑面包"]["rotationY"], 30.0)
+        self.assertEqual(normalized["passers"], {"visible": True, "count": 4, "speedScale": 1.2})
+        self.assertEqual(previs_world.normalize_previs_override({}), {})
+
+    def test_rejects_invalid_overrides(self) -> None:
+        cases = [
+            {"unknown": {}},
+            {"blocking": {"": {"start": [0, 0]}}},
+            {"blocking": {"莉娜": {}}},
+            {"blocking": {"莉娜": {"start": [1]}}},
+            {"blocking": {"莉娜": {"start": [1, "x"]}}},
+            {"blocking": {"莉娜": {"start": [True, 0]}}},
+            {"blocking": {"莉娜": {"jump": [0, 0]}}},
+            {"camera": {"position": [0, 0.1, 0]}},
+            {"camera": {"fov": True}},
+            {"camera": {"fov": 9}},
+            {"camera": {"focalLengthMm": 301}},
+            {"camera": {"cameraMove": "zoom"}},
+            {"camera": {"shotSize": "不存在"}},
+            {"camera": {"cameraAngle": "sideways"}},
+            {"camera": {}},
+            {"actions": "x"},
+            {"actions": [{"actor": "", "action": "walk"}]},
+            {"actions": [{"actor": "莉娜", "action": "fly"}]},
+            {"actions": [{"actor": "莉娜", "action": "walk", "startSec": -0.1}]},
+            {"actions": [{"actor": "莉娜", "action": "walk", "durationSec": 0.01}]},
+            {"actions": [{"actor": "莉娜", "action": "walk", "extra": 1}]},
+            {"actions": [{"actor": "莉娜", "action": "walk"}] * 25},
+            {"props": {"黑面包": {}}},
+            {"props": {"": {"visible": True}}},
+            {"props": {"黑面包": {"visible": "yes"}}},
+            {"props": {"黑面包": {"position": [0, 31, 0]}}},
+            {"props": {"黑面包": {"rotationY": 721}}},
+            {"props": {"黑面包": {"scale": 2}}},
+            {"passers": {}},
+            {"passers": {"count": 25}},
+            {"passers": {"count": 2.5}},
+            {"passers": {"count": True}},
+            {"passers": {"speedScale": 0.05}},
+            {"passers": {"visible": 1}},
+            {"passers": {"foo": 1}},
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    previs_world.normalize_previs_override(raw)
+        for raw in (None, [], "x", 3):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    previs_world.normalize_previs_override(raw)
+
+
+class WorldPrevisOverrideTests(unittest.TestCase):
+    def _override_episode(self) -> dict:
+        episode = storyboard_episode()
+        episode["scenes"][0]["previs"] = {
+            "blocking": {
+                "莉娜": {"start": [2.0, -4.0], "end": [4.0, -6.0], "facing": [0.0, -1.0]},
+                "面包商贩": {"start": [-2.0, -3.0], "facing": [2.0, -4.0]},
+            },
+            "camera": {
+                "position": [1.0, 2.0, -1.0],
+                "target": [0.0, 1.4, 0.0],
+                "endPosition": [1.5, 2.2, -2.0],
+                "endTarget": [0.0, 1.4, 0.0],
+                "fov": 40,
+                "cameraMove": "pull_out",
+                "shotSize": "特写",
+                "cameraAngle": "low_angle",
+            },
+            "actions": [
+                {"actor": "莉娜", "action": "receive", "startSec": 0.3, "durationSec": 1.0},
+                {
+                    "actor": "莉娜",
+                    "action": "walk",
+                    "startSec": 1.5,
+                    "durationSec": 2.0,
+                    "from": [2.0, -4.0],
+                    "to": [4.0, -6.0],
+                },
+            ],
+            "props": {
+                "黑面包": {"visible": False, "position": [1.0, 1.2, 2.0], "rotationY": 45},
+                "显示面板": {"visible": True, "position": [2.0, 1.5, 3.0], "rotationY": -30},
+            },
+            "passers": {"visible": False},
+        }
+        episode["scenes"][1]["previs"] = {
+            "blocking": {
+                "莉娜": {"start": [0.0, 0.0], "end": [2.0, 0.0]},
+                "面包商贩": {"start": [1.0, 1.0]},
+            },
+            "camera": {"focalLengthMm": 24},
+            "passers": {"count": 2, "speedScale": 0.5},
+        }
+        return episode
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.episode = cls("test_override_beats_storyboard_contract_for_all_five_fields")._override_episode()
+        cls.chapter = cls.episode.get("chapter", "")
+        cls.payload = previs_world.build_world_payload(cls.episode, cls.chapter, now_ms=0)
+        cls.project = cls.payload["project"]
+        cls.meta = cls.payload["meta"]
+        cls.plan = cls.project["plans"][0]
+        cls.names = {item["id"]: item["name"] for item in cls.project["elements"]}
+
+    def _element_id(self, name: str) -> str:
+        return next(key for key, value in self.names.items() if value == name)
+
+    def test_override_beats_storyboard_contract_for_all_five_fields(self) -> None:
+        self.assertEqual(previs.validate_project(self.project), [])
+        self.assertEqual(self.meta["previsOverrideCount"], 2)
+        self.assertEqual(self.payload["plan"]["previsOverrideCount"], 2)
+        self.assertIn("白模控制覆盖 2 镜", self.plan["summary"])
+        self.assertEqual(self.meta["world"]["previsOverrideCount"], 2)
+        self.assertEqual(self.meta["warnings"], [])
+
+        scenes = self.meta["scenes"]
+        shots = self.plan["shots"]
+        self.assertEqual([scene["previsControlled"] for scene in scenes], [True, True, False])
+        self.assertEqual(
+            scenes[0]["previsFields"],
+            ["blocking", "camera", "actions", "props", "passers"],
+        )
+        self.assertEqual(scenes[1]["previsFields"], ["blocking", "camera", "passers"])
+        self.assertEqual(scenes[0]["passerCount"], 0)
+        self.assertEqual(scenes[1]["passerCount"], 2)
+        self.assertIn("白模控制覆盖", shots[0]["notes"])
+        self.assertIn("白模控制覆盖", shots[1]["notes"])
+        self.assertNotIn("白模控制覆盖", shots[2]["notes"])
+
+        lead_id = self._element_id("莉娜")
+        vendor_id = self._element_id("面包商贩")
+        states0 = shots[0]["elementStates"]
+        self.assertEqual(states0[lead_id]["position"], {"x": 2.0, "y": 0.0, "z": -4.0})
+        self.assertEqual(states0[vendor_id]["position"], {"x": -2.0, "y": 0.0, "z": -3.0})
+        self.assertEqual(
+            states0[lead_id]["rotationDeg"]["y"],
+            previs_world._yaw_between((2.0, -4.0), (0.0, -1.0)),
+        )
+        self.assertEqual(
+            states0[vendor_id]["rotationDeg"]["y"],
+            previs_world._yaw_between((-2.0, -3.0), (2.0, -4.0)),
+        )
+        passer_ids = [key for key in self.names if key.startswith("passer-")]
+        self.assertTrue(all(states0[key]["visible"] is False for key in passer_ids))
+        self.assertEqual(
+            sum(1 for key in passer_ids if shots[1]["elementStates"][key]["visible"]),
+            2,
+        )
+
+        lead_actions = [clip["action"] for clip in shots[0]["actions"] if clip["elementId"] == lead_id]
+        self.assertEqual(lead_actions, ["receive", "walk"])
+        first_clip = next(
+            clip for clip in shots[0]["actions"]
+            if clip["elementId"] == lead_id and clip["action"] == "receive"
+        )
+        self.assertEqual(first_clip["startSec"], 0.3)
+        self.assertEqual(first_clip["durationSec"], 1.0)
+        walk_clip = next(
+            clip for clip in shots[0]["actions"]
+            if clip["elementId"] == lead_id and clip["action"] == "walk"
+        )
+        self.assertEqual((walk_clip["startSec"], walk_clip["durationSec"]), (1.5, 2.0))
+        self.assertEqual((walk_clip["from"]["x"], walk_clip["from"]["z"]), (2.0, -4.0))
+        self.assertEqual((walk_clip["to"]["x"], walk_clip["to"]["z"]), (4.0, -6.0))
+        self.assertEqual(scenes[0]["action"], "receive")
+
+        bread_id = self._element_id("黑面包")
+        panel_id = self._element_id("显示面板")
+        self.assertFalse(states0[bread_id]["visible"])
+        self.assertEqual(states0[bread_id]["position"], {"x": 1.0, "y": 1.2, "z": 2.0})
+        self.assertEqual(states0[bread_id]["rotationDeg"]["y"], 45.0)
+        self.assertTrue(states0[panel_id]["visible"])
+        self.assertEqual(states0[panel_id]["position"], {"x": 2.0, "y": 1.5, "z": 3.0})
+        self.assertEqual(states0[panel_id]["rotationDeg"]["y"], -30.0)
+        self.assertIn("显示面板", scenes[0]["props"])
+
+        card_shot = shots[0]
+        self.assertEqual(card_shot["position"], {"x": 1.0, "y": 2.0, "z": -1.0})
+        self.assertEqual(card_shot["target"], {"x": 0.0, "y": 1.4, "z": 0.0})
+        self.assertEqual(card_shot["cameraMove"], "pull")
+        self.assertEqual(card_shot["shotScale"], previs.SHOT_SCALES["特写"])
+        self.assertEqual(len(card_shot["cameraKeyframes"]), 2)
+        self.assertTrue(all(frame["source"] == "previs" for frame in card_shot["cameraKeyframes"]))
+        self.assertEqual(card_shot["cameraKeyframes"][-1]["position"], {"x": 1.5, "y": 2.2, "z": -2.0})
+        self.assertEqual(card_shot["cameraKeyframes"][0]["fov"], 40.0)
+        self.assertEqual(scenes[0]["shotSize"], "特写")
+        self.assertEqual(scenes[0]["cameraAngle"], "low_angle")
+        self.assertEqual(scenes[0]["cameraMove"], "pull_out")
+        self.assertEqual(scenes[0]["engineCameraMove"], "pull")
+        self.assertEqual(scenes[0]["fov"], 40.0)
+        self.assertEqual(scenes[0]["focalLengthMm"], previs_world._focal_from_fov(40.0, "16:9"))
+
+        # 第二镜：只改焦距也会按新的光学参数和自动走位重建；override 新增角色强制可见
+        states1 = shots[1]["elementStates"]
+        self.assertTrue(states1[vendor_id]["visible"])
+        self.assertEqual(states1[vendor_id]["position"], {"x": 1.0, "y": 0.0, "z": 1.0})
+        self.assertIn("面包商贩", scenes[1]["cast"])
+        lead_actions1 = [clip["action"] for clip in shots[1]["actions"] if clip["elementId"] == lead_id]
+        self.assertEqual(lead_actions1, ["raise-hand", "walk"])
+        auto_walk = next(
+            clip for clip in shots[1]["actions"]
+            if clip["elementId"] == lead_id and clip["action"] == "walk"
+        )
+        self.assertEqual(auto_walk["action"], "walk")
+        self.assertEqual(auto_walk["startSec"], 0.0)
+        self.assertAlmostEqual(auto_walk["durationSec"], 5.0)
+        self.assertEqual((auto_walk["from"]["x"], auto_walk["from"]["z"]), (0.0, 0.0))
+        self.assertEqual((auto_walk["to"]["x"], auto_walk["to"]["z"]), (2.0, 0.0))
+        self.assertEqual(scenes[1]["action"], "walk")
+        self.assertEqual(shots[1]["cameraMove"], "static")
+        self.assertEqual(scenes[1]["cameraMove"], "fixed")
+        self.assertEqual(scenes[1]["engineCameraMove"], "static")
+        self.assertEqual(scenes[1]["focalLengthMm"], 24.0)
+        self.assertEqual(shots[1]["cameraKeyframes"][0]["fov"], previs._fov_from_focal(24.0, "16:9"))
+        self.assertEqual(scenes[1]["fov"], previs._fov_from_focal(24.0, "16:9"))
+
+    def test_invalid_stored_override_is_ignored_with_warning(self) -> None:
+        episode = storyboard_episode()
+        episode["scenes"][0]["previs"] = {"camera": {"fov": 999}}
+        payload = previs_world.build_world_payload(episode, episode["chapter"], now_ms=0)
+        self.assertEqual(previs.validate_project(payload["project"]), [])
+        self.assertEqual(payload["meta"]["previsOverrideCount"], 0)
+        self.assertEqual(payload["meta"]["world"]["previsOverrideCount"], 0)
+        self.assertTrue(any("白模控制已忽略" in warning for warning in payload["meta"]["warnings"]))
+        scene = payload["meta"]["scenes"][0]
+        self.assertFalse(scene["previsControlled"])
+        self.assertEqual(scene["previs"], {})
+        self.assertEqual(scene["previsFields"], [])
+        self.assertNotIn("白模控制覆盖", payload["project"]["plans"][0]["shots"][0]["notes"])
+
+    def test_blocking_end_replaces_contract_moving_action(self) -> None:
+        episode = storyboard_episode()
+        scene = episode["scenes"][0]
+        scene["action"] = "莉娜走向长街"
+        scene["contract"]["action"]["main"] = "莉娜走向长街"
+        scene["previs"] = {"blocking": {"莉娜": {"start": [2.0, -4.0], "end": [4.0, -6.0]}}}
+        payload = previs_world.build_world_payload(episode, episode["chapter"], now_ms=0)
+        self.assertEqual(previs.validate_project(payload["project"]), [])
+        lead_id = next(
+            item["id"] for item in payload["project"]["elements"] if item["name"] == "莉娜"
+        )
+        lead_actions = [
+            clip for clip in payload["project"]["plans"][0]["shots"][0]["actions"]
+            if clip["elementId"] == lead_id
+        ]
+        self.assertEqual([clip["action"] for clip in lead_actions], ["walk"])
+        self.assertEqual(
+            (lead_actions[0]["from"]["x"], lead_actions[0]["from"]["z"]), (2.0, -4.0)
+        )
+        self.assertEqual(
+            (lead_actions[0]["to"]["x"], lead_actions[0]["to"]["z"]), (4.0, -6.0)
+        )
+
+    def test_override_digest_stale_and_hidden_scenes(self) -> None:
+        base_digest = previs_world.build_world_payload(
+            storyboard_episode(), storyboard_episode()["chapter"], now_ms=0
+        )["meta"]["sourceDigest"]
+        hidden = storyboard_episode(
+            extra_scenes=[
+                {
+                    "id": "sc-hidden",
+                    "title": "未勾选镜头",
+                    "selected": False,
+                    "duration": 6.0,
+                    "location": "长街",
+                    "action": "莉娜挥手",
+                    "previs": {"passers": {"count": 0}},
+                },
+                {
+                    "id": "sc-trashed",
+                    "title": "回收站镜头",
+                    "selected": True,
+                    "trashed": True,
+                    "duration": 6.0,
+                    "location": "长街",
+                    "action": "莉娜奔跑",
+                    "previs": {"camera": {"fov": 30}},
+                },
+            ]
+        )
+        hidden_payload = previs_world.build_world_payload(hidden, hidden["chapter"], now_ms=0)
+        self.assertEqual(hidden_payload["meta"]["sourceDigest"], base_digest)
+        self.assertEqual(hidden_payload["meta"]["previsOverrideCount"], 0)
+
+        episode = self._override_episode()
+        with tempfile.TemporaryDirectory(prefix="darkroom-world-override-") as td:
+            out = Path(td) / "world"
+            created = previs_world.write_world_project(out, episode, self.chapter, now_ms=0)
+            self.assertTrue(created["written"])
+            ready = previs_world.world_state(episode, self.chapter, out)
+            self.assertEqual(ready["status"], "ready")
+            self.assertFalse(ready["stale"])
+            self.assertEqual(ready["previsOverrideCount"], 2)
+            self.assertEqual(ready["world"]["previsOverrideCount"], 2)
+
+            changed = json.loads(json.dumps(episode))
+            changed["scenes"][0]["previs"]["passers"] = {"visible": True, "count": 3}
+            changed_meta = previs_world.build_world_payload(
+                changed, changed["chapter"], now_ms=0
+            )["meta"]
+            self.assertNotEqual(changed_meta["sourceDigest"], self.meta["sourceDigest"])
+            stale = previs_world.world_state(changed, self.chapter, out)
+            self.assertEqual(stale["status"], "stale")
+            self.assertTrue(stale["stale"])
+            self.assertEqual(stale["digest"], self.meta["sourceDigest"])
+            self.assertEqual(stale["currentDigest"], changed_meta["sourceDigest"])
+            self.assertEqual(stale["previsOverrideCount"], 2)
+
+            rebuilt = previs_world.write_world_project(out, changed, self.chapter, now_ms=0)
+            self.assertTrue(rebuilt["written"])
+            self.assertTrue(rebuilt["backup"].startswith("backups/"))
+            refreshed = previs_world.world_state(changed, self.chapter, out)
+            self.assertEqual(refreshed["status"], "ready")
+            self.assertEqual(refreshed["previsOverrideCount"], 2)
+
+
+class WorldPrevisSceneServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="darkroom-world-scene-svc-")
+        self.vault = Path(self.tmp.name) / "vault"
+        shutil.copytree(GOLDEN_FIXTURE, self.vault, ignore=shutil.ignore_patterns(".DS_Store"))
+        self.config = Config(self.vault)
+        self.library = Library(self.config)
+        self.service = EpisodeService(self.config, self.library)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_scene_previs_roundtrip_clear_and_reject(self) -> None:
+        initial = self.service.scene_previs("ep-golden", "s1")
+        self.assertEqual(initial["episodeId"], "ep-golden")
+        self.assertEqual(initial["sceneId"], "s1")
+        self.assertEqual(initial["previs"], {})
+        self.assertFalse(initial["hasOverride"])
+
+        payload = {
+            "camera": {"fov": 42, "cameraMove": "push_in"},
+            "blocking": {"织雪": {"start": [1, 2], "end": [3, 4]}},
+            "passers": {"count": 1},
+        }
+        saved = self.service.update_scene_previs("ep-golden", "s1", {"previs": payload})
+        self.assertTrue(saved["hasOverride"])
+        scene = next(item for item in saved["episode"]["scenes"] if item["id"] == "s1")
+        self.assertEqual(scene["previs"]["camera"]["fov"], 42.0)
+        self.assertEqual(scene["previs"]["camera"]["cameraMove"], "push_in")
+        self.assertEqual(scene["previs"]["blocking"]["织雪"]["start"], [1.0, 2.0])
+        self.assertEqual(scene["previs"]["passers"], {"count": 1})
+        self.assertTrue(scene.get("updated"))
+        stored = self.service._load("ep-golden")
+        stored_scene = next(item for item in stored["scenes"] if item["id"] == "s1")
+        self.assertEqual(stored_scene["previs"]["camera"]["fov"], 42.0)
+        fetched = self.service.scene_previs("ep-golden", "s1")
+        self.assertTrue(fetched["hasOverride"])
+        self.assertEqual(fetched["previs"]["camera"]["fov"], 42.0)
+
+        with self.assertRaises(ValueError) as bad:
+            self.service.update_scene_previs("ep-golden", "s1", {"camera": {"fov": 999}})
+        self.assertIn("camera.fov", str(bad.exception))
+        with self.assertRaises(ValueError) as not_object:
+            self.service.update_scene_previs("ep-golden", "s1", "不是对象")
+        self.assertIn("必须是 JSON 对象", str(not_object.exception))
+        unchanged = self.service.scene_previs("ep-golden", "s1")
+        self.assertEqual(unchanged["previs"]["camera"]["fov"], 42.0)
+        with self.assertRaises(KeyError):
+            self.service.scene_previs("ep-golden", "missing")
+        with self.assertRaises(KeyError):
+            self.service.update_scene_previs("ep-golden", "missing", {"passers": {"count": 0}})
+
+        for empty in (None, "", {}):
+            with self.subTest(empty=empty):
+                cleared = self.service.update_scene_previs("ep-golden", "s1", empty)
+                self.assertFalse(cleared["hasOverride"])
+                scene_cleared = next(item for item in cleared["episode"]["scenes"] if item["id"] == "s1")
+                self.assertIn(scene_cleared.get("previs"), (None, {}))
+                stored = self.service._load("ep-golden")
+                stored_scene = next(item for item in stored["scenes"] if item["id"] == "s1")
+                self.assertIn(stored_scene.get("previs"), (None, {}))
+                if empty != {}:
+                    updated = self.service.update_scene_previs(
+                        "ep-golden", "s1", {"previs": payload}
+                    )
+                    self.assertTrue(updated["hasOverride"])
+
+
 class WorldStateLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="darkroom-world-state-")
@@ -841,26 +1269,52 @@ class WorldFrontendMarkupTests(unittest.TestCase):
             "film-previs-world-stage",
             "film-previs-world-new-window",
             "原文世界白模",
+            "film-previs-control",
+            "film-previs-control-scene",
+            "film-previs-control-save",
+            "film-previs-control-clear",
+            "film-previs-control-fields",
+            "白模控制",
         ):
             self.assertIn(marker, index_html)
         for marker in (
             "renderFilmWorldPrevis",
             "openFilmWorldPrevis",
             "stopFilmWorldPrevis",
+            "renderFilmPrevisControl",
+            "saveFilmScenePrevis",
+            "clearFilmScenePrevis",
+            "addFilmPrevisControlRow",
+            "filmPrevisCollectPayload",
             "/previs/world",
             "/rebuild",
             "/previs/world/stop",
+            "/scenes/${encodeURIComponent(sceneId)}/previs",
+            "filmPrevisControl",
         ):
             self.assertIn(marker, film_js)
         for marker in (
             "openFilmWorldPrevis",
             "stopFilmWorldPrevis",
+            "saveFilmScenePrevis",
+            "clearFilmScenePrevis",
+            "addFilmPrevisControlRow",
             "#film-previs-world-open",
             "#film-previs-world-rebuild",
             "#film-previs-world-stop",
+            "#film-previs-control-scene",
+            "#film-previs-control-save",
+            "#film-previs-control-clear",
+            "#film-previs-control-fields",
+            "data-previs-add",
+            "data-previs-remove",
         ):
             self.assertIn(marker, events_js)
         self.assertIn(".film-previs-world", styles_css)
+        self.assertIn(".film-previs-control", styles_css)
+        store_js = (ROOT / "web" / "assets" / "modules" / "store.js").read_text(encoding="utf-8")
+        self.assertIn("previsControl", store_js)
+        self.assertIn("filmPrevisControl", film_js)
 
 
 class WorldPrevisApiTests(unittest.TestCase):
@@ -876,6 +1330,11 @@ class WorldPrevisApiTests(unittest.TestCase):
             json.dumps(episode, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         (cls.vault / "chapters" / "ep0001.md").write_text(episode["chapter"], encoding="utf-8")
+        story = storyboard_episode()
+        story["id"] = "ep-story"
+        (cls.vault / "episodes" / "ep-story.json").write_text(
+            json.dumps(story, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         cls.port = free_port()
         env = os.environ.copy()
         env.update(
@@ -1023,6 +1482,85 @@ class WorldPrevisApiTests(unittest.TestCase):
             self.assertFalse(stopped["previs"]["world"]["stage"]["running"])
         finally:
             self.request("POST", "/api/episodes/ep0001/previs/world/stop", {})
+
+    def test_03_scene_previs_override_api_roundtrip(self) -> None:
+        status, initial = self.request("GET", "/api/episodes/ep-story/scenes/sc1/previs")
+        self.assertEqual(status, 200)
+        self.assertEqual(initial["episodeId"], "ep-story")
+        self.assertEqual(initial["sceneId"], "sc1")
+        self.assertEqual(initial["previs"], {})
+        self.assertFalse(initial["hasOverride"])
+
+        payload = {
+            "camera": {
+                "position": [1.0, 2.0, -1.0],
+                "target": [0.0, 1.4, 0.0],
+                "fov": 42,
+                "cameraMove": "push_in",
+                "shotSize": "近景",
+            },
+            "blocking": {"莉娜": {"start": [2.0, -4.0], "end": [4.0, -6.0]}},
+            "props": {"黑面包": {"visible": False}},
+            "passers": {"count": 3, "speedScale": 0.8},
+        }
+        status, saved = self.request(
+            "PUT", "/api/episodes/ep-story/scenes/sc1/previs", {"previs": payload}
+        )
+        self.assertEqual(status, 200, saved)
+        self.assertTrue(saved["hasOverride"])
+        scene = next(item for item in saved["episode"]["scenes"] if item["id"] == "sc1")
+        self.assertEqual(scene["previs"]["camera"]["fov"], 42.0)
+        self.assertEqual(scene["previs"]["blocking"]["莉娜"]["end"], [4.0, -6.0])
+        self.assertEqual(scene["previs"]["passers"], {"count": 3, "speedScale": 0.8})
+        self.assertTrue(scene["contract"]["source"] == "explicit")
+
+        status, fetched = self.request("GET", "/api/episodes/ep-story/scenes/sc1/previs")
+        self.assertEqual(status, 200)
+        self.assertTrue(fetched["hasOverride"])
+        self.assertEqual(fetched["previs"]["camera"]["shotSize"], "近景")
+
+        status, state = self.request("GET", "/api/episodes/ep-story/previs")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["previs"]["world"]["previsOverrideCount"], 1)
+        self.assertEqual(state["previs"]["world"]["world"]["previsOverrideCount"], 1)
+        self.assertEqual(state["previs"]["world"]["status"], "none")
+
+        status, bad = self.request(
+            "PUT", "/api/episodes/ep-story/scenes/sc1/previs", {"previs": {"camera": {"fov": 5}}}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("camera.fov", bad["error"])
+        status, bad = self.request(
+            "PUT", "/api/episodes/ep-story/scenes/sc1/previs", {"previs": "bad"}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("白模控制必须是 JSON 对象", bad["error"])
+        status, unchanged = self.request("GET", "/api/episodes/ep-story/scenes/sc1/previs")
+        self.assertEqual(status, 200)
+        self.assertEqual(unchanged["previs"]["camera"]["fov"], 42.0)
+
+        status, cleared = self.request("DELETE", "/api/episodes/ep-story/scenes/sc1/previs")
+        self.assertEqual(status, 200)
+        self.assertFalse(cleared["hasOverride"])
+        status, after_clear = self.request("GET", "/api/episodes/ep-story/previs")
+        self.assertEqual(status, 200)
+        self.assertEqual(after_clear["previs"]["world"]["previsOverrideCount"], 0)
+
+        status, posted = self.request(
+            "POST", "/api/episodes/ep-story/scenes/sc2/previs", {"passers": {"visible": False}}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(posted["hasOverride"])
+        self.assertEqual(posted["previs"], {"passers": {"visible": False}})
+        status, _ = self.request("DELETE", "/api/episodes/ep-story/scenes/sc2/previs")
+        self.assertEqual(status, 200)
+
+        status, _ = self.request("PUT", "/api/episodes/ep-story/scenes/missing/previs", {})
+        self.assertEqual(status, 404)
+        status, _ = self.request("DELETE", "/api/episodes/ep-story/scenes/missing/previs")
+        self.assertEqual(status, 404)
+        status, _ = self.request("GET", "/api/episodes/no-such-episode/scenes/sc1/previs")
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

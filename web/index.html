@@ -996,6 +996,21 @@
                       <div class="film-previs-stage" id="film-previs-world-stage">
                         <p class="flow-card-note">不需要先拆分镜：点「生成 / 打开 原文世界舞台」会直接按章节原文推断场景、道具与角色，摆出可在世界中运动的机位和路人；不调用付费 API。</p>
                       </div>
+                      <details class="film-previs-control" id="film-previs-control">
+                        <summary>白模控制（逐镜覆盖走位 / 机位 / 动作 / 道具 / 路人）</summary>
+                        <div class="film-previs-control-body">
+                          <div class="film-previs-control-bar">
+                            <label class="film-previs-control-scene">分镜
+                              <select id="film-previs-control-scene"></select>
+                            </label>
+                            <button type="button" class="button button-accent" id="film-previs-control-save">保存白模控制</button>
+                            <button type="button" class="button button-ghost" id="film-previs-control-clear">清除本镜覆盖</button>
+                            <span class="flow-card-note" id="film-previs-control-state"></span>
+                          </div>
+                          <p class="flow-card-note">优先级：白模控制 &gt; 05 镜头契约 &gt; 原文推断。留空即沿用默认；保存后请回上方「按最新原文更新并打开」重建世界工程。</p>
+                          <div id="film-previs-control-fields"></div>
+                        </div>
+                      </details>
                     </div>
                   </div>
                 </div>

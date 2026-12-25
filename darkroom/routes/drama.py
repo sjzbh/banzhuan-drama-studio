@@ -474,6 +474,24 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         self._json({"episode": episode})
         return True
 
+    if (
+        len(route) == 5
+        and route[0] == "episodes"
+        and route[2] == "scenes"
+        and route[4] == "previs"
+        and method in {"GET", "PUT", "POST", "DELETE"}
+    ):
+        if method == "GET":
+            self._json(self.app.episodes.scene_previs(route[1], route[3]))
+            return True
+        if method == "DELETE":
+            result = self.app.episodes.update_scene_previs(route[1], route[3], None)
+        else:
+            data = self._read_json()
+            result = self.app.episodes.update_scene_previs(route[1], route[3], data)
+        self._json(result)
+        return True
+
     if len(route) == 3 and route[0] == "episodes" and route[2] == "delivery" and method == "POST":
         self._read_json()
         result = self.app.delivery.build(route[1])

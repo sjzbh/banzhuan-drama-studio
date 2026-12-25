@@ -92,6 +92,7 @@ ROUTES = (
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/keyframes'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/keyframes/reorder'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/pose'},
+    {'methods': ('GET', 'POST', 'PUT', 'DELETE',), 'path': '/api/episodes/{id}/scenes/{sceneId}/previs'},
     {'methods': ('GET', 'POST', 'PUT',), 'path': '/api/episodes/{id}/scenes/{sceneId}/reference-pack'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/reference-pack/reroll'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/scenes/{sceneId}/reference-pack/review'},

@@ -1350,6 +1350,254 @@ _STORY_ANGLES = {
     "pov", "side", "back", "top_down",
 }
 
+# ---------------------------------------------------------------------------
+# 白模控制覆盖（per-scene previs overrides）
+# ---------------------------------------------------------------------------
+
+_PREVIS_TOP_KEYS = ("blocking", "camera", "actions", "props", "passers")
+_PREVIS_BLOCKING_KEYS = ("start", "end", "facing")
+_PREVIS_CAMERA_KEYS = {
+    "position", "target", "endPosition", "endTarget",
+    "fov", "focalLengthMm", "cameraMove", "shotSize", "cameraAngle",
+}
+_PREVIS_ACTION_KEYS = {"actor", "action", "startSec", "durationSec", "from", "to"}
+_PREVIS_PROP_KEYS = {"visible", "position", "rotationY"}
+_PREVIS_PASSER_KEYS = {"visible", "count", "speedScale"}
+
+
+def _previs_number(value: Any, label: str, *, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} 必须是数字")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{label} 必须是有限数字")
+    if number < low or number > high:
+        raise ValueError(f"{label} 需在 {low} 到 {high} 之间")
+    return _round3(number)
+
+
+def _previs_xz(value: Any, label: str) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"{label} 必须是 [x, z] 两个数字")
+    return [
+        _previs_number(value[0], f"{label}.x", low=-200.0, high=200.0),
+        _previs_number(value[1], f"{label}.z", low=-200.0, high=200.0),
+    ]
+
+
+def _previs_xyz(
+    value: Any,
+    label: str,
+    *,
+    y_min: float = 0.0,
+    y_max: float = 60.0,
+) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{label} 必须是 [x, y, z] 三个数字")
+    return [
+        _previs_number(value[0], f"{label}.x", low=-200.0, high=200.0),
+        _previs_number(value[1], f"{label}.y", low=y_min, high=y_max),
+        _previs_number(value[2], f"{label}.z", low=-200.0, high=200.0),
+    ]
+
+
+def _previs_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} 必须是 true / false")
+    return value
+
+
+def normalize_previs_override(raw: Any) -> dict[str, Any]:
+    """校验并规范化单镜白模控制覆盖；非法输入返回 ValueError。
+
+    支持的字段（全部可选）：
+    - ``blocking``: ``{演员名: {start?: [x,z], end?: [x,z], facing?: [x,z]}}``；
+      ``end`` 会让演员在镜头内走向终点（若同演员另有显式移动动作则以动作为准）。
+    - ``camera``: 起始/结束机位 ``position/target/endPosition/endTarget``（[x,y,z]）、
+      ``fov``/``focalLengthMm``、``cameraMove``、``shotSize``、``cameraAngle``。
+    - ``actions``: 显式动作数组，提供后覆盖这些演员的模板/契约动作。
+    - ``props``: ``{道具名: {visible?, position?: [x,y,z], rotationY?}}``。
+    - ``passers``: ``{visible?, count?, speedScale?}`` 控制本镜路人。
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("白模控制必须是 JSON 对象")
+    unknown = sorted(str(key) for key in raw if key not in _PREVIS_TOP_KEYS)
+    if unknown:
+        raise ValueError(f"白模控制包含未知字段：{'、'.join(unknown)}")
+    result: dict[str, Any] = {}
+
+    blocking_raw = raw.get("blocking")
+    if blocking_raw is not None:
+        if not isinstance(blocking_raw, dict):
+            raise ValueError("blocking 必须是以演员名为键的对象")
+        blocking: dict[str, Any] = {}
+        for actor_raw, rule_raw in blocking_raw.items():
+            actor = str(actor_raw or "").strip()
+            if not actor:
+                raise ValueError("blocking 的演员名不能为空")
+            if not isinstance(rule_raw, dict):
+                raise ValueError(f"blocking.{actor} 必须是对象")
+            extra = sorted(str(key) for key in rule_raw if key not in _PREVIS_BLOCKING_KEYS)
+            if extra:
+                raise ValueError(f"blocking.{actor} 包含未知字段：{'、'.join(extra)}")
+            rule: dict[str, Any] = {}
+            for key in _PREVIS_BLOCKING_KEYS:
+                if key in rule_raw and rule_raw[key] is not None:
+                    rule[key] = _previs_xz(rule_raw[key], f"blocking.{actor}.{key}")
+            if not rule:
+                raise ValueError(f"blocking.{actor} 至少填写 start / end / facing 之一")
+            blocking[actor] = rule
+        if blocking:
+            result["blocking"] = blocking
+
+    camera_raw = raw.get("camera")
+    if camera_raw is not None:
+        if not isinstance(camera_raw, dict):
+            raise ValueError("camera 必须是对象")
+        extra = sorted(str(key) for key in camera_raw if key not in _PREVIS_CAMERA_KEYS)
+        if extra:
+            raise ValueError(f"camera 包含未知字段：{'、'.join(extra)}")
+        camera: dict[str, Any] = {}
+        for key in ("position", "target", "endPosition", "endTarget"):
+            if key in camera_raw and camera_raw[key] is not None:
+                camera[key] = _previs_xyz(
+                    camera_raw[key], f"camera.{key}", y_min=0.2, y_max=60.0
+                )
+        if "fov" in camera_raw and camera_raw["fov"] is not None:
+            camera["fov"] = _previs_number(
+                camera_raw["fov"], "camera.fov", low=10.0, high=120.0
+            )
+        if "focalLengthMm" in camera_raw and camera_raw["focalLengthMm"] is not None:
+            camera["focalLengthMm"] = _previs_number(
+                camera_raw["focalLengthMm"], "camera.focalLengthMm", low=8.0, high=300.0
+            )
+        if "cameraMove" in camera_raw and camera_raw["cameraMove"] is not None:
+            move = str(camera_raw["cameraMove"] or "").strip()
+            if move not in CAMERA_MOVE_MAP:
+                raise ValueError(f"camera.cameraMove 不支持：{move or '空'}")
+            camera["cameraMove"] = move
+        if "shotSize" in camera_raw and camera_raw["shotSize"] is not None:
+            shot_size = str(camera_raw["shotSize"] or "").strip()
+            if shot_size not in SHOT_SCALES:
+                raise ValueError(f"camera.shotSize 不支持：{shot_size or '空'}")
+            camera["shotSize"] = shot_size
+        if "cameraAngle" in camera_raw and camera_raw["cameraAngle"] is not None:
+            angle = str(camera_raw["cameraAngle"] or "").strip()
+            if angle not in _STORY_ANGLES:
+                raise ValueError(f"camera.cameraAngle 不支持：{angle or '空'}")
+            camera["cameraAngle"] = angle
+        if not camera:
+            raise ValueError("camera 至少填写 position / target / endPosition / endTarget / fov / focalLengthMm / cameraMove / shotSize / cameraAngle 之一")
+        result["camera"] = camera
+
+    actions_raw = raw.get("actions")
+    if actions_raw is not None:
+        if not isinstance(actions_raw, list):
+            raise ValueError("actions 必须是数组")
+        if len(actions_raw) > 24:
+            raise ValueError("actions 最多 24 条")
+        actions: list[dict[str, Any]] = []
+        for index, item in enumerate(actions_raw):
+            label = f"actions[{index}]"
+            if not isinstance(item, dict):
+                raise ValueError(f"{label} 必须是对象")
+            extra = sorted(str(key) for key in item if key not in _PREVIS_ACTION_KEYS)
+            if extra:
+                raise ValueError(f"{label} 包含未知字段：{'、'.join(extra)}")
+            actor = str(item.get("actor") or "").strip()
+            if not actor:
+                raise ValueError(f"{label}.actor 不能为空")
+            action = str(item.get("action") or "").strip()
+            if action not in ACTION_IDS:
+                raise ValueError(f"{label}.action 不支持：{action or '空'}")
+            normalized: dict[str, Any] = {"actor": actor, "action": action}
+            if "startSec" in item and item["startSec"] is not None:
+                normalized["startSec"] = _previs_number(
+                    item["startSec"], f"{label}.startSec", low=0.0, high=600.0
+                )
+            if "durationSec" in item and item["durationSec"] is not None:
+                normalized["durationSec"] = _previs_number(
+                    item["durationSec"], f"{label}.durationSec", low=0.05, high=600.0
+                )
+            for key in ("from", "to"):
+                if key in item and item[key] is not None:
+                    normalized[key] = _previs_xz(item[key], f"{label}.{key}")
+            actions.append(normalized)
+        if actions:
+            result["actions"] = actions
+
+    props_raw = raw.get("props")
+    if props_raw is not None:
+        if not isinstance(props_raw, dict):
+            raise ValueError("props 必须是以道具名为键的对象")
+        props: dict[str, Any] = {}
+        for name_raw, rule_raw in props_raw.items():
+            name = str(name_raw or "").strip()
+            if not name:
+                raise ValueError("props 的道具名不能为空")
+            if not isinstance(rule_raw, dict):
+                raise ValueError(f"props.{name} 必须是对象")
+            extra = sorted(str(key) for key in rule_raw if key not in _PREVIS_PROP_KEYS)
+            if extra:
+                raise ValueError(f"props.{name} 包含未知字段：{'、'.join(extra)}")
+            rule = {}
+            if "visible" in rule_raw and rule_raw["visible"] is not None:
+                rule["visible"] = _previs_bool(rule_raw["visible"], f"props.{name}.visible")
+            if "position" in rule_raw and rule_raw["position"] is not None:
+                rule["position"] = _previs_xyz(
+                    rule_raw["position"], f"props.{name}.position", y_min=0.0, y_max=30.0
+                )
+            if "rotationY" in rule_raw and rule_raw["rotationY"] is not None:
+                rule["rotationY"] = _previs_number(
+                    rule_raw["rotationY"], f"props.{name}.rotationY", low=-720.0, high=720.0
+                )
+            if not rule:
+                raise ValueError(f"props.{name} 至少填写 visible / position / rotationY 之一")
+            props[name] = rule
+        if props:
+            result["props"] = props
+
+    passers_raw = raw.get("passers")
+    if passers_raw is not None:
+        if not isinstance(passers_raw, dict):
+            raise ValueError("passers 必须是对象")
+        extra = sorted(str(key) for key in passers_raw if key not in _PREVIS_PASSER_KEYS)
+        if extra:
+            raise ValueError(f"passers 包含未知字段：{'、'.join(extra)}")
+        passers: dict[str, Any] = {}
+        if "visible" in passers_raw and passers_raw["visible"] is not None:
+            passers["visible"] = _previs_bool(passers_raw["visible"], "passers.visible")
+        if "count" in passers_raw and passers_raw["count"] is not None:
+            count_raw = passers_raw["count"]
+            if isinstance(count_raw, bool) or not isinstance(count_raw, int):
+                raise ValueError("passers.count 必须是整数")
+            if count_raw < 0 or count_raw > 24:
+                raise ValueError("passers.count 需在 0 到 24 之间")
+            passers["count"] = int(count_raw)
+        if "speedScale" in passers_raw and passers_raw["speedScale"] is not None:
+            passers["speedScale"] = _previs_number(
+                passers_raw["speedScale"], "passers.speedScale", low=0.1, high=3.0
+            )
+        if not passers:
+            raise ValueError("passers 至少填写 visible / count / speedScale 之一")
+        result["passers"] = passers
+
+    return result
+
+
+def _safe_previs_override(raw: Any) -> tuple[dict[str, Any], str]:
+    """构建时的容错读取：手工改坏的 previs 不拖垮整个白模，返回空覆盖与原因。"""
+    if raw in (None, {}, ""):
+        return {}, ""
+    try:
+        return normalize_previs_override(raw), ""
+    except ValueError as exc:
+        return {}, str(exc)
+
+
+def _same_point(a: dict[str, float], b: dict[str, float]) -> bool:
+    return all(abs(float(a.get(axis, 0.0)) - float(b.get(axis, 0.0))) < 1e-4 for axis in ("x", "y", "z"))
+
 
 def _storyboard_entries(episode: dict[str, Any]) -> list[dict[str, Any]] | None:
     """从已勾选分镜 + 镜头契约整理镜头条目；没有分镜时返回 None（退回原文推断）。"""
@@ -1385,6 +1633,10 @@ def _storyboard_entries(episode: dict[str, Any]) -> list[dict[str, Any]] | None:
             warning = f"{scene_id}「{title}」时长不足 0.25 秒，原文世界白模按 0.25 秒处理"
             raw_duration = 0.25
         duration = _round3(raw_duration)
+        previs, previs_error = _safe_previs_override(scene.get("previs"))
+        if previs_error:
+            note = f"{scene_id} 白模控制已忽略：{previs_error}"
+            warning = f"{warning}；{note}" if warning else note
 
         dialogue = normalize_dialogue(scene)
         lines: list[str] = []
@@ -1506,6 +1758,7 @@ def _storyboard_entries(episode: dict[str, Any]) -> list[dict[str, Any]] | None:
                     "focalLengthMm": focal,
                     "source": contract_source,
                 },
+                "previs": previs,
             }
         )
     return entries or None
@@ -1761,6 +2014,7 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
                 "contract": entry.get("contract") or {},
                 "contract_camera": dict(entry["camera"]),
                 "contract_source": entry.get("contractSource") or "inferred",
+                "previs": dict(entry.get("previs") or {}),
                 "action_text": entry.get("actionText") or "",
                 "action_main": entry.get("actionMain") or "",
                 "dialogue": list(entry.get("dialogue") or []),
@@ -1870,6 +2124,9 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
         "aspect": aspect,
         "controlSource": control_source,
         "storyboardSceneCount": len(storyboard_entries or []),
+        "previsOverrideCount": sum(
+            1 for entry in (storyboard_entries or []) if entry.get("previs")
+        ),
         "targetSeconds": target_seconds,
         "sourceText": source_text,
         "zones": zones,
@@ -2007,6 +2264,19 @@ def _build_shot(
     spots: dict[str, tuple[float, float]] = {name: spot for name, spot in homes.items()}
     faces: dict[str, tuple[float, float]] = {}
     actions: list[dict[str, Any]] = []
+    previs, _ = _safe_previs_override(spec.get("previs"))
+    blocking_override = previs.get("blocking") if isinstance(previs.get("blocking"), dict) else {}
+    camera_override = previs.get("camera") if isinstance(previs.get("camera"), dict) else {}
+    actions_override = previs.get("actions") if isinstance(previs.get("actions"), list) else []
+    props_override = previs.get("props") if isinstance(previs.get("props"), dict) else {}
+    passers_override = previs.get("passers") if isinstance(previs.get("passers"), dict) else {}
+    override_cast_names: list[str] = []
+    for raw_name in list(blocking_override.keys()) + [
+        item.get("actor") for item in actions_override if isinstance(item, dict)
+    ]:
+        name = str(raw_name or "").strip()
+        if name and name in cast_by_name and name not in override_cast_names:
+            override_cast_names.append(name)
 
     def set_spot(name: str, x: float, z: float) -> None:
         if name and name in spots:
@@ -2088,9 +2358,19 @@ def _build_shot(
 
     market_spots = _ZONE_CAST_SPOTS["market"]
     mech_prop = props_by_kind.get("mech") if "mech" in props_by_kind and "street" in plan["zoneOrder"] else None
+    mech_override = (
+        props_override.get(mech_prop["name"])
+        if mech_prop and isinstance(props_override.get(mech_prop["name"]), dict)
+        else {}
+    )
     mech_visible = bool(
         mech_prop
         and (mech_prop["visibleAll"] or beat["id"] in mech_prop["beats"])
+    )
+    if mech_override and "visible" in mech_override:
+        mech_visible = bool(mech_override["visible"])
+    mech_motion_allowed = not (
+        mech_override and ("position" in mech_override or "rotationY" in mech_override)
     )
 
     # ---- 模板：站位 / 动作 ----
@@ -2179,7 +2459,7 @@ def _build_shot(
         if lead_el:
             add_clip(lead_el, "look-up", 0.15, min(0.9, duration * 0.25), base_xz=spots.get(lead_name))
             add_clip(lead_el, "look-at", duration * 0.5, min(1.6, duration * 0.35), base_xz=spots.get(lead_name))
-        if mech_visible and mech_prop:
+        if mech_visible and mech_prop and mech_motion_allowed:
             mech_el = mech_prop["element"]
             mech_from = (0.8, -11.8)
             mech_to = (0.8, -11.8 - 1.6 * duration)
@@ -2327,6 +2607,95 @@ def _build_shot(
                     clip_dur = min(3.0, max(0.8, duration * 0.6), max(0.05, duration - clip_start))
                 add_clip(lead_el, picked, clip_start, clip_dur, base_xz=spots.get(lead_name))
 
+    # ---- 白模控制覆盖：走位与动作优先于模板与分镜契约 ----
+    override_lead_action = ""
+    if blocking_override:
+        for actor, rule in blocking_override.items():
+            if actor not in cast_by_name or not isinstance(rule, dict):
+                continue
+            start_xz = rule.get("start")
+            if start_xz is not None:
+                set_spot(actor, float(start_xz[0]), float(start_xz[1]))
+            current = spots.get(actor)
+            if rule.get("facing") is not None:
+                faces[actor] = (float(rule["facing"][0]), float(rule["facing"][1]))
+            elif rule.get("end") is not None and current is not None:
+                faces[actor] = (float(rule["end"][0]), float(rule["end"][1]))
+    explicit_moving_actors: set[str] = set()
+    override_action_actors: set[str] = set()
+    if actions_override:
+        override_action_actors = {
+            str(item.get("actor") or "").strip()
+            for item in actions_override
+            if isinstance(item, dict) and str(item.get("actor") or "").strip() in cast_by_name
+        }
+        touched_ids = {cast_by_name[name]["id"] for name in override_action_actors}
+        actions[:] = [clip for clip in actions if clip["elementId"] not in touched_ids]
+        for item in actions_override:
+            if not isinstance(item, dict):
+                continue
+            actor = str(item.get("actor") or "").strip()
+            el = cast_by_name.get(actor)
+            action_id = str(item.get("action") or "")
+            if el is None or action_id not in ACTION_IDS:
+                continue
+            spot = spots.get(actor) or (
+                float(el["position"]["x"]), float(el["position"]["z"])
+            )
+            from_xz = tuple(item["from"]) if item.get("from") is not None else None
+            to_xz = tuple(item["to"]) if item.get("to") is not None else None
+            if action_id in MOVING_ACTIONS:
+                explicit_moving_actors.add(actor)
+                dx, dz = (-0.4, -0.25) if action_id in {"step-forward", "step-back"} else (-0.95, -0.6)
+                if from_xz is None and to_xz is None:
+                    from_xz = spot
+                    to_xz = (spot[0] + dx, spot[1] + dz)
+                elif from_xz is None:
+                    from_xz = (to_xz[0] - dx, to_xz[1] - dz)
+                elif to_xz is None:
+                    to_xz = (from_xz[0] + dx, from_xz[1] + dz)
+                if math.hypot(to_xz[0] - from_xz[0], to_xz[1] - from_xz[1]) < 0.15:
+                    to_xz = (from_xz[0] + dx, from_xz[1] + dz)
+            clip_start = float(item.get("startSec", 0.0))
+            clip_dur = float(
+                item.get("durationSec", ACTION_DURATIONS.get(action_id, 1.5))
+            )
+            add_clip(
+                el, action_id, clip_start, clip_dur,
+                base_xz=spot, from_xz=from_xz, to_xz=to_xz,
+            )
+            if actor == lead_name and not override_lead_action:
+                override_lead_action = action_id
+    if blocking_override:
+        for actor, rule in blocking_override.items():
+            if actor not in cast_by_name or not isinstance(rule, dict):
+                continue
+            end_xz = rule.get("end")
+            if end_xz is None or actor in explicit_moving_actors:
+                continue
+            current = spots.get(actor)
+            if current is None:
+                continue
+            start_pt = (float(current[0]), float(current[1]))
+            end_pt = (float(end_xz[0]), float(end_xz[1]))
+            if math.hypot(end_pt[0] - start_pt[0], end_pt[1] - start_pt[1]) < 0.15:
+                continue
+            actor_el = cast_by_name[actor]
+            # 走位终点覆盖原有模板/契约移动动作，避免同一角色同时播两段 walk。
+            actions[:] = [
+                clip for clip in actions
+                if not (
+                    clip.get("elementId") == actor_el["id"]
+                    and clip.get("action") in MOVING_ACTIONS
+                )
+            ]
+            add_clip(
+                actor_el, "walk", 0.0, duration,
+                base_xz=start_pt, from_xz=start_pt, to_xz=end_pt,
+            )
+            if actor == lead_name and not override_lead_action:
+                override_lead_action = "walk"
+
     # ---- 相机关键帧 ----
     contract_cam = spec.get("contract_camera") if spec.get("storyboard") else None
     shot_size = cam["size"]
@@ -2377,12 +2746,92 @@ def _build_shot(
         camera_keyframes, camera_end = _camera_keyframes(shot_id, duration, cam)
         engine_camera_move = cam["engine"]
 
+    camera_overridden = False
+    if camera_override:
+        base_first = camera_keyframes[0]
+        start_pos = (
+            _vec(*camera_override["position"])
+            if "position" in camera_override
+            else copy.deepcopy(base_first["position"])
+        )
+        start_target = (
+            _vec(*camera_override["target"])
+            if "target" in camera_override
+            else copy.deepcopy(base_first["target"])
+        )
+        end_pos = (
+            _vec(*camera_override["endPosition"])
+            if "endPosition" in camera_override
+            else copy.deepcopy(start_pos)
+        )
+        end_target = (
+            _vec(*camera_override["endTarget"])
+            if "endTarget" in camera_override
+            else copy.deepcopy(start_target)
+        )
+        override_focal = camera_override.get("focalLengthMm")
+        override_fov = camera_override.get("fov")
+        if override_focal is not None:
+            focal = float(override_focal)
+            fov = _fov_from_focal(focal, aspect)
+        elif override_fov is not None:
+            fov = float(override_fov)
+            focal = _focal_from_fov(fov, aspect)
+        else:
+            fov = float(base_first["fov"])
+            if not contract_cam:
+                focal = _focal_from_fov(fov, aspect)
+        camera_keyframes = [
+            {
+                "id": f"ckf-{shot_id}-0",
+                "timeSec": 0.0,
+                "position": _vec(start_pos["x"], start_pos["y"], start_pos["z"]),
+                "target": _vec(start_target["x"], start_target["y"], start_target["z"]),
+                "fov": round(float(fov), 2),
+                "rollDeg": 0.0,
+                "interpolation": "smooth",
+                "source": "previs",
+            },
+            {
+                "id": f"ckf-{shot_id}-1",
+                "timeSec": _round3(duration),
+                "position": _vec(end_pos["x"], end_pos["y"], end_pos["z"]),
+                "target": _vec(end_target["x"], end_target["y"], end_target["z"]),
+                "fov": round(float(fov), 2),
+                "rollDeg": 0.0,
+                "interpolation": "smooth",
+                "source": "previs",
+            },
+        ]
+        camera_end = {
+            "position": copy.deepcopy(camera_keyframes[-1]["position"]),
+            "target": copy.deepcopy(camera_keyframes[-1]["target"]),
+            "fov": camera_keyframes[-1]["fov"],
+            "rollDeg": 0.0,
+        }
+        if camera_override.get("cameraMove") is not None:
+            contract_move = str(camera_override["cameraMove"])
+            engine_camera_move = CAMERA_MOVE_MAP.get(contract_move, "static")
+        elif _same_point(start_pos, end_pos) and _same_point(start_target, end_target):
+            contract_move = "fixed"
+            engine_camera_move = "static"
+        else:
+            contract_move = "track"
+            engine_camera_move = CAMERA_MOVE_MAP.get("track", "tracking")
+        if camera_override.get("shotSize") is not None:
+            shot_size = str(camera_override["shotSize"])
+        if camera_override.get("cameraAngle") is not None:
+            camera_angle = str(camera_override["cameraAngle"])
+        camera_overridden = True
+
     # ---- 元素状态 ----
     states: dict[str, Any] = {}
     for el in static_elements:
         states[el["id"]] = _base_state(el, True)
 
     storyboard_cast = set(beat.get("characters") or []) if spec.get("storyboard") else None
+    if storyboard_cast is not None and override_cast_names:
+        storyboard_cast = set(storyboard_cast) | set(override_cast_names)
     for el in cast_elements:
         name = el["name"]
         x, z = spots.get(name, (0.0, 0.0))
@@ -2401,16 +2850,32 @@ def _build_shot(
     for prop in props:
         el = prop["element"]
         visible = bool(prop["visibleAll"] or beat["id"] in prop["beats"])
+        rule = props_override.get(prop["name"])
+        if not isinstance(rule, dict):
+            rule = {}
+        if "visible" in rule:
+            visible = bool(rule["visible"])
         state = _base_state(el, visible)
-        if visible and prop["kind"] == "mech":
+        if "position" in rule:
+            pos = rule["position"]
+            state["position"] = _vec(float(pos[0]), float(pos[1]), float(pos[2]))
+        if "rotationY" in rule:
+            state["rotationDeg"] = _vec(0.0, float(rule["rotationY"]), 0.0)
+        if (
+            visible
+            and prop["kind"] == "mech"
+            and "position" not in rule
+            and "rotationY" not in rule
+        ):
             state["position"] = _vec(0.8, 1.1, -11.8)
             state["rotationDeg"] = _vec(0.0, 180.0, 0.0)
         states[el["id"]] = state
         if visible:
             visible_props.append(prop)
 
-    # 契约机位若贴近可见元素，沿水平方向退开，避免相机穿模。
-    _nudge_camera_keyframes(camera_keyframes, states)
+    # 显式机位保持原样；契约/模板机位若贴近可见元素，沿水平方向退开，避免相机穿模。
+    if not camera_overridden:
+        _nudge_camera_keyframes(camera_keyframes, states)
     last_frame = camera_keyframes[-1]
     camera_end = {
         "position": copy.deepcopy(last_frame["position"]),
@@ -2421,7 +2886,7 @@ def _build_shot(
     position = camera_keyframes[0]["position"]
     target = camera_keyframes[0]["target"]
     fov = camera_keyframes[0]["fov"]
-    if not contract_cam:
+    if not contract_cam and not camera_overridden:
         focal = _focal_from_fov(float(fov), aspect)
 
     # ---- 路人在镜头起点的站位与行走 ----
@@ -2430,7 +2895,7 @@ def _build_shot(
         pos = el["position"]
         occupied.append((float(pos["x"]), float(pos["z"]), 0.6))
     for prop in visible_props:
-        pos = prop["element"]["position"]
+        pos = states[prop["element"]["id"]]["position"]
         occupied.append((float(pos["x"]), float(pos["z"]), 0.55))
     for name in spots:
         x, z = spots[name]
@@ -2438,19 +2903,32 @@ def _build_shot(
     for keyframe in camera_keyframes:
         kp = keyframe["position"]
         occupied.append((float(kp["x"]), float(kp["z"]), 0.7))
-    if mech_visible and mech_prop:
+    if mech_visible and mech_prop and mech_motion_allowed:
         occupied.append((0.8, -11.8, 0.7))
         occupied.append((0.8, -11.8 - 1.6 * duration, 0.7))
         occupied.append((0.8, -11.8 - 0.8 * duration, 0.7))
 
+    active_passers = list(passers)
+    speed_scale = 1.0
+    if passers_override:
+        if passers_override.get("visible") is False:
+            active_passers = []
+        if "count" in passers_override:
+            active_passers = active_passers[: max(0, int(passers_override["count"]))]
+        speed_scale = float(passers_override.get("speedScale", 1.0))
+    active_passer_ids = {passer["id"] for passer in active_passers}
+    for passer in passers:
+        if passer["id"] not in active_passer_ids:
+            states[passer["element"]["id"]] = _base_state(passer["element"], False)
+
     placed_passers: list[tuple[float, float, float]] = []
     deltas = (0.0, 0.7, -0.7, 1.4, -1.4, 2.1, -2.1, 2.8, -2.8, 3.5, -3.5, 4.2, -4.2, 4.9, -4.9)
-    for passer in passers:
+    for passer in active_passers:
         lane = passer["lane"]
         length = _lane_length(lane)
         if length < 0.6:
             continue
-        speed = float(passer["speed"])
+        speed = max(0.05, float(passer["speed"]) * speed_scale)
         base_u = (float(passer["phase"]) + start * speed) % length
         chosen_u: float | None = None
         chosen_pt: tuple[float, float] | None = None
@@ -2511,11 +2989,24 @@ def _build_shot(
             )
 
     # ---- 镜头汇总 ----
-    lead_action = contract_picked_action or next(
+    visible_passer_count = sum(
+        1
+        for passer in passers
+        if isinstance(states.get(passer["element"]["id"]), dict)
+        and states[passer["element"]["id"]].get("visible") is not False
+    )
+    lead_action = override_lead_action or contract_picked_action or next(
         (clip["action"] for clip in actions if lead_el and clip["elementId"] == lead_el["id"]),
         "",
     )
     is_storyboard = bool(spec.get("storyboard"))
+    notes = (
+        f"分镜契约 {spec.get('source_scene_id') or beat['id']} · 场景 {beat.get('location') or zone_key}"
+        if is_storyboard
+        else f"原文世界模板 {template} · 节拍 {beat['title']} · 场景 {beat.get('location') or zone_key}"
+    )
+    if previs:
+        notes += " · 白模控制覆盖"
     shot: dict[str, Any] = {
         "id": shot_id,
         "name": f"{shot_id} · {spec['title']}",
@@ -2534,16 +3025,28 @@ def _build_shot(
         "cameraKeyframes": camera_keyframes,
         "elementStates": states,
         "actions": actions,
-        "notes": (
-            f"分镜契约 {spec.get('source_scene_id') or beat['id']} · 场景 {beat.get('location') or zone_key}"
-            if is_storyboard
-            else f"原文世界模板 {template} · 节拍 {beat['title']} · 场景 {beat.get('location') or zone_key}"
-        ),
+        "notes": notes,
     }
     if lead_el:
         shot["primaryElementId"] = lead_el["id"]
 
-    cast_summary = list(beat.get("characters") or []) or [item["name"] for item in plan["cast"]]
+    cast_summary = list(beat.get("characters") or [])
+    for name in override_cast_names:
+        if name not in cast_summary:
+            cast_summary.append(name)
+    if not cast_summary:
+        cast_summary = [item["name"] for item in plan["cast"]]
+    prop_summary = list(beat.get("props") or [])
+    for prop in props:
+        name = prop["name"]
+        rule = props_override.get(name)
+        if (
+            isinstance(rule, dict)
+            and rule.get("visible") is not False
+            and name not in prop_summary
+            and name in props_override
+        ):
+            prop_summary.append(name)
     scene_summary: dict[str, Any] = {
         "sceneId": shot_id,
         "shotId": shot_id,
@@ -2568,7 +3071,7 @@ def _build_shot(
         "actionLabel": _TEMPLATE_LABELS.get(template, template),
         "actionMatched": True,
         "cast": cast_summary,
-        "props": list(beat.get("props") or []),
+        "props": prop_summary,
         "castRoles": [item["name"] for item in plan["cast"] if item["name"] in set(cast_summary)]
         if is_storyboard
         else [item["name"] for item in plan["cast"]],
@@ -2577,6 +3080,10 @@ def _build_shot(
         "primaryName": lead_name,
         "leadName": lead_name,
         "primaryElementId": lead_el["id"] if lead_el else "",
+        "passerCount": visible_passer_count,
+        "previsControlled": bool(previs),
+        "previsFields": [key for key in _PREVIS_TOP_KEYS if previs.get(key)],
+        "previs": previs,
     }
     if is_storyboard:
         scene_summary["sourceSceneId"] = spec.get("source_scene_id") or ""
@@ -2624,6 +3131,7 @@ def _world_digest(project: dict[str, Any], plan: dict[str, Any]) -> str:
                 "actionText": spec.get("action_text") or "",
                 "contractSource": spec.get("contract_source") or "",
                 "camera": spec.get("contract_camera") or {},
+                "previs": spec.get("previs") or {},
             }
             for spec in plan.get("shotSpecs") or []
             if spec.get("storyboard")
@@ -2672,7 +3180,15 @@ def build_world_payload(
         scene_summaries.append(scene_summary)
 
     total = _round3(sum(float(shot["durationSec"]) for shot in shots))
+    override_count = int(plan.get("previsOverrideCount") or 0)
     plan_id = "plan-world"
+    plan_summary = (
+        f"{len(shots)} 镜 · {total:.1f} 秒 · 分镜契约控制镜头、台词与动作"
+        if plan.get("controlSource") == "storyboard"
+        else f"{len(shots)} 镜 · {total:.1f} 秒 · 原文推断场景、路人与机位"
+    )
+    if override_count:
+        plan_summary += f" · 白模控制覆盖 {override_count} 镜"
     project: dict[str, Any] = {
         "version": 1,
         "id": f"previs-world-{_safe_id(plan['episodeId'])}",
@@ -2683,11 +3199,7 @@ def build_world_payload(
             {
                 "id": plan_id,
                 "name": "章节原文世界预演",
-                "summary": (
-                    f"{len(shots)} 镜 · {total:.1f} 秒 · 分镜契约控制镜头、台词与动作"
-                    if plan.get("controlSource") == "storyboard"
-                    else f"{len(shots)} 镜 · {total:.1f} 秒 · 原文推断场景、路人与机位"
-                ),
+                "summary": plan_summary,
                 "createdAt": now,
                 "shots": shots,
             }
@@ -2741,6 +3253,7 @@ def build_world_payload(
         "beats": plan["beatSummaries"],
         "controlSource": plan.get("controlSource") or "chapter-text",
         "storyboardSceneCount": int(plan.get("storyboardSceneCount") or 0),
+        "previsOverrideCount": override_count,
         "sceneCount": len(shots),
         "totalSeconds": total,
         "captionCount": sum(1 for item in scene_summaries if item.get("caption")),
@@ -2763,6 +3276,7 @@ def build_world_payload(
         "aspect": plan["aspect"],
         "controlSource": plan.get("controlSource") or "chapter-text",
         "storyboardSceneCount": int(plan.get("storyboardSceneCount") or 0),
+        "previsOverrideCount": override_count,
         "sourceDigest": digest,
         "generatedAt": generated_at,
         "sceneCount": len(shots),
@@ -2826,6 +3340,7 @@ def world_state(
         "stale": False,
         "controlSource": "chapter-text",
         "storyboardSceneCount": 0,
+        "previsOverrideCount": 0,
         "scenes": [],
         "warnings": [],
         "world": {
@@ -2840,6 +3355,7 @@ def world_state(
             "beats": [],
             "controlSource": "chapter-text",
             "storyboardSceneCount": 0,
+            "previsOverrideCount": 0,
             "sceneCount": 0,
             "totalSeconds": 0.0,
             "captionCount": 0,
@@ -2856,6 +3372,7 @@ def world_state(
     base["available"] = True
     base["controlSource"] = str(fresh_meta.get("controlSource") or "chapter-text")
     base["storyboardSceneCount"] = int(fresh_meta.get("storyboardSceneCount") or 0)
+    base["previsOverrideCount"] = int(fresh_meta.get("previsOverrideCount") or 0)
     base["plannedSceneCount"] = int(fresh_meta.get("sceneCount") or 0)
     base["plannedTotalSeconds"] = _round3(_num(fresh_meta.get("totalSeconds"), 0.0))
     snapshot = _inspect_saved_project(

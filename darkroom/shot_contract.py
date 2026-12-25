@@ -2206,3 +2206,76 @@ class ShotContractMixin:
             episode["continuityLedger"] = ledger_payload(episode)
             self._save(episode)
             return self._public(episode)
+
+    def scene_previs(self, episode_id: str, scene_id: str) -> dict[str, Any]:
+        """读取单镜白模控制覆盖（未设置时返回空对象）。"""
+        from .previs_world import normalize_previs_override
+
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (
+                    item
+                    for item in (episode.get("scenes") or [])
+                    if isinstance(item, dict) and str(item.get("id")) == str(scene_id)
+                ),
+                None,
+            )
+            if not scene:
+                raise KeyError("分镜不存在")
+            raw = scene.get("previs")
+            previs: dict[str, Any] = {}
+            if raw:
+                try:
+                    previs = normalize_previs_override(raw)
+                except ValueError:
+                    previs = {}
+            return {
+                "episodeId": str(episode_id),
+                "sceneId": str(scene_id),
+                "previs": previs,
+                "hasOverride": bool(previs),
+            }
+
+    def update_scene_previs(
+        self,
+        episode_id: str,
+        scene_id: str,
+        raw: Any,
+    ) -> dict[str, Any]:
+        """保存/清除单镜白模控制覆盖；优先级高于分镜镜头契约与原文推断。"""
+        from .previs_world import normalize_previs_override
+
+        if isinstance(raw, dict) and "previs" in raw and len(raw) == 1:
+            raw = raw.get("previs")
+        with self.lock:
+            episode = self._load(episode_id)
+            scene = next(
+                (
+                    item
+                    for item in (episode.get("scenes") or [])
+                    if isinstance(item, dict) and str(item.get("id")) == str(scene_id)
+                ),
+                None,
+            )
+            if not scene:
+                raise KeyError("分镜不存在")
+            if raw in (None, "", {}):
+                scene.pop("previs", None)
+                normalized: dict[str, Any] = {}
+            else:
+                if not isinstance(raw, dict):
+                    raise ValueError("白模控制必须是 JSON 对象")
+                normalized = normalize_previs_override(raw)
+                if normalized:
+                    scene["previs"] = normalized
+                else:
+                    scene.pop("previs", None)
+            scene["updated"] = now_iso()
+            self._save(episode)
+            return {
+                "episode": self._public(episode),
+                "sceneId": str(scene_id),
+                "previs": normalized,
+                "hasOverride": bool(normalized),
+            }

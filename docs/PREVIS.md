@@ -101,6 +101,17 @@ Linux 找 Noto CJK / 文泉驿，Windows 找微软雅黑/黑体）。
      “接过面包/递出面包”会先播 `receive` / `hand-over` 再让主演 `walk` 离场，避免
      开头 0 秒就跑开；有分镜动作（`action.main`）时优先采用分镜动作。
 
+#### 白模控制（逐镜覆盖走位 / 机位 / 动作 / 道具 / 路人）
+
+在「06 预演」原文世界白模区域下方展开 **「白模控制（逐镜覆盖走位 / 机位 / 动作 /
+道具 / 路人）」**：
+
+- 选择要控制的分镜，按需填写五类字段；留空字段沿用「05 镜头契约」或原文推断。
+- 点 **「保存白模控制」** 写入 `scene.previs`（`PUT /api/episodes/{id}/scenes/{sceneId}/previs`），
+  世界工程随即标记为 `stale`；点上方 **「按最新原文更新并打开 ↻」** 重建即可看到覆盖效果。
+- 点 **「清除本镜覆盖」** 删除该镜的 `previs`，恢复按镜头契约 / 原文推断。
+- 覆盖是可选的逐镜控制层，不需要另起一套控制流程，也不调用付费 API。
+
 ### 导出白模化的章节原文视频
 
 两种入口：**08 视频卡**（本机后台任务，不调用 Seedance、零费用）和命令行。
@@ -242,6 +253,14 @@ vault/previs/<episodeId>/
 | `GET /api/episodes/{id}/previs/world/video` | 读取原文世界白模视频状态（`status: none/running/succeeded/failed/cancelled`、`progress{phase,done,total,percent}`、时长/分辨率/帧数/场景数/大小、`url`、`error`） | 200 `{video}` | 未知剧集 404 |
 | `POST /api/episodes/{id}/previs/world/video` | 启动本机后台白模视频任务；body 可带 `{captions=true, maxSeconds=0, timeout=1800}`（`maxSeconds` 0–600）。重复请求复用运行中任务 | 202 `{video, started:true}`；已有任务 200 `{video, started:false}` | 无原文/参数非法 400，未知剧集 404 |
 | `POST /api/episodes/{id}/previs/world/video/stop` | 取消该集正在运行的白模视频任务（保留上一版成片） | 200 `{video}` | 未知剧集 404 |
+
+单镜白模控制（写入 `scene.previs`，修改后对应原文世界工程变 `stale`）：
+
+| 方法与路径 | 作用 | 成功 | 不可用时 |
+| --- | --- | --- | --- |
+| `GET /api/episodes/{id}/scenes/{sceneId}/previs` | 读取该镜白模控制覆盖与 `hasOverride` | 200 `{episodeId, sceneId, previs, hasOverride}` | 未知剧集/分镜 404 |
+| `PUT/POST /api/episodes/{id}/scenes/{sceneId}/previs` | 校验并保存该镜覆盖；body 可为覆盖对象或 `{previs: ...}`；空对象清除 | 200 `{episode, sceneId, previs, hasOverride}` | 校验失败 400 `{error}`，未知剧集/分镜 404 |
+| `DELETE /api/episodes/{id}/scenes/{sceneId}/previs` | 清除该镜白模控制覆盖 | 200 `{episode, sceneId, previs:{}, hasOverride:false}` | 未知剧集/分镜 404 |
 
 白模媒体文件：
 
@@ -396,6 +415,67 @@ latestBackup / outputDir`。返回的 `previs` 与 GET 同构。
   已生成工程变 `stale`；隐藏/删除（回收站）的场景不参与、也不影响 digest。
 - **回退**：没有 `animatic.selectedScenes` 时，完全按下一节的原文语义推断。
 
+### 白模控制覆盖（`scene.previs`）
+
+每个分镜可以带一个可选的 `previs` 对象（由「06 预演 → 白模控制」编辑，或经
+`PUT/POST /api/episodes/{id}/scenes/{sceneId}/previs` 保存）。优先级：
+**`scene.previs` > 「05 分镜」镜头契约 > 原文推断**。保存前严格校验（未知字段、
+类型或范围错误都会拒绝且不改动已存数据），读取时若发现手工改坏的数据会忽略该镜
+覆盖并在 `meta.warnings` 中写明「白模控制已忽略」。
+
+```json
+{
+  "blocking": {
+    "莉娜": {"start": [2.0, -4.0], "end": [4.0, -6.0], "facing": [0.0, -1.0]}
+  },
+  "camera": {
+    "position": [1.0, 2.0, -1.0],
+    "target": [0.0, 1.4, 0.0],
+    "endPosition": [1.5, 2.2, -2.0],
+    "endTarget": [0.0, 1.4, 0.0],
+    "fov": 40,
+    "focalLengthMm": 50,
+    "cameraMove": "pull_out",
+    "shotSize": "特写",
+    "cameraAngle": "low_angle"
+  },
+  "actions": [
+    {"actor": "莉娜", "action": "receive", "startSec": 0.3, "durationSec": 1.0},
+    {"actor": "莉娜", "action": "walk", "startSec": 1.5, "durationSec": 2.0, "from": [2.0, -4.0], "to": [4.0, -6.0]}
+  ],
+  "props": {
+    "黑面包": {"visible": false, "position": [1.0, 1.2, 2.0], "rotationY": 45}
+  },
+  "passers": {"visible": true, "count": 4, "speedScale": 1.0}
+}
+```
+
+字段与作用：
+
+- `blocking`：`{角色名: {start?: [x,z], end?: [x,z], facing?: [x,z]}}`（x/z 范围 ±200）。
+  `start` 设为镜头起点站位，`facing`（缺省时用 `end`）为朝向目标点；`end` 与起点不同且
+  该角色没有显式移动动作时，自动追加整镜 `walk`（距离不足 0.15m 不追加，速度按引擎上限
+  裁剪）。走位点名的角色会强制在本镜可见。
+- `camera`：起止机位/目标 `position/target/endPosition/endTarget`（`[x,y,z]`，y 0.2–60）、
+  `fov`（10–120）、`focalLengthMm`（8–300，优先于 FOV）、`cameraMove`
+  （`fixed/push_in/pull_out/pan_left/pan_right/tilt_up/tilt_down/track/handheld`）、
+  `shotSize`（大远景/远景/全景/中全景/中景/中近景/近景/特写）、`cameraAngle`
+  （`eye_level/high_angle/low_angle/over_shoulder/pov/side/back/top_down`）。提供
+  `camera` 后用两帧 `source:"previs"` 关键帧（0 秒与镜头结束）替换原机位；未填的起止
+  点沿用原机位首帧，未填 `cameraMove` 时起止一致为 `fixed/static`，否则为 `track/tracking`。
+- `actions`：显式动作数组（最多 24 条），每条 `actor + action` 必填，可选
+  `startSec`（0–600）、`durationSec`（0.05–600）、`from/to`（`[x,z]`）。会先移除这些
+  角色原有的模板 / 分镜契约动作，再按顺序追加；移动类动作自动补路径偏移。未知角色被忽略。
+- `props`：`{道具名: {visible?, position?: [x,y,z], rotationY?}}`（y 0–30，朝向 -720–720）。
+  `visible` 覆盖该镜道具显隐，`position/rotationY` 覆盖摆放；步行机（mech）被显式摆放后
+  不再走模板自动位移动画。
+- `passers`：`visible`（`false` 隐藏本镜所有路人）、`count`（0–24 整数，截取启用路人列表
+  前 N 名）、`speedScale`（0.1–3.0，缩放行走速度）。被隐藏的路人元素状态保持不可见。
+- 被覆盖的分镜会在 `meta.scenes[]` 标记 `previsControlled: true`、`previsFields` 与完整
+  `previs`，镜头 `notes` 追加「白模控制覆盖」，并在 `plan.summary` / `meta.previsOverrideCount` /
+  `world.previsOverrideCount` 统计覆盖镜数；覆盖内容进入 `sourceDigest`，改动会让已生成
+  工程变 `stale`，重建时同样先备份。未选中的、回收站分镜的 `previs` 不参与构建和 digest。
+
 ### 原文推断的机位与动作
 
 - 每个镜头模板给出起止/中间机位与目标点（推镜、跟拍、上摇、环绕、右摇等），生成
@@ -456,6 +536,10 @@ BANZHUAN_TEST_BROWSER_EXPORT=1 /opt/homebrew/bin/python3.14 -m unittest tests.te
 - 语义字幕与动作对齐：首拍字幕/动作、`receive → walk` 离场时序、主演/角色分工；
 - 分镜契约优先控制：时长/字幕/动作/景别/角度/焦段/运镜/角色可见性/道具、未选与
   回收站过滤、digest 变化与 stale、缺契约/时长回退推断；
+- 白模控制覆盖 `scene.previs`：严格校验/舍入与非法输入拒绝、五类覆盖优先于镜头契约
+  （走位/自动 walk、机位关键帧与焦段优先、动作替换、道具显隐位置朝向、路人显隐数量）、
+  非法已存覆盖忽略并 warning、覆盖进入 digest 与 stale/备份、未选/回收站隔离、
+  服务层 roundtrip/清除/不变式、HTTP GET/PUT/POST/DELETE 与 400/404、前端编辑器标记；
 - 纯原文（无结构化字段）推断：3 拍/7 镜/24 秒覆盖集市/长街/协会，角色/道具/新闻镜头；
 - 原文缺失 unavailable、字幕清洗与折行；
 - `world_state` 生命周期（none → created → unchanged → rebuilt+备份 → stale → 改写）、
