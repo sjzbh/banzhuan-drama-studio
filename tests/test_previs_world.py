@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import socket
@@ -190,6 +191,35 @@ class WorldInferenceTests(unittest.TestCase):
         ]
         self.assertIn(("cast-46c4d312", "speak"), shot_07_actions)
         self.assertIn(("cast-5a4a821f", "read"), shot_07_actions)
+
+    def test_news_paper_sits_on_stand_and_clears_newsboy_shot_sightline(self) -> None:
+        elements = {item["id"]: item for item in self.project["elements"]}
+        paper = elements["prop-paper"]["position"]
+        stand = elements["world-street-newsstand"]["position"]
+        self.assertAlmostEqual(paper["x"], 4.3)
+        self.assertAlmostEqual(paper["y"], 1.48)
+        self.assertAlmostEqual(paper["z"], -20.9)
+        self.assertLess(math.hypot(paper["x"] - stand["x"], paper["z"] - stand["z"]), 1.5)
+
+        shot = next(item for item in self.plan["shots"] if item["id"] == "shot-07")
+        frames = shot["cameraKeyframes"] + [
+            {"position": shot["cameraEnd"]["position"], "target": shot["cameraEnd"]["target"]}
+        ]
+
+        def segment_distance(px: float, pz: float, ax: float, az: float, bx: float, bz: float) -> float:
+            dx, dz = bx - ax, bz - az
+            if dx == 0 and dz == 0:
+                return math.hypot(px - ax, pz - az)
+            t = max(0.0, min(1.0, ((px - ax) * dx + (pz - az) * dz) / (dx * dx + dz * dz)))
+            return math.hypot(px - (ax + t * dx), pz - (az + t * dz))
+
+        for frame in frames:
+            position, target = frame["position"], frame["target"]
+            distance = segment_distance(
+                paper["x"], paper["z"],
+                position["x"], position["z"], target["x"], target["z"],
+            )
+            self.assertGreater(distance, 0.9, f"报纸道具遮挡机位视线: {frame}")
 
     def test_first_market_beat_captions_and_exchange_actions_follow_source(self) -> None:
         scenes = {scene["shotId"]: scene for scene in self.meta["scenes"]}

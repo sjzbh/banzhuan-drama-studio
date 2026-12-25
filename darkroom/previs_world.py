@@ -1047,7 +1047,8 @@ def _prop_element(
     if kind == "panel" and "street" in zones:
         return _el(unique_id("prop-panel"), "wall", name, -4.5, 1.7, -18.5, 0.08, 1.2, 1.8, "#9fe3ea")
     if kind == "paper" and "street" in zones:
-        return _el(unique_id("prop-paper"), "wall", name, 2.8, 1.3, -19.75, 0.9, 0.7, 0.06, "#e8e2d0")
+        # 摆在街边报摊顶面，避免悬在报童镜头（07）的机位与目标之间遮挡画面。
+        return _el(unique_id("prop-paper"), "wall", name, 4.3, 1.48, -20.9, 0.9, 0.7, 0.06, "#e8e2d0")
     if kind == "mech" and "street" in zones:
         return _el(
             unique_id("prop-mech"), "cylinder", name, 0.8, 1.1, -11.8, 1.3, 2.2, 1.3, "#b08d57",
