@@ -1297,20 +1297,20 @@ def list_backups(out_dir: str | Path) -> list[str]:
     return sorted(p.name for p in backups.iterdir() if p.is_dir())
 
 
-def write_project(
+def _write_payload_files(
     out_dir: str | Path,
-    episode: dict[str, Any],
+    payload: dict[str, Any],
     *,
     force: bool = False,
-    now_ms: int | None = None,
+    mode: str = "storyboard",
 ) -> dict[str, Any]:
-    """构建并落盘 project.json / meta.json；同 digest 不覆盖，覆盖前备份。"""
+    """把已构建的 project/meta 落盘；同 digest 不覆盖，覆盖前备份。"""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     project_path = out_path / "project.json"
     meta_path = out_path / "meta.json"
-    payload = build_payload(episode, now_ms=now_ms)
-    project, meta, digest = payload["project"], payload["meta"], payload["meta"]["sourceDigest"]
+    project, meta = payload["project"], payload["meta"]
+    digest = meta["sourceDigest"]
     issues = validate_project(project)
     if issues:
         raise ValueError("3D 预演工程校验未通过：" + "；".join(issues[:6]))
@@ -1325,6 +1325,7 @@ def write_project(
         and str(existing_meta.get("sourceDigest") or "") == digest
         and str(existing_meta.get("generator") or "") == GENERATOR
         and existing_meta.get("schemaVersion") == SCHEMA_VERSION
+        and str(existing_meta.get("mode") or "storyboard") == mode
     )
     if same_source and not force:
         return {
@@ -1359,6 +1360,84 @@ def write_project(
         "projectPath": str(project_path),
         "metaPath": str(meta_path),
         "meta": meta,
+    }
+
+
+def write_project(
+    out_dir: str | Path,
+    episode: dict[str, Any],
+    *,
+    force: bool = False,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """构建并落盘 project.json / meta.json；同 digest 不覆盖，覆盖前备份。"""
+    payload = build_payload(episode, now_ms=now_ms)
+    return _write_payload_files(out_dir, payload, force=force, mode="storyboard")
+
+
+def _inspect_saved_project(
+    out_path: Path,
+    *,
+    episode_id: str,
+    planned_count: int,
+    planned_total: float,
+    fresh_meta: dict[str, Any],
+    current_digest: str,
+    mode: str = "storyboard",
+) -> dict[str, Any]:
+    """对比磁盘上的工程与当前 payload，给 storyboard/world 两种模式共用。"""
+    project_path = out_path / "project.json"
+    meta_path = out_path / "meta.json"
+    existing_project = read_json(project_path, None)
+    existing_meta = read_json(meta_path, None)
+
+    if not project_path.exists() and not meta_path.exists():
+        status = "none"
+        saved_meta: dict[str, Any] = {}
+    elif not project_path.exists() or not meta_path.exists():
+        status = "stale"
+        saved_meta = existing_meta if isinstance(existing_meta, dict) else {}
+    elif not isinstance(existing_project, dict) or not isinstance(existing_meta, dict):
+        status = "stale"
+        saved_meta = existing_meta if isinstance(existing_meta, dict) else {}
+    else:
+        saved_meta = existing_meta
+        same_episode = str(saved_meta.get("episodeId") or "") == episode_id
+        same_digest = str(saved_meta.get("sourceDigest") or "") == current_digest
+        same_generator = (
+            str(saved_meta.get("generator") or "") == GENERATOR
+            and saved_meta.get("schemaVersion") == SCHEMA_VERSION
+            and str(saved_meta.get("mode") or "storyboard") == mode
+        )
+        status = "ready" if (same_episode and same_digest and same_generator) else "stale"
+
+    if saved_meta:
+        scene_count = int(_num(saved_meta.get("sceneCount"), planned_count))
+        total_seconds = _round3(_num(saved_meta.get("totalSeconds"), planned_total))
+        scenes = saved_meta.get("scenes") if isinstance(saved_meta.get("scenes"), list) else []
+        warnings = [str(item) for item in (saved_meta.get("warnings") or []) if str(item).strip()]
+        saved_digest = str(saved_meta.get("sourceDigest") or "")
+        generated_at = str(saved_meta.get("generatedAt") or "")
+    else:
+        scene_count = planned_count
+        total_seconds = planned_total
+        scenes = []
+        warnings = list(fresh_meta.get("warnings") or [])
+        saved_digest = ""
+        generated_at = ""
+
+    if status == "stale" and not saved_digest:
+        warnings = list(fresh_meta.get("warnings") or [])
+    return {
+        "status": status,
+        "sceneCount": scene_count,
+        "totalSeconds": total_seconds,
+        "digest": saved_digest,
+        "currentDigest": current_digest,
+        "stale": status == "stale",
+        "scenes": scenes,
+        "warnings": warnings,
+        "generatedAt": generated_at,
     }
 
 
@@ -1406,60 +1485,17 @@ def state(episode: dict[str, Any], out_dir: str | Path) -> dict[str, Any]:
         return base
 
     payload = build_payload(episode, now_ms=0)
-    current_digest = payload["meta"]["sourceDigest"]
     fresh_meta = payload["meta"]
-    existing_project = read_json(project_path, None)
-    existing_meta = read_json(meta_path, None)
-
-    if not project_path.exists() and not meta_path.exists():
-        status = "none"
-        saved_meta: dict[str, Any] = {}
-    elif not project_path.exists() or not meta_path.exists():
-        status = "stale"
-        saved_meta = existing_meta if isinstance(existing_meta, dict) else {}
-    elif not isinstance(existing_project, dict) or not isinstance(existing_meta, dict):
-        status = "stale"
-        saved_meta = existing_meta if isinstance(existing_meta, dict) else {}
-    else:
-        saved_meta = existing_meta
-        same_episode = str(saved_meta.get("episodeId") or "") == episode_id
-        same_digest = str(saved_meta.get("sourceDigest") or "") == current_digest
-        same_generator = (
-            str(saved_meta.get("generator") or "") == GENERATOR
-            and saved_meta.get("schemaVersion") == SCHEMA_VERSION
-        )
-        status = "ready" if (same_episode and same_digest and same_generator) else "stale"
-
-    if saved_meta:
-        scene_count = int(_num(saved_meta.get("sceneCount"), planned_count))
-        total_seconds = _round3(_num(saved_meta.get("totalSeconds"), planned_total))
-        scenes = saved_meta.get("scenes") if isinstance(saved_meta.get("scenes"), list) else []
-        warnings = [str(item) for item in (saved_meta.get("warnings") or []) if str(item).strip()]
-        saved_digest = str(saved_meta.get("sourceDigest") or "")
-        generated_at = str(saved_meta.get("generatedAt") or "")
-    else:
-        scene_count = planned_count
-        total_seconds = planned_total
-        scenes = []
-        warnings = list(fresh_meta.get("warnings") or [])
-        saved_digest = ""
-        generated_at = ""
-
-    if status == "stale" and not saved_digest:
-        warnings = list(fresh_meta.get("warnings") or [])
-    base.update(
-        {
-            "status": status,
-            "sceneCount": scene_count,
-            "totalSeconds": total_seconds,
-            "digest": saved_digest,
-            "currentDigest": current_digest,
-            "stale": status == "stale",
-            "scenes": scenes,
-            "warnings": warnings,
-            "generatedAt": generated_at,
-        }
+    snapshot = _inspect_saved_project(
+        out_path,
+        episode_id=episode_id,
+        planned_count=planned_count,
+        planned_total=planned_total,
+        fresh_meta=fresh_meta,
+        current_digest=str(fresh_meta["sourceDigest"]),
+        mode="storyboard",
     )
+    base.update(snapshot)
     return base
 
 
@@ -1512,6 +1548,14 @@ class PrevisService:
     # -- paths / process table ------------------------------------------------
     def dir_for(self, episode_id: str) -> Path:
         return Path(self.config.previs_dir) / _episode_component(episode_id)
+
+    def world_dir_for(self, episode_id: str) -> Path:
+        """原文世界白模独立目录，避免与分镜白模互相覆盖。"""
+        return self.dir_for(episode_id) / "world"
+
+    @staticmethod
+    def _stage_key(episode_id: str, mode: str = "storyboard") -> str:
+        return episode_id if mode == "storyboard" else f"{episode_id}::world"
 
     def _node_candidates(self) -> list[str]:
         if self._node_override:
@@ -1649,9 +1693,9 @@ class PrevisService:
         self._terminate_entry(entry)
         return None
 
-    def _public_stage(self, episode_id: str) -> dict[str, Any]:
+    def _public_stage(self, episode_id: str, mode: str = "storyboard") -> dict[str, Any]:
         with self.lock:
-            entry = self._live_entry(episode_id)
+            entry = self._live_entry(self._stage_key(episode_id, mode))
             if not entry:
                 return {"running": False, "url": None, "port": None, "pid": None}
             return {
@@ -1672,7 +1716,15 @@ class PrevisService:
         except Exception:  # noqa: BLE001
             return False
 
-    def _spawn_stage(self, episode_id: str, out_dir: Path, node: str) -> dict[str, Any]:
+    def _spawn_stage(
+        self,
+        episode_id: str,
+        out_dir: Path,
+        node: str,
+        *,
+        mode: str = "storyboard",
+    ) -> dict[str, Any]:
+        key = self._stage_key(episode_id, mode)
         port = _free_port()
         url = f"http://127.0.0.1:{port}/"
         log_path = out_dir / "stage.log"
@@ -1711,7 +1763,7 @@ class PrevisService:
             "log": log_handle,
             "startedAt": time.time(),
         }
-        self._stages[episode_id] = entry
+        self._stages[key] = entry
         deadline = time.monotonic() + max(1.0, self.start_timeout)
         failure = ""
         while time.monotonic() < deadline:
@@ -1723,35 +1775,95 @@ class PrevisService:
             time.sleep(0.1)
         else:
             failure = "等待 3D 舞台就绪超时"
-        self._stages.pop(episode_id, None)
+        self._stages.pop(key, None)
         self._terminate_entry(entry)
         tail = _tail_text(log_path)
         message = failure + (f"：{tail}" if tail else "")
         raise PrevisUnavailable(message[:600], reason="start_failed")
 
-    def _state_for(self, episode: dict[str, Any], episode_id: str) -> dict[str, Any]:
-        out_dir = self.dir_for(episode_id)
-        current = state(episode, out_dir)
-        current["engine"] = self.engine_info()
-        current["stage"] = self._public_stage(episode_id)
+    def _chapter_text_for(self, episode: dict[str, Any], episode_id: str) -> str:
+        getter = getattr(self.episodes, "chapter_text", None)
+        if callable(getter):
+            try:
+                text = getter(episode_id)
+            except Exception:  # noqa: BLE001 - vault 缺章节文件时回退 episode 内联原文
+                text = ""
+            if isinstance(text, str) and text.strip():
+                return text
+        text = episode.get("chapter") if isinstance(episode, dict) else ""
+        return text if isinstance(text, str) else ""
+
+    def _combined_state(self, episode: dict[str, Any], episode_id: str) -> dict[str, Any]:
+        from . import previs_world
+
+        current = state(episode, self.dir_for(episode_id))
+        engine = self.engine_info()
+        current["engine"] = engine
+        current["stage"] = self._public_stage(episode_id, "storyboard")
+        chapter_text = self._chapter_text_for(episode, episode_id)
+        world = previs_world.world_state(episode, chapter_text, self.world_dir_for(episode_id))
+        world["engine"] = engine
+        world["stage"] = self._public_stage(episode_id, "chapter-world")
+        current["mode"] = (
+            "storyboard"
+            if current.get("status") != "empty"
+            else ("chapter-world" if world.get("available") else "storyboard")
+        )
+        current["world"] = world
         return current
+
+    def _state_for(self, episode: dict[str, Any], episode_id: str) -> dict[str, Any]:
+        return self._combined_state(episode, episode_id)
 
     # -- public API -----------------------------------------------------------
     def state(self, episode_id: str) -> dict[str, Any]:
         episode = self.episodes.get(episode_id)
-        return self._state_for(episode, episode_id)
+        return self._combined_state(episode, episode_id)
 
-    def open_stage(self, episode_id: str, *, force: bool = False) -> dict[str, Any]:
+    def open_stage(
+        self,
+        episode_id: str,
+        *,
+        force: bool = False,
+        mode: str = "storyboard",
+    ) -> dict[str, Any]:
+        if mode not in {"storyboard", "chapter-world"}:
+            raise ValueError(f"不支持的 3D 预演模式：{mode}")
         with self.lock:
             node = self._require_engine()
             episode = self.episodes.get(episode_id)
+            if mode == "chapter-world":
+                from . import previs_world
+
+                chapter_text = self._chapter_text_for(episode, episode_id)
+                out_dir = self.world_dir_for(episode_id)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                result = previs_world.write_world_project(
+                    out_dir, episode, chapter_text, force=force
+                )
+                key = self._stage_key(episode_id, mode)
+                entry = self._live_entry(key)
+                if entry is None:
+                    self._spawn_stage(episode_id, out_dir, node, mode=mode)
+                current = self._combined_state(episode, episode_id)
+                build = {
+                    "written": bool(result.get("written")),
+                    "skipped": bool(result.get("skipped")),
+                    "reason": str(result.get("reason") or ""),
+                    "backup": str(result.get("backup") or ""),
+                    "digest": str(result.get("digest") or ""),
+                }
+                current["build"] = build
+                if isinstance(current.get("world"), dict):
+                    current["world"]["build"] = dict(build)
+                return current
             out_dir = self.dir_for(episode_id)
             out_dir.mkdir(parents=True, exist_ok=True)
             result = write_project(out_dir, episode, force=force)
             entry = self._live_entry(episode_id)
             if entry is None:
                 self._spawn_stage(episode_id, out_dir, node)
-            current = self._state_for(episode, episode_id)
+            current = self._combined_state(episode, episode_id)
             current["build"] = {
                 "written": bool(result.get("written")),
                 "skipped": bool(result.get("skipped")),
@@ -1761,13 +1873,13 @@ class PrevisService:
             }
             return current
 
-    def stop_stage(self, episode_id: str) -> dict[str, Any]:
+    def stop_stage(self, episode_id: str, *, mode: str = "storyboard") -> dict[str, Any]:
         with self.lock:
             episode = self.episodes.get(episode_id)
-            entry = self._stages.pop(episode_id, None)
+            entry = self._stages.pop(self._stage_key(episode_id, mode), None)
             if entry is not None:
                 self._terminate_entry(entry)
-            return self._state_for(episode, episode_id)
+            return self._combined_state(episode, episode_id)
 
     def stop_all(self) -> None:
         with self.lock:

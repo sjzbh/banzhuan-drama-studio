@@ -64,9 +64,18 @@ API Key（或把文本供应商切到方舟）。Agent Plan Key 可选，主通�
 ## 3D 白模片场（Previs）
 
 「06 预演」卡除了 2.5D Animatic，还接入内置的 **Kunpeng Director**（MIT，已 vendor 预构建产物）：
-按当前分镜的镜头契约自动摆出人物白模、场景锚点、道具、机位与运镜关键帧，在本地
-`127.0.0.1` sidecar 的 3D 舞台里零成本看走位/轴线。不改同源工程、覆盖前自动备份；
-只读选中镜头，不调用任何付费 API。要求 Node.js 20+，详见 [docs/PREVIS.md](docs/PREVIS.md)。
+
+- **分镜白模**：按当前分镜的镜头契约自动摆出人物白模、场景锚点、道具、机位与运镜关键帧，
+  在本地 `127.0.0.1` sidecar 的 3D 舞台里零成本看走位/轴线。
+- **原文世界白模**：不用先拆分镜，直接以章节原文推断场景区域、角色、道具、路人与节拍，
+  机位在白模世界里推拉摇移，路人沿路线持续行走。
+- **白模视频导出**：`tools/previs_video.py` 用 Playwright 驱动舞台逐帧导出，Pillow 叠加
+  章节标题/镜头信息/原文片段字幕，编码 H.264 MP4（ffmpeg 优先，macOS 无 ffmpeg 时用
+  系统 AVFoundation），例如：
+  `python tools/previs_video.py --vault vault --episode ep0001 --out out/previs/ep0001-世界白模.mp4`。
+
+不改同源工程、覆盖前自动备份；不调用任何付费 API。要求 Node.js 20+；导出视频另需
+Playwright + 本机 Chrome/Chromium 与 Pillow（ffmpeg 可选）。详见 [docs/PREVIS.md](docs/PREVIS.md)。
 
 ## v0.3.0 做了什么
 
@@ -115,6 +124,8 @@ darkroom/
   providers.py / errors.py             模型通道、错误分类、退避与主备路由
   jobs.py                              SQLite 持久任务队列与 Worker
   previs.py                            3D 白模片场：分镜契约 → Kunpeng 工程、校验、备份与 sidecar
+  previs_world.py                      原文世界白模：原文 → 场景/角色/道具/路人/机位关键帧
+  previs_video.py                      白模原文视频导出：逐帧截取、字幕叠加、ffmpeg/Swift 编码
   mcp_server.py                        外部 Agent 的 stdio MCP Server
 web/assets/
   app.js + modules/                    主工作台 ES Modules
@@ -122,6 +133,7 @@ web/assets/
 tests/                                 Fake Ark / Fake DeepSeek 回归测试
 docs/                                  API、配音、连续性、打包、长版说明
 packaging/                             便携版构建与 ffmpeg 许可说明
+tools/previs_video.py                白模原文视频导出 CLI（tools/previs_encode.swift 为 macOS 编码回退）
 vendor/kunpeng-director/               内置 3D 白模片场预构建产物（MIT + 依赖许可证）
 ```
 

@@ -984,6 +984,19 @@
                     <div class="film-previs-stage" id="film-previs-stage">
                       <p class="flow-card-note">点「生成 / 打开 3D 舞台」后，本机会按当前分镜和镜头契约摆好白模人物、场景锚点、道具与机位；不调用付费 API，也不需要独立显卡。</p>
                     </div>
+                    <div class="film-previs-world">
+                      <div class="film-animatic-section-head">原文世界白模（只要章节原文 · 场景 / 机位运动 / 路人）</div>
+                      <div class="flow-card-actions film-previs-actions">
+                        <button type="button" class="button button-outline" id="film-previs-world-open">生成 / 打开 原文世界舞台 ↗</button>
+                        <button type="button" class="button button-ghost" id="film-previs-world-rebuild" title="按最新原文与节拍强制重建；覆盖前自动备份到 backups/">按最新原文更新并打开 ↻</button>
+                        <button type="button" class="button button-ghost" id="film-previs-world-stop" hidden>停止原文世界舞台</button>
+                        <a class="button button-ghost" id="film-previs-world-new-window" target="_blank" rel="noopener" hidden>新窗口打开 ↗</a>
+                      </div>
+                      <div class="flow-card-note film-previs-summary" id="film-previs-world-summary">还没有读取原文世界白模状态。</div>
+                      <div class="film-previs-stage" id="film-previs-world-stage">
+                        <p class="flow-card-note">不需要先拆分镜：点「生成 / 打开 原文世界舞台」会直接按章节原文推断场景、道具与角色，摆出可在世界中运动的机位和路人；不调用付费 API。</p>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </article>

@@ -231,6 +231,35 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
             self._json({"previs": self.app.previs.stop_stage(route[1])})
             return True
 
+    if len(route) == 4 and route[0] == "episodes" and route[2] == "previs" and route[3] == "world":
+        if method == "POST":
+            data = self._read_json()
+            force = parse_bool(data.get("force"))
+            try:
+                current = self.app.previs.open_stage(route[1], force=force, mode="chapter-world")
+            except PrevisUnavailable as exc:
+                self._json({"error": str(exc), "previs": self.app.previs.state(route[1])}, status=503)
+                return True
+            self._json({"previs": current, "build": current.get("build")}, status=201)
+            return True
+
+    if len(route) == 5 and route[0] == "episodes" and route[2] == "previs" and route[3] == "world" and route[4] == "rebuild":
+        if method == "POST":
+            self._read_json()
+            try:
+                current = self.app.previs.open_stage(route[1], force=True, mode="chapter-world")
+            except PrevisUnavailable as exc:
+                self._json({"error": str(exc), "previs": self.app.previs.state(route[1])}, status=503)
+                return True
+            self._json({"previs": current, "build": current.get("build")})
+            return True
+
+    if len(route) == 5 and route[0] == "episodes" and route[2] == "previs" and route[3] == "world" and route[4] == "stop":
+        if method == "POST":
+            self._read_json()
+            self._json({"previs": self.app.previs.stop_stage(route[1], mode="chapter-world")})
+            return True
+
     if route == ["narrative-kb"] and method == "GET":
         self._json(
             {

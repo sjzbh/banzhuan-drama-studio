@@ -3306,7 +3306,9 @@ export function renderFilmPrevis(episode) {
   if (!episode) {
     text = "还没有打开项目。";
   } else if (!hasScenes) {
-    text = "还没有分镜。先到「05 分镜」拆出镜头，再生成 3D 白模片场。";
+    text = current?.world?.available
+      ? "还没有分镜；可直接用下方「原文世界白模」按章节原文生成场景、机位与路人运动。"
+      : "还没有分镜。先到「05 分镜」拆出镜头，再生成 3D 白模片场。";
   } else if (!current) {
     text = `当前 ${plannedCount} 镜。正在读取 3D 舞台状态；展开本卡会重新刷新。`;
   } else {
@@ -3338,6 +3340,7 @@ export function renderFilmPrevis(episode) {
     text = parts.join("｜");
   }
   if (summary.textContent !== text) summary.textContent = text;
+  renderFilmWorldPrevis(episode, current, { busy, engine, engineOk });
 
   if (openBtn) {
     openBtn.hidden = !hasScenes;
@@ -3380,6 +3383,118 @@ export function renderFilmPrevis(episode) {
       + `<p class="film-previs-meta">${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s · 白模机位与走位 · 可直接在舞台里调整并保存${staleNote}</p>`;
   } else {
     stageBox.innerHTML = `<p class="flow-card-note">${status === "stale" ? "分镜已改动，旧舞台已停止；点「按新分镜更新并打开」会先备份旧工程再重建。" : "工程已就绪，点「打开 3D 舞台」启动本机白模片场；不调用付费 API。"}</p>`;
+  }
+}
+
+function renderFilmWorldPrevis(episode, current, { busy, engine, engineOk }) {
+  const summary = $("#film-previs-world-summary");
+  if (!summary) return;
+  const world = current?.world || null;
+  const openBtn = $("#film-previs-world-open");
+  const rebuildBtn = $("#film-previs-world-rebuild");
+  const stopBtn = $("#film-previs-world-stop");
+  const newWindow = $("#film-previs-world-new-window");
+  const stageBox = $("#film-previs-world-stage");
+  const available = Boolean(world?.available);
+  const status = world?.status || "none";
+  const stage = world?.stage || { running: false, url: null };
+  const worldSummary = world?.world || {};
+  const zones = (worldSummary.zones || []).map((zone) => zone.name).filter(Boolean);
+  const cast = Array.isArray(worldSummary.cast) ? worldSummary.cast : [];
+  const props = Array.isArray(worldSummary.props) ? worldSummary.props : [];
+  const passers = Array.isArray(worldSummary.passersby) ? worldSummary.passersby : [];
+  const beats = Array.isArray(worldSummary.beats) ? worldSummary.beats : [];
+  const passerCount = Number(worldSummary.passerCount ?? passers.length);
+  const plannedCount = Number(world?.plannedSceneCount ?? worldSummary.sceneCount ?? 0);
+  const plannedSeconds = Number(world?.plannedTotalSeconds ?? worldSummary.totalSeconds ?? 0);
+  const sceneCount = Number(world?.sceneCount || 0);
+  const totalSeconds = Number(world?.totalSeconds || 0);
+  const outputDir = world?.outputDir || "";
+  const warnings = Array.isArray(world?.warnings) ? world.warnings : [];
+
+  let text = "";
+  if (!episode) {
+    text = "还没有打开项目。";
+  } else if (!current) {
+    text = "正在读取原文世界白模状态；展开本卡会重新刷新。";
+  } else if (!available) {
+    text = "当前集还没有章节原文或节拍，无法生成原文世界白模。";
+  } else {
+    const parts = [];
+    if (status === "none") {
+      parts.push(`还没有生成原文世界白模：计划 ${plannedCount} 镜 · ${plannedSeconds.toFixed(2)}s（${beats.length} 个节拍 · ${passerCount} 名路人）`);
+    } else if (status === "stale") {
+      parts.push(`原文或节拍已改动，原文世界工程已过期（已存 ${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s；当前计划 ${plannedCount} 镜 · ${plannedSeconds.toFixed(2)}s）`);
+    } else {
+      parts.push(`原文世界白模工程就绪（${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s · 路人 ${passerCount} 名）`);
+    }
+    if (zones.length) parts.push(`场景区：${zones.join(" / ")}`);
+    if (cast.length) parts.push(`角色：${cast.join("、")}`);
+    if (passers.length) {
+      const lanes = [...new Set(passers.map((passer) => passer.lane).filter(Boolean))];
+      parts.push(`路人：${passers.slice(0, 4).map((passer) => `${passer.name}${passer.lane ? `（${passer.lane}）` : ""}`).join("、")}${passers.length > 4 ? ` 等 ${passers.length} 名` : ""}${lanes.length ? ` · 步道 ${lanes.length} 条` : ""}`);
+    }
+    if (props.length) parts.push(`道具：${props.join("、")}`);
+    if (engine) {
+      if (engineOk) {
+        const nodeVersion = engine.node?.version || "";
+        parts.push(`引擎 Kunpeng Director ${engine.version || ""}${nodeVersion ? ` · Node ${nodeVersion}` : ""} · ${engine.license || "MIT"}`);
+      } else {
+        parts.push(`⚠ ${engine.reason || "3D 引擎不可用"}`);
+      }
+    }
+    if (stage.running && stage.url) parts.push(`舞台运行中：${stage.url}`);
+    else if (status !== "unavailable") parts.push("舞台未启动（点「生成 / 打开 原文世界舞台」启动本机 sidecar）");
+    if (outputDir) parts.push(`工程目录：${outputDir}`);
+    if (Number(world?.backups || 0) > 0 && world?.latestBackup) {
+      parts.push(`备份 ${world.backups} 份（最近 ${world.latestBackup}）`);
+    }
+    if (warnings.length) parts.push(`⚠ ${warnings.slice(0, 3).join("；")}`);
+    text = parts.join("｜");
+  }
+  if (summary.textContent !== text) summary.textContent = text;
+
+  if (openBtn) {
+    openBtn.hidden = !available;
+    openBtn.disabled = busy || !available || Boolean(engine && !engineOk);
+    openBtn.textContent = busy
+      ? "正在准备原文世界舞台…"
+      : status === "stale"
+        ? "按最新原文更新并打开舞台 ↗"
+        : status === "ready"
+          ? "打开原文世界舞台 ↗"
+          : "生成 / 打开 原文世界舞台 ↗";
+  }
+  if (rebuildBtn) {
+    rebuildBtn.hidden = !available;
+    rebuildBtn.disabled = busy || !available || Boolean(engine && !engineOk);
+    rebuildBtn.textContent = busy ? "重建中…" : "按最新原文更新并打开 ↻";
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !stage.running;
+    stopBtn.disabled = busy;
+  }
+  if (newWindow) {
+    newWindow.hidden = !(stage.running && stage.url);
+    if (stage.running && stage.url) newWindow.href = stage.url;
+    else newWindow.removeAttribute("href");
+  }
+  if (!stageBox) return;
+  const cacheKey = `${world?.digest || world?.currentDigest || "0"}-${world?.generatedAt || "0"}`;
+  const signature = `${available}|${status}|${cacheKey}|${stage.running ? stage.url : ""}|${engineOk}|${engine?.reason || ""}|${passerCount}|${zones.length}`;
+  if (stageBox.dataset.signature === signature) return;
+  stageBox.dataset.signature = signature;
+  if (!episode || !available) {
+    stageBox.innerHTML = `<p class="flow-card-note">当前集有章节原文或节拍后，可以在这里进入原文世界白模舞台。</p>`;
+  } else if (engine && !engineOk) {
+    stageBox.innerHTML = `<p class="flow-card-note">⚠ ${escapeHtml(engine.reason || "3D 引擎不可用")}。安装 Node.js 20+ 或检查内置引擎后可重试。</p>`;
+  } else if (stage.running && stage.url) {
+    const frameUrl = `${stage.url}?v=${encodeURIComponent(cacheKey)}`;
+    const staleNote = status === "stale" ? " · ⚠ 原文已改动，当前舞台显示旧工程；请点「按最新原文更新并打开舞台」" : "";
+    stageBox.innerHTML = `<iframe class="film-previs-frame" src="${escapeAttr(frameUrl)}" title="原文世界白模片场" loading="lazy" allow="fullscreen"></iframe>`
+      + `<p class="film-previs-meta">${sceneCount} 镜 · ${totalSeconds.toFixed(2)}s · 原文推断 ${zones.length} 个场景区 · 路人 ${passerCount} 名 · 机位关键帧 · 可直接在舞台里调整并保存${staleNote}</p>`;
+  } else {
+    stageBox.innerHTML = `<p class="flow-card-note">${status === "stale" ? "原文或节拍已改动，旧舞台已停止；点「按最新原文更新并打开舞台」会先备份旧工程再重建。" : "工程已就绪，点「打开原文世界舞台」启动本机白模片场；不调用付费 API。"}</p>`;
   }
 }
 
@@ -3786,6 +3901,66 @@ export async function openFilmPrevis(force = false) {
     );
   } catch (error) {
     toast(error.message || "3D 舞台启动失败", "error", 7000);
+    await syncFilmPrevisState(episodeId);
+  } finally {
+    state.film.previsBusy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFilmPrevis(state.film.episode);
+    }
+  }
+}
+
+export async function openFilmWorldPrevis(force = false) {
+  if (!state.film.episode || state.film.previsBusy) return;
+  const episodeId = state.film.episode.id;
+  state.film.previsBusy = true;
+  renderFilmPrevis(state.film.episode);
+  try {
+    const path = `/api/episodes/${encodeURIComponent(episodeId)}/previs/world${force ? "/rebuild" : ""}`;
+    const data = await api(path, { method: "POST", body: force ? {} : { force: false } });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.previs = data.previs || null;
+    }
+    const build = data.build || data.previs?.build || {};
+    const fresh = data.previs?.world || {};
+    const worldSummary = fresh.world || {};
+    const action = build.written
+      ? (build.backup ? "已按原文重建世界白模工程（旧工程已备份）" : "已按原文生成世界白模工程")
+      : (build.skipped ? "世界白模工程已是最新，直接打开现有舞台" : "世界白模工程已就绪");
+    const warnings = (fresh.warnings || []).slice(0, 2);
+    toast(
+      `${action}：${Number(fresh.sceneCount || 0)} 镜 · ${Number(fresh.totalSeconds || 0).toFixed(2)}s · 路人 ${Number(worldSummary.passerCount || 0)} 名（本机白模，未调用付费 API）`
+        + `${warnings.length ? `｜⚠ ${warnings.join("；")}` : ""}`,
+      "success",
+      6500,
+    );
+  } catch (error) {
+    toast(error.message || "原文世界舞台启动失败", "error", 7000);
+    await syncFilmPrevisState(episodeId);
+  } finally {
+    state.film.previsBusy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFilmPrevis(state.film.episode);
+    }
+  }
+}
+
+export async function stopFilmWorldPrevis() {
+  if (!state.film.episode || state.film.previsBusy) return;
+  const episodeId = state.film.episode.id;
+  state.film.previsBusy = true;
+  renderFilmPrevis(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/previs/world/stop`, {
+      method: "POST",
+      body: {},
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.previs = data.previs || null;
+    }
+    toast("原文世界舞台已停止；工程文件保留在 vault/previs/<集>/world，下次可直接再打开。", "info", 4500);
+  } catch (error) {
+    toast(error.message, "error", 6000);
     await syncFilmPrevisState(episodeId);
   } finally {
     state.film.previsBusy = false;

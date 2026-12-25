@@ -75,6 +75,9 @@
 | GET/POST | `/api/episodes/{id}/previs` |
 | POST | `/api/episodes/{id}/previs/rebuild` |
 | POST | `/api/episodes/{id}/previs/stop` |
+| POST | `/api/episodes/{id}/previs/world` |
+| POST | `/api/episodes/{id}/previs/world/rebuild` |
+| POST | `/api/episodes/{id}/previs/world/stop` |
 | GET/POST | `/api/episodes/{id}/quality` |
 | POST | `/api/episodes/{id}/replan` |
 | POST | `/api/episodes/{id}/replan-in-place` |
