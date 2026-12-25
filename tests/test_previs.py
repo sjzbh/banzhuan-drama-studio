@@ -256,6 +256,49 @@ class PrevisAdapterTests(unittest.TestCase):
         self.assertIn("摄影机与「织雪」碰撞", issues)
         self.assertIn("位置重叠", issues)
 
+    def test_more_than_eight_anchors_use_distinct_overflow_slots(self) -> None:
+        episode = {
+            "id": "ep-many-anchors",
+            "title": "多锚点世界",
+            "cast": [],
+            "locations": [
+                {"id": "SCN-0001", "name": "集市街"},
+                {"id": "SCN-0002", "name": "主街"},
+            ],
+            "props": [],
+            "scenes": [
+                {
+                    "id": "market",
+                    "title": "集市",
+                    "duration": 3,
+                    "sceneAssetId": "SCN-0001",
+                    "sceneAnchors": ["木板摊", "布棚", "麻袋木箱", "驮兽", "布告牌", "门"],
+                    "contract": {
+                        "location": {"sceneAssetId": "SCN-0001", "anchors": ["木板摊", "布棚", "麻袋木箱", "驮兽", "布告牌", "门"]},
+                    },
+                },
+                {
+                    "id": "street",
+                    "title": "主街",
+                    "duration": 3,
+                    "sceneAssetId": "SCN-0002",
+                    "sceneAnchors": ["魔导步行机通道", "圆形协会塔", "拉丁招牌", "高炉", "铜环", "北部工业园"],
+                    "contract": {
+                        "location": {"sceneAssetId": "SCN-0002", "anchors": ["魔导步行机通道", "圆形协会塔", "拉丁招牌", "高炉", "铜环", "北部工业园"]},
+                    },
+                },
+            ],
+        }
+        payload = previs.build_payload(episode, now_ms=0)
+        self.assertEqual(previs.validate_project(payload["project"]), [])
+        envs = [item for item in payload["project"]["elements"] if item["id"].startswith("env-")]
+        self.assertEqual(len(envs), 12)
+        positions = [
+            (round(item["position"]["x"], 3), round(item["position"]["z"], 3))
+            for item in envs
+        ]
+        self.assertEqual(len(set(positions)), 12)
+
     def test_multi_actor_and_props_layout_stays_clean(self) -> None:
         cast = [{"name": f"角色{i}", "characterId": f"c{i:04d}"} for i in range(10)]
         props = [{"id": f"p{i}", "name": f"道具{i}"} for i in range(8)]

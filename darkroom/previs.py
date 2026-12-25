@@ -613,9 +613,11 @@ def _build_cast_elements(plan: dict[str, Any]) -> tuple[list[dict[str, Any]], di
 def _build_env_elements(plan: dict[str, Any]) -> list[dict[str, Any]]:
     elements: list[dict[str, Any]] = []
     used_slots: set[int] = set()
+    overflow_index = 0
     hint_to_slot = {slot["hint"]: idx for idx, slot in enumerate(ENV_SLOTS)}
 
     def choose_slot(hint: str) -> dict[str, Any]:
+        nonlocal overflow_index
         preferred = hint_to_slot.get(hint)
         if preferred is not None and preferred not in used_slots:
             used_slots.add(preferred)
@@ -624,8 +626,8 @@ def _build_env_elements(plan: dict[str, Any]) -> list[dict[str, Any]]:
             if idx not in used_slots:
                 used_slots.add(idx)
                 return slot
-        extra_index = len(used_slots) - len(ENV_SLOTS)
-        row, col = divmod(extra_index, 4)
+        row, col = divmod(overflow_index, 4)
+        overflow_index += 1
         fallback = {
             "kind": "box",
             "hint": "object",
