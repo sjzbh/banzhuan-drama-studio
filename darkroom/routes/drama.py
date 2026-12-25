@@ -37,6 +37,7 @@ from ..style_bible import StyleBibleService
 from ..taste import TasteStore
 from ..pipeline import EpisodeService
 from ..previs import PrevisUnavailable
+from .. import previs_video
 from ..shorts import KINDS, RATIOS, ShortVideoService
 from ..publish import BilibiliPublisher, DouyinPublisher
 from ..assets import AssetService
@@ -258,6 +259,39 @@ def handle(self, method: str, route: list[str], query: dict[str, list[str]]) -> 
         if method == "POST":
             self._read_json()
             self._json({"previs": self.app.previs.stop_stage(route[1], mode="chapter-world")})
+            return True
+
+    if len(route) == 5 and route[0] == "episodes" and route[2] == "previs" and route[3] == "world" and route[4] == "video":
+        episode_id = route[1]
+        if method == "GET":
+            self.app.episodes.get(episode_id)
+            self._json({"video": self.app.world_video.state(episode_id)})
+            return True
+        if method == "POST":
+            data = self._read_json()
+            self.app.episodes.get(episode_id)
+            world = self.app.previs.state(episode_id).get("world") or {}
+            if not world.get("available"):
+                raise ValueError("当前集还没有章节原文或节拍，无法生成原文世界白模视频")
+            captions = parse_bool(data.get("captions"), True)
+            max_seconds = data.get("maxSeconds", 0.0)
+            timeout = data.get("timeout")
+            if timeout is None:
+                timeout = previs_video.DEFAULT_TIMEOUT
+            current, started = self.app.world_video.start(
+                episode_id,
+                captions=captions,
+                max_seconds=max_seconds if max_seconds is not None else 0.0,
+                timeout=timeout,
+            )
+            self._json({"video": current, "started": started}, status=202 if started else 200)
+            return True
+
+    if len(route) == 6 and route[0] == "episodes" and route[2] == "previs" and route[3] == "world" and route[4] == "video" and route[5] == "stop":
+        if method == "POST":
+            self._read_json()
+            self.app.episodes.get(route[1])
+            self._json({"video": self.app.world_video.cancel(route[1])})
             return True
 
     if route == ["narrative-kb"] and method == "GET":

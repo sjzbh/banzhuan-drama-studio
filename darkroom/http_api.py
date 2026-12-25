@@ -34,6 +34,7 @@ from .style_bible import StyleBibleService
 from .taste import TasteStore
 from .pipeline import EpisodeService
 from .previs import PrevisService
+from .previs_video import WorldVideoService
 from .shorts import KINDS, RATIOS, ShortVideoService
 from .publish import BilibiliPublisher, DouyinPublisher
 from .assets import AssetService
@@ -146,6 +147,7 @@ class AppContext:
         )
         self.episodes.jobs = self.jobs
         self.previs = PrevisService(config, self.episodes)
+        self.world_video = WorldVideoService(config, self.previs, self.episodes)
         self.narrative = NarrativeService(config, self.episodes)
         self.assets = AssetService(config)
         self.packs = PackService(config)
@@ -186,6 +188,7 @@ class AppContext:
             self.job_worker.stop()
 
     def stop_previs(self) -> None:
+        self.world_video.stop_all()
         self.previs.stop_all()
 
     def _reconcile_pending_jobs(self) -> int:
@@ -440,6 +443,12 @@ class DarkroomHandler(BaseHTTPRequestHandler):
                 else:
                     self._json({"error": "Method not allowed"}, status=405)
                 return
+            if path.startswith("/previs-media/"):
+                if method in {"GET", "HEAD"}:
+                    self._serve_previs_media(path)
+                else:
+                    self._json({"error": "Method not allowed"}, status=405)
+                return
             if path.startswith("/media/"):
                 if method == "GET":
                     self._serve_media(path)
@@ -678,6 +687,28 @@ class DarkroomHandler(BaseHTTPRequestHandler):
             self._send_file(target, content_type=STATIC_MIME.get(target.suffix.lower(), "application/octet-stream"))
         else:
             self._serve_404()
+
+    def _serve_previs_media(self, path: str) -> None:
+        """只提供原文世界白模的当前成片 ``previs/<slug>/world/video.mp4``。"""
+        prefix = "/previs-media/"
+        relative = path[len(prefix):]
+        parts = relative.split("/", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            self._serve_404()
+            return
+        slug, filename = parts
+        if not re.match(r"^[A-Za-z0-9._-]{1,80}$", slug) or slug in {".", ".."}:
+            self._serve_404()
+            return
+        if filename != "video.mp4" or ".." in filename or "\\" in filename:
+            self._serve_404()
+            return
+        root = (self.app.config.previs_dir / slug / "world").resolve()
+        target = (root / filename).resolve()
+        if root not in target.parents or not target.is_file():
+            self._serve_404()
+            return
+        self._send_video(target)
 
     def _serve_animatic_media(self, path: str) -> None:
         """Serve vault/animatic/<episodeSlug>/* (preview.html / preview.mp4 / cards / manifest)."""

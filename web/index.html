@@ -1038,6 +1038,23 @@
                       <button type="button" class="button button-accent" id="film-generate">生成待生成 <span>↗</span></button>
                     </div>
                   </div>
+                  <div class="film-world-video" id="film-world-video">
+                    <div class="film-animatic-section-head">原文世界白模视频（章节原文 / 分镜契约 · 本机生成 · 零费用）</div>
+                    <p class="flow-card-note" id="film-world-video-note">按章节原文或当前已勾选分镜，在本机渲染 3D 白模预演 MP4（场景、机位运动、路人、字幕）；不调用 Seedance，不产生费用。</p>
+                    <div class="flow-card-actions film-world-video-actions">
+                      <button type="button" class="button button-outline" id="film-world-video-generate">生成白模视频 ↗</button>
+                      <button type="button" class="button button-ghost" id="film-world-video-stop" hidden>停止生成</button>
+                      <a class="button button-ghost" id="film-world-video-download" hidden download>下载 MP4 ↓</a>
+                    </div>
+                    <div class="film-world-video-progress" id="film-world-video-progress" hidden>
+                      <div class="film-world-video-bar"><span id="film-world-video-bar"></span></div>
+                      <span class="film-world-video-progress-note" id="film-world-video-progress-label">0%</span>
+                    </div>
+                    <div class="flow-card-note film-world-video-summary" id="film-world-video-summary">还没有读取白模视频状态。</div>
+                    <div class="film-world-video-stage" id="film-world-video-player">
+                      <p class="flow-card-note">生成后会在这里直接预览白模视频（场景、机位运动、路人、字幕）；不调用付费 API。</p>
+                    </div>
+                  </div>
                   <div class="flow-video-list" id="film-video-board"></div>
                 </div>
               </article>

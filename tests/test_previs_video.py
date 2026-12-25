@@ -8,17 +8,23 @@ import io
 import json
 import os
 import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from darkroom import previs, previs_video
+from darkroom.routes import drama
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN_FIXTURE = ROOT / "tests" / "golden" / "fixture"
@@ -114,6 +120,17 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(previs_video.camera_move_label("unknown", "orbit"), "环绕")
         self.assertEqual(previs_video.camera_move_label("custom"), "custom")
         self.assertEqual(previs_video.camera_move_label(None, None), "")
+
+    def test_progress_percent_weights_phases(self) -> None:
+        self.assertEqual(previs_video._progress_percent("starting", 0, 0), 0)
+        self.assertEqual(previs_video._progress_percent("capture", 1, 2), 40)
+        self.assertEqual(previs_video._progress_percent("capture", 2, 2), 80)
+        self.assertEqual(previs_video._progress_percent("overlay", 1, 2), 86)
+        self.assertEqual(previs_video._progress_percent("overlay", 1, 1), 92)
+        self.assertEqual(previs_video._progress_percent("encode", 0, 1), 92)
+        self.assertEqual(previs_video._progress_percent("encode", 1, 1), 100)
+        self.assertEqual(previs_video._progress_percent("done", 1, 1), 100)
+        self.assertEqual(previs_video._progress_percent("weird", 0, 0), 0)
 
     def test_wrap_caption(self) -> None:
         self.assertEqual(previs_video.wrap_caption(""), [])
@@ -434,6 +451,30 @@ class OverlayTests(unittest.TestCase):
         no_passers["world"] = {"passerCount": 0, "passersby": []}
         with mock.patch.object(previs_video, "build_overlay_layer", side_effect=spy):
             previs_video.apply_overlays(self.dir, no_passers, font_path=self.font, fps=1)
+        self.assertEqual(calls, ["原文世界白模"])
+
+        with_lead = dict(self.meta)
+        with_lead["world"] = {"passerCount": 8, "passersby": [], "lead": {"name": "莉娜"}}
+        self._write_frames([(320, 180)])
+        calls.clear()
+        with mock.patch.object(previs_video, "build_overlay_layer", side_effect=spy):
+            previs_video.apply_overlays(self.dir, with_lead, font_path=self.font, fps=1)
+        self.assertEqual(calls, ["原文世界白模 · 主演 莉娜 · 路人 8 人"])
+
+        only_lead = dict(self.meta)
+        only_lead["world"] = {"passerCount": 0, "passersby": [], "lead": {"name": "莉娜"}}
+        self._write_frames([(320, 180)])
+        calls.clear()
+        with mock.patch.object(previs_video, "build_overlay_layer", side_effect=spy):
+            previs_video.apply_overlays(self.dir, only_lead, font_path=self.font, fps=1)
+        self.assertEqual(calls, ["原文世界白模 · 主演 莉娜"])
+
+        blank_lead = dict(self.meta)
+        blank_lead["world"] = {"passerCount": 0, "passersby": [], "lead": {"name": "  "}}
+        self._write_frames([(320, 180)])
+        calls.clear()
+        with mock.patch.object(previs_video, "build_overlay_layer", side_effect=spy):
+            previs_video.apply_overlays(self.dir, blank_lead, font_path=self.font, fps=1)
         self.assertEqual(calls, ["原文世界白模"])
 
     def test_apply_overlays_handles_missing_font_scenes_and_bad_frames(self) -> None:
@@ -1039,6 +1080,725 @@ class BrowserExportIntegrationTests(unittest.TestCase):
             self.assertEqual(result["overlay"]["overlaid"], 12)
             self.assertTrue(previs_video.is_mp4_file(out))
             self.assertGreater(out.stat().st_size, 1000)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _wait_until(predicate, timeout: float = 5.0, interval: float = 0.02):
+    deadline = time.time() + timeout
+    value = False
+    while time.time() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(interval)
+    return predicate()
+
+
+class WorldVideoFrontendMarkupTests(unittest.TestCase):
+    def test_08_video_card_contains_world_video_controls_and_api_docs(self) -> None:
+        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        film_js = (ROOT / "web" / "assets" / "modules" / "film.js").read_text(encoding="utf-8")
+        events_js = (ROOT / "web" / "assets" / "modules" / "events.js").read_text(encoding="utf-8")
+        store_js = (ROOT / "web" / "assets" / "modules" / "store.js").read_text(encoding="utf-8")
+        styles_css = (ROOT / "web" / "assets" / "styles.css").read_text(encoding="utf-8")
+        api_docs = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
+        for marker in (
+            "film-world-video",
+            "film-world-video-generate",
+            "film-world-video-stop",
+            "film-world-video-download",
+            "film-world-video-progress",
+            "film-world-video-bar",
+            "film-world-video-progress-label",
+            "film-world-video-summary",
+            "film-world-video-player",
+            "原文世界白模视频",
+            "生成白模视频",
+            "下载 MP4",
+        ):
+            self.assertIn(marker, index_html)
+        for marker in (
+            "FILM_WORLD_VIDEO_PHASES",
+            "filmWorldVideoSizeLabel",
+            "stopFilmWorldVideoPolling",
+            "scheduleFilmWorldVideoPoll",
+            "syncFilmWorldVideoState",
+            "renderFilmWorldVideo",
+            "generateFilmWorldVideo",
+            "stopFilmWorldVideo",
+            "/previs/world/video",
+            "/previs/world/video/stop",
+            "film-world-video-player",
+            "停止生成",
+        ):
+            self.assertIn(marker, film_js)
+        for marker in (
+            "generateFilmWorldVideo",
+            "stopFilmWorldVideo",
+            "#film-world-video-generate",
+            "#film-world-video-stop",
+        ):
+            self.assertIn(marker, events_js)
+        for marker in ("worldVideo:", "worldVideoBusy:", "worldVideoTimer:"):
+            self.assertIn(marker, store_js)
+        for marker in (
+            ".film-world-video",
+            ".film-world-video-actions",
+            ".film-world-video-summary",
+            ".film-world-video-progress",
+            ".film-world-video-bar",
+            ".film-world-video-stage",
+            ".film-world-video-player",
+            ".film-world-video-meta",
+        ):
+            self.assertIn(marker, styles_css)
+        self.assertIn("/api/episodes/{id}/previs/world/video", api_docs)
+        self.assertIn("/api/episodes/{id}/previs/world/video/stop", api_docs)
+        manifest_py = (ROOT / "darkroom" / "routes" / "manifest.py").read_text(encoding="utf-8")
+        self.assertIn("/api/episodes/{id}/previs/world/video", manifest_py)
+        self.assertIn("/api/episodes/{id}/previs/world/video/stop", manifest_py)
+
+
+class WorldVideoServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="world-video-svc-")
+        self.root = Path(self.tmp.name)
+        self.vault = self.root / "vault"
+        self.config = SimpleNamespace(vault_dir=self.vault, previs_dir=self.vault / "previs")
+        self.service = previs_video.WorldVideoService(self.config)
+        self.world_dir = self.service.world_dir("ep0001")
+
+    def tearDown(self) -> None:
+        self.service.stop_all()
+        self.tmp.cleanup()
+
+    def _wait_status(self, statuses, timeout: float = 5.0) -> dict:
+        if isinstance(statuses, str):
+            statuses = {statuses}
+        result = _wait_until(
+            lambda: (
+                self.service.state("ep0001")
+                if self.service.state("ep0001")["status"] in statuses
+                else None
+            ),
+            timeout,
+        )
+        self.assertIsNotNone(result, f"状态未进入 {statuses}: {self.service.state('ep0001')}")
+        return result
+
+    def test_state_defaults_paths_and_validation(self) -> None:
+        state = self.service.state("ep0001")
+        self.assertEqual(state["episodeId"], "ep0001")
+        self.assertEqual(state["status"], "none")
+        self.assertEqual(state["url"], "")
+        self.assertEqual(state["progress"], {"phase": "", "done": 0, "total": 0, "percent": 0})
+        self.assertEqual(self.service.world_dir("ep0001"), self.vault / "previs" / "ep0001" / "world")
+        hashed = self.service.world_dir("../evil")
+        self.assertEqual(hashed.parent.parent, self.vault / "previs")
+        self.assertTrue(hashed.parent.name.startswith("ep-"))
+
+        with self.assertRaises(ValueError):
+            self.service.state("  ")
+        with self.assertRaises(ValueError):
+            self.service.start("", captions=True)
+        for kwargs in (
+            {"max_seconds": -1},
+            {"max_seconds": float("nan")},
+            {"max_seconds": float("inf")},
+            {"max_seconds": 601},
+            {"timeout": 0},
+            {"timeout": -5},
+            {"timeout": float("nan")},
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                self.service.start("ep0001", **kwargs)
+            self.assertTrue(ctx.exception)
+        self.assertEqual(self.service._running, {})
+        self.assertEqual(self.service.state("ep0001")["status"], "none")
+
+    def test_start_success_persists_url_and_deduplicates(self) -> None:
+        started = threading.Event()
+        gate = threading.Event()
+        calls: list[tuple] = []
+
+        def fake_render(vault, episode_id, out_path, **kwargs):
+            calls.append((vault, episode_id, Path(out_path), kwargs))
+            started.set()
+            gate.wait(5)
+            progress = kwargs["progress"]
+            for phase, done, total in (
+                ("capture", 1, 2),
+                ("capture", 2, 2),
+                ("overlay", 1, 1),
+                ("encode", 0, 1),
+                ("encode", 1, 1),
+            ):
+                progress(phase, done, total)
+            target = Path(out_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 64)
+            return {
+                "ok": True,
+                "outPath": str(target),
+                "width": 1920,
+                "height": 1080,
+                "fps": 24,
+                "frames": 24,
+                "durationSec": 1.0,
+                "captions": True,
+                "encoder": "swift",
+                "sceneCount": 10,
+                "title": "未熄的余火",
+                "chapterTitle": "第1章 未熄的余火",
+                "warnings": ["测试提示"],
+            }
+
+        with mock.patch.object(previs_video, "render_video", side_effect=fake_render):
+            first, started_flag = self.service.start(
+                "ep0001", captions=True, max_seconds=1.5, timeout=30
+            )
+            self.assertTrue(started_flag)
+            self.assertEqual(first["status"], "running")
+            self.assertTrue(first["jobId"].startswith("world-video-"))
+            self.assertTrue(first["captions"])
+            self.assertEqual(first["maxSeconds"], 1.5)
+            self.assertEqual(first["progress"]["percent"], 0)
+            self.assertTrue(started.wait(2))
+            duplicate, second_started = self.service.start("ep0001")
+            self.assertFalse(second_started)
+            self.assertEqual(duplicate["jobId"], first["jobId"])
+            self.assertEqual(duplicate["status"], "running")
+            gate.set()
+            done = self._wait_status({"succeeded", "failed", "cancelled"})
+
+        self.assertEqual(done["status"], "succeeded", done)
+        self.assertEqual(len(calls), 1)
+        vault, episode_id, out_path, kwargs = calls[0]
+        self.assertEqual(vault, self.vault)
+        self.assertEqual(episode_id, "ep0001")
+        self.assertEqual(out_path, self.world_dir / "video.tmp.mp4")
+        self.assertTrue(kwargs["captions"])
+        self.assertEqual(kwargs["max_seconds"], 1.5)
+        self.assertEqual(kwargs["timeout"], 30.0)
+        self.assertTrue(callable(kwargs["progress"]))
+        self.assertEqual(done["jobId"], first["jobId"])
+        self.assertEqual(done["width"], 1920)
+        self.assertEqual(done["height"], 1080)
+        self.assertEqual(done["fps"], 24)
+        self.assertEqual(done["frames"], 24)
+        self.assertEqual(done["durationSec"], 1.0)
+        self.assertEqual(done["sceneCount"], 10)
+        self.assertEqual(done["encoder"], "swift")
+        self.assertEqual(done["title"], "未熄的余火")
+        self.assertEqual(done["chapterTitle"], "第1章 未熄的余火")
+        self.assertEqual(done["warnings"], ["测试提示"])
+        self.assertEqual(done["error"], "")
+        self.assertFalse(done["cancelling"])
+        self.assertTrue(done["startedAt"])
+        self.assertTrue(done["finishedAt"])
+        self.assertEqual(
+            done["progress"], {"phase": "done", "done": 1, "total": 1, "percent": 100}
+        )
+        mp4 = self.world_dir / "video.mp4"
+        self.assertTrue(mp4.is_file())
+        self.assertFalse((self.world_dir / "video.tmp.mp4").exists())
+        self.assertEqual(done["sizeBytes"], mp4.stat().st_size)
+        self.assertTrue(done["url"].startswith("/previs-media/ep0001/video.mp4?v="))
+        saved = json.loads((self.world_dir / "video.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "succeeded")
+        self.assertEqual(saved["jobId"], first["jobId"])
+        self.assertEqual(saved["url"], done["url"])
+        self.assertEqual(saved["sizeBytes"], mp4.stat().st_size)
+        fresh = previs_video.WorldVideoService(self.config).state("ep0001")
+        self.assertEqual(fresh["status"], "succeeded")
+        self.assertEqual(fresh["url"], done["url"])
+        self.assertEqual(fresh["sizeBytes"], mp4.stat().st_size)
+
+    def test_progress_is_mapped_persisted_and_errors_are_reported(self) -> None:
+        reached = threading.Event()
+        release = threading.Event()
+
+        def fake_render(vault, episode_id, out_path, **kwargs):
+            progress = kwargs["progress"]
+            progress("capture", 12, 24)
+            progress("overlay", 24, 24)
+            reached.set()
+            release.wait(5)
+            raise previs_video.PrevisVideoError("舞台不可用")
+
+        with mock.patch.object(previs_video, "render_video", side_effect=fake_render):
+            _, started = self.service.start("ep0001")
+            self.assertTrue(started)
+            self.assertTrue(reached.wait(2))
+            live = self.service.state("ep0001")
+            self.assertEqual(live["status"], "running")
+            self.assertEqual(
+                live["progress"], {"phase": "overlay", "done": 24, "total": 24, "percent": 92}
+            )
+            saved = json.loads((self.world_dir / "video.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "running")
+            self.assertEqual(saved["progress"]["percent"], 92)
+            self.assertEqual(saved["progress"]["phase"], "overlay")
+            release.set()
+            failed = self._wait_status("failed")
+        self.assertEqual(failed["error"], "舞台不可用")
+        self.assertEqual(failed["url"], "")
+        self.assertEqual(failed["sizeBytes"], 0)
+        self.assertFalse((self.world_dir / "video.tmp.mp4").exists())
+        self.assertFalse((self.world_dir / "video.mp4").exists())
+
+        # 普通异常被包装成可读错误；再次失败不会覆盖已有成片。
+        self.world_dir.mkdir(parents=True, exist_ok=True)
+        old = self.world_dir / "video.mp4"
+        old.write_bytes(b"old-mp4")
+        with mock.patch.object(previs_video, "render_video", side_effect=RuntimeError("爆炸")):
+            _, started = self.service.start("ep0001")
+            self.assertTrue(started)
+            failed = self._wait_status("failed")
+        self.assertIn("白模视频生成失败", failed["error"])
+        self.assertIn("爆炸", failed["error"])
+        self.assertEqual(old.read_bytes(), b"old-mp4")
+        self.assertEqual(failed["sizeBytes"], len(b"old-mp4"))
+        self.assertTrue(failed["url"].startswith("/previs-media/ep0001/video.mp4?v="))
+        self.assertFalse((self.world_dir / "video.tmp.mp4").exists())
+
+        def missing_output(vault, episode_id, out_path, **kwargs):
+            return {"ok": True, "width": 1920, "height": 1080, "fps": 24}
+
+        with mock.patch.object(previs_video, "render_video", side_effect=missing_output):
+            _, started = self.service.start("ep0001")
+            self.assertTrue(started)
+            failed = self._wait_status("failed")
+        self.assertIn("没有生成白模视频文件", failed["error"])
+        self.assertEqual(old.read_bytes(), b"old-mp4")
+
+    def test_cancel_cleans_temp_file_and_idle_cancel_is_noop(self) -> None:
+        entered = threading.Event()
+
+        def fake_render(vault, episode_id, out_path, **kwargs):
+            Path(out_path).write_bytes(b"partial")
+            entered.set()
+            for index in range(1, 500):
+                time.sleep(0.01)
+                kwargs["progress"]("capture", index, 500)
+            return {"ok": True}
+
+        with mock.patch.object(previs_video, "render_video", side_effect=fake_render):
+            first, started = self.service.start("ep0001")
+            self.assertTrue(started)
+            self.assertTrue(entered.wait(2))
+            cancelling = self.service.cancel("ep0001")
+            self.assertTrue(cancelling["cancelling"])
+            self.assertEqual(cancelling["jobId"], first["jobId"])
+            cancelled = self._wait_status({"cancelled", "failed", "succeeded"}, timeout=5)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertFalse(cancelled["cancelling"])
+        self.assertTrue(cancelled["finishedAt"])
+        self.assertEqual(cancelled["url"], "")
+        self.assertFalse((self.world_dir / "video.mp4").exists())
+        self.assertFalse((self.world_dir / "video.tmp.mp4").exists())
+        saved = json.loads((self.world_dir / "video.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "cancelled")
+        idle = self.service.cancel("ep0001")
+        self.assertEqual(idle["status"], "cancelled")
+
+    def test_stale_running_missing_file_and_corrupt_state_recovery(self) -> None:
+        self.world_dir.mkdir(parents=True, exist_ok=True)
+        (self.world_dir / "video.json").write_text(
+            json.dumps({"status": "running", "jobId": "old-job", "startedAt": "2026-01-01T00:00:00+08:00"}),
+            encoding="utf-8",
+        )
+        recovered = self.service.state("ep0001")
+        self.assertEqual(recovered["status"], "failed")
+        self.assertEqual(recovered["jobId"], "old-job")
+        self.assertIn("中断", recovered["error"])
+        self.assertTrue(recovered["finishedAt"])
+        saved = json.loads((self.world_dir / "video.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "failed")
+        self.assertIn("中断", saved["error"])
+
+        (self.world_dir / "video.json").write_text(
+            json.dumps({"status": "succeeded", "title": "旧片", "sizeBytes": 123}),
+            encoding="utf-8",
+        )
+        missing = self.service.state("ep0001")
+        self.assertEqual(missing["status"], "failed")
+        self.assertIn("丢失", missing["error"])
+        self.assertEqual(missing["url"], "")
+        self.assertEqual(missing["sizeBytes"], 0)
+
+        (self.world_dir / "video.json").write_text("{broken", encoding="utf-8")
+        corrupt = self.service.state("ep0001")
+        self.assertEqual(corrupt["status"], "none")
+        self.assertEqual(corrupt["url"], "")
+
+        (self.world_dir / "video.json").unlink()
+        (self.world_dir / "video.mp4").write_bytes(b"manual-mp4")
+        adopted = self.service.state("ep0001")
+        self.assertEqual(adopted["status"], "succeeded")
+        self.assertEqual(adopted["sizeBytes"], len(b"manual-mp4"))
+        self.assertIn("/previs-media/ep0001/video.mp4?v=", adopted["url"])
+        saved = json.loads((self.world_dir / "video.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "succeeded")
+
+    def test_stop_all_cancels_running_worker(self) -> None:
+        entered = threading.Event()
+
+        def fake_render(vault, episode_id, out_path, **kwargs):
+            entered.set()
+            for index in range(1, 800):
+                time.sleep(0.01)
+                kwargs["progress"]("capture", index, 800)
+            return {"ok": True}
+
+        with mock.patch.object(previs_video, "render_video", side_effect=fake_render):
+            _, started = self.service.start("ep0001")
+            self.assertTrue(started)
+            self.assertTrue(entered.wait(2))
+            self.service.stop_all()
+            final = _wait_until(
+                lambda: (
+                    self.service.state("ep0001")
+                    if self.service.state("ep0001")["status"] == "cancelled"
+                    else None
+                ),
+                3,
+            )
+            self.assertIsNotNone(final, self.service.state("ep0001"))
+            self.assertEqual(self.service._running, {})
+
+
+class _FakeEpisodeStore:
+    def __init__(self, episode: dict) -> None:
+        self.episode = episode
+
+    def get(self, episode_id: str) -> dict:
+        if episode_id != self.episode.get("id"):
+            raise KeyError("漫剧项目不存在")
+        return self.episode
+
+
+class _FakePrevisState:
+    def __init__(self, available: bool) -> None:
+        self.available = available
+
+    def state(self, episode_id: str) -> dict:
+        if episode_id != "ep0001":
+            raise KeyError("漫剧项目不存在")
+        return {"world": {"available": self.available}}
+
+
+class _FakeRouteHandler:
+    def __init__(self, app, body: dict | None = None) -> None:
+        self.app = app
+        self.body = body or {}
+        self.responses: list[tuple[int, dict]] = []
+
+    def _json(self, data, status: int = 200) -> None:
+        self.responses.append((status, data))
+
+    def _read_json(self) -> dict:
+        return dict(self.body)
+
+
+class WorldVideoRouteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="world-video-route-")
+        self.root = Path(self.tmp.name)
+        self.vault = self.root / "vault"
+        config = SimpleNamespace(vault_dir=self.vault, previs_dir=self.vault / "previs")
+        self.service = previs_video.WorldVideoService(config)
+        self.episode = {"id": "ep0001", "title": "测试"}
+        self.app = SimpleNamespace(
+            episodes=_FakeEpisodeStore(self.episode),
+            previs=_FakePrevisState(True),
+            world_video=self.service,
+        )
+
+    def tearDown(self) -> None:
+        self.service.stop_all()
+        self.tmp.cleanup()
+
+    def _call(self, method: str, segments: list[str], body: dict | None = None):
+        handler = _FakeRouteHandler(self.app, body)
+        handled = drama.handle(handler, method, list(segments), {})
+        self.assertTrue(handled)
+        self.assertEqual(len(handler.responses), 1)
+        return handler.responses[0]
+
+    def test_get_start_duplicate_and_stop_routes(self) -> None:
+        status, data = self._call("GET", ["episodes", "ep0001", "previs", "world", "video"])
+        self.assertEqual(status, 200)
+        self.assertEqual(data["video"]["status"], "none")
+
+        with self.assertRaises(KeyError):
+            self._call("GET", ["episodes", "nope", "previs", "world", "video"])
+        with self.assertRaises(KeyError):
+            self._call("POST", ["episodes", "nope", "previs", "world", "video"], {})
+        with self.assertRaises(KeyError):
+            self._call("POST", ["episodes", "nope", "previs", "world", "video", "stop"], {})
+
+        self.app.previs = _FakePrevisState(False)
+        with self.assertRaises(ValueError) as ctx:
+            self._call("POST", ["episodes", "ep0001", "previs", "world", "video"], {})
+        self.assertIn("章节原文", str(ctx.exception))
+        self.assertEqual(self.service.state("ep0001")["status"], "none")
+        self.app.previs = _FakePrevisState(True)
+
+        for body in ({"maxSeconds": "abc"}, {"maxSeconds": -1}, {"maxSeconds": 700}, {"timeout": 0}):
+            with self.assertRaises(ValueError):
+                self._call("POST", ["episodes", "ep0001", "previs", "world", "video"], body)
+        self.assertEqual(self.service._running, {})
+
+        gate = threading.Event()
+
+        def fake_render(vault, episode_id, out_path, **kwargs):
+            kwargs["progress"]("capture", 1, 2)
+            gate.wait(5)
+            Path(out_path).write_bytes(b"mp4-bytes")
+            return {"ok": True, "width": 1920, "height": 1080, "fps": 24, "durationSec": 1.0, "frames": 24, "sceneCount": 10, "title": "测试集"}
+
+        with mock.patch.object(previs_video, "render_video", side_effect=fake_render):
+            status, data = self._call(
+                "POST",
+                ["episodes", "ep0001", "previs", "world", "video"],
+                {"captions": False, "maxSeconds": 2, "timeout": 15},
+            )
+            self.assertEqual(status, 202)
+            self.assertTrue(data["started"])
+            first = data["video"]
+            self.assertEqual(first["status"], "running")
+            self.assertFalse(first["captions"])
+            self.assertEqual(first["maxSeconds"], 2.0)
+            job_id = first["jobId"]
+
+            status, again = self._call(
+                "POST", ["episodes", "ep0001", "previs", "world", "video"], {}
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(again["started"])
+            self.assertEqual(again["video"]["jobId"], job_id)
+
+            status, listed = self._call(
+                "GET", ["episodes", "ep0001", "previs", "world", "video"]
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(listed["video"]["status"], "running")
+            self.assertEqual(listed["video"]["jobId"], job_id)
+
+            status, stopped = self._call(
+                "POST", ["episodes", "ep0001", "previs", "world", "video", "stop"], {}
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(stopped["video"]["cancelling"])
+            gate.set()
+            final = _wait_until(
+                lambda: (
+                    self.service.state("ep0001")
+                    if self.service.state("ep0001")["status"] == "cancelled"
+                    else None
+                ),
+                3,
+            )
+            self.assertIsNotNone(final, self.service.state("ep0001"))
+
+            status, idle = self._call(
+                "POST", ["episodes", "ep0001", "previs", "world", "video", "stop"], {}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(idle["video"]["status"], "cancelled")
+
+
+class WorldVideoApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(prefix="world-video-api-")
+        cls.vault = Path(cls.tmp.name) / "vault"
+        shutil.copytree(GOLDEN_FIXTURE, cls.vault, ignore=shutil.ignore_patterns(".DS_Store"))
+        (cls.vault / "episodes").mkdir(parents=True, exist_ok=True)
+        (cls.vault / "chapters").mkdir(parents=True, exist_ok=True)
+        episode = json.loads(DEMO_FILE.read_text(encoding="utf-8"))
+        episode["id"] = "ep0001"
+        (cls.vault / "episodes" / "ep0001.json").write_text(
+            json.dumps(episode, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (cls.vault / "chapters" / "ep0001.md").write_text(episode["chapter"], encoding="utf-8")
+        cls.world_dir = cls.vault / "previs" / "ep0001" / "world"
+        cls.port = _free_port()
+        env = os.environ.copy()
+        env.update(
+            {
+                "ARK_API_KEY": "local-test-key-not-real",
+                "DEEPSEEK_API_KEY": "local-test-key-not-real",
+                "BANZHUAN_JOB_WORKER": "0",
+                "BANZHUAN_VAULT": str(cls.vault),
+            }
+        )
+        cls.proc = subprocess.Popen(
+            [sys.executable, "server.py", "--no-browser", "--no-seed", "--port", str(cls.port)],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+        cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if cls.proc.poll() is not None:
+                raise RuntimeError("测试服务提前退出")
+            try:
+                with cls.opener.open(cls.base + "/api/health", timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            cls.tearDownClass()
+            raise RuntimeError("测试服务启动超时")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.proc.terminate()
+        try:
+            cls.proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            cls.proc.kill()
+            cls.proc.wait(timeout=3)
+        cls.tmp.cleanup()
+
+    @classmethod
+    def request(cls, method: str, path: str, body: dict | None = None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            cls.base + path,
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with cls.opener.open(req, timeout=30) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_01_state_validation_and_missing_media(self) -> None:
+        status, data = self.request("GET", "/api/episodes/ep0001/previs/world/video")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["video"]["status"], "none")
+        self.assertEqual(data["video"]["url"], "")
+        self.assertEqual(data["video"]["progress"]["percent"], 0)
+
+        status, data = self.request("GET", "/api/episodes/no-such/previs/world/video")
+        self.assertEqual(status, 404)
+        status, data = self.request(
+            "POST", "/api/episodes/no-such/previs/world/video", {}
+        )
+        self.assertEqual(status, 404)
+        status, data = self.request(
+            "POST", "/api/episodes/no-such/previs/world/video/stop", {}
+        )
+        self.assertEqual(status, 404)
+
+        for body, fragment in (
+            ({"maxSeconds": -1}, "maxSeconds"),
+            ({"maxSeconds": 9999}, "maxSeconds"),
+            ({"maxSeconds": "abc"}, "maxSeconds"),
+            ({"timeout": 0}, "timeout"),
+        ):
+            status, data = self.request(
+                "POST", "/api/episodes/ep0001/previs/world/video", body
+            )
+            self.assertEqual(status, 400, data)
+            self.assertIn(fragment, data["error"])
+        status, data = self.request("GET", "/api/episodes/ep0001/previs/world/video")
+        self.assertEqual(data["video"]["status"], "none")
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(self.base + "/previs-media/ep0001/video.mp4", timeout=5)
+        self.assertEqual(ctx.exception.code, 404)
+        ctx.exception.close()
+
+        status, data = self.request("POST", "/previs-media/ep0001/video.mp4", {})
+        self.assertEqual(status, 405)
+
+    def test_02_persisted_video_serves_with_range_and_blocks_traversal(self) -> None:
+        self.world_dir.mkdir(parents=True, exist_ok=True)
+        mp4 = self.world_dir / "video.mp4"
+        payload = b"\x00\x00\x00\x18ftypmp42" + bytes(range(64))
+        mp4.write_bytes(payload)
+        (self.world_dir / "video.json").write_text(
+            json.dumps(
+                {
+                    "episodeId": "ep0001",
+                    "status": "succeeded",
+                    "title": "未熄的余火·集市日",
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 24,
+                    "durationSec": 60.0,
+                    "frames": 1440,
+                    "sceneCount": 10,
+                    "encoder": "swift",
+                    "sizeBytes": len(payload),
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        status, data = self.request("GET", "/api/episodes/ep0001/previs/world/video")
+        self.assertEqual(status, 200)
+        video = data["video"]
+        self.assertEqual(video["status"], "succeeded")
+        self.assertEqual(video["sizeBytes"], len(payload))
+        self.assertEqual(video["title"], "未熄的余火·集市日")
+        self.assertTrue(video["url"].startswith("/previs-media/ep0001/video.mp4?v="))
+
+        with self.opener.open(self.base + video["url"], timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "video/mp4")
+            self.assertEqual(response.headers.get("Accept-Ranges"), "bytes")
+            self.assertEqual(response.read(), payload)
+
+        req = urllib.request.Request(
+            self.base + video["url"], headers={"Range": "bytes=0-3"}
+        )
+        with self.opener.open(req, timeout=5) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(response.headers.get("Content-Range"), f"bytes 0-3/{len(payload)}")
+            self.assertEqual(response.read(), payload[:4])
+
+        req = urllib.request.Request(self.base + video["url"], method="HEAD")
+        with self.opener.open(req, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Length"), str(len(payload)))
+            self.assertEqual(response.read(), b"")
+
+        for bad in (
+            "/previs-media/ep0001/other.mp4",
+            "/previs-media/ep0001/video.json",
+            "/previs-media/ep0001/world/video.mp4",
+            "/previs-media/..%2Fep0001%2Fworld/video.mp4",
+            "/previs-media/%2e%2e/video.mp4",
+            "/previs-media/ep0001/video.mp4/extra",
+        ):
+            with self.assertRaises(urllib.error.HTTPError, msg=bad) as ctx:
+                self.opener.open(self.base + bad, timeout=5)
+            self.assertEqual(ctx.exception.code, 404, bad)
+            ctx.exception.close()
+
+        mp4.unlink()
+        status, data = self.request("GET", "/api/episodes/ep0001/previs/world/video")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["video"]["status"], "failed")
+        self.assertIn("丢失", data["video"]["error"])
+        self.assertEqual(data["video"]["url"], "")
 
 
 if __name__ == "__main__":

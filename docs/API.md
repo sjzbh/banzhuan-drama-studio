@@ -78,6 +78,8 @@
 | POST | `/api/episodes/{id}/previs/world` |
 | POST | `/api/episodes/{id}/previs/world/rebuild` |
 | POST | `/api/episodes/{id}/previs/world/stop` |
+| GET/POST | `/api/episodes/{id}/previs/world/video` |
+| POST | `/api/episodes/{id}/previs/world/video/stop` |
 | GET/POST | `/api/episodes/{id}/quality` |
 | POST | `/api/episodes/{id}/replan` |
 | POST | `/api/episodes/{id}/replan-in-place` |

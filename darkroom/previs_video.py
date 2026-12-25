@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import math
 import os
 import platform
 import re
@@ -24,7 +26,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -756,7 +761,14 @@ def apply_overlays(
         passer_count = int(world.get("passerCount") or len(world.get("passersby") or []))
     except (TypeError, ValueError):
         passer_count = 0
-    badge_text = f"原文世界白模 · 路人 {passer_count} 人" if passer_count else "原文世界白模"
+    lead_info = world.get("lead") if isinstance(world.get("lead"), dict) else {}
+    lead_name = str(lead_info.get("name") or "").strip()
+    badge_parts = ["原文世界白模"]
+    if lead_name:
+        badge_parts.append(f"主演 {lead_name}")
+    if passer_count:
+        badge_parts.append(f"路人 {passer_count} 人")
+    badge_text = " · ".join(badge_parts)
     rate = int(fps) if fps else DEFAULT_FPS
     total = len(files)
     cache: dict[tuple[Any, ...], Any] = {}
@@ -1110,6 +1122,421 @@ def render_video(
                 previs.stop_stage(episode_id, mode=MODE)
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# 后台白模视频任务：给 08 视频卡提供本机零费用的异步生成与媒体状态
+# ---------------------------------------------------------------------------
+
+
+class _WorldVideoCancelled(Exception):
+    """内部取消信号：进度回调发现用户取消时抛出，中断 render_video。"""
+
+
+def _iso_now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _progress_percent(phase: str, done: int, total: int) -> int:
+    total = max(1, int(total or 0))
+    try:
+        fraction = max(0.0, min(1.0, float(done) / float(total)))
+    except (TypeError, ValueError):
+        fraction = 0.0
+    if phase == "capture":
+        return int(round(fraction * 80))
+    if phase == "overlay":
+        return 80 + int(round(fraction * 12))
+    if phase == "encode":
+        return 92 + int(round(fraction * 8))
+    if phase == "done":
+        return 100
+    return int(round(fraction * 100))
+
+
+class WorldVideoService:
+    """在本机后台线程生成原文世界白模视频（不调用 Seedance，零费用）。
+
+    状态落盘到 ``<previs_dir>/<episodeSlug>/world/video.json``，成片写入同目录
+    ``video.mp4``（先写临时文件再原子替换）。``/previs-media/`` 只按白名单
+    文件名提供当前成片播放。
+    """
+
+    STATE_FILE = "video.json"
+    OUTPUT_FILE = "video.mp4"
+    TEMP_FILE = "video.tmp.mp4"
+    MAX_SECONDS_LIMIT = 600.0
+
+    def __init__(self, config, previs=None, episodes=None) -> None:
+        self.config = config
+        self.previs = previs
+        self.episodes = episodes
+        self._lock = threading.RLock()
+        self._running: dict[str, dict[str, Any]] = {}
+
+    # -- 路径与状态 --------------------------------------------------------
+
+    def _key(self, episode_id: Any) -> str:
+        key = str(episode_id or "").strip()
+        if not key:
+            raise ValueError("缺少漫剧编号")
+        return key
+
+    def _slug(self, episode_id: str) -> str:
+        from .previs import _episode_component
+
+        return _episode_component(episode_id)
+
+    def world_dir(self, episode_id: str) -> Path:
+        return Path(self.config.previs_dir) / self._slug(self._key(episode_id)) / "world"
+
+    def _base_state(self, episode_id: str) -> dict[str, Any]:
+        return {
+            "episodeId": episode_id,
+            "status": "none",
+            "jobId": "",
+            "progress": {"phase": "", "done": 0, "total": 0, "percent": 0},
+            "startedAt": "",
+            "finishedAt": "",
+            "durationSec": 0.0,
+            "frames": 0,
+            "width": 0,
+            "height": 0,
+            "fps": DEFAULT_FPS,
+            "sceneCount": 0,
+            "captions": True,
+            "maxSeconds": 0.0,
+            "title": "",
+            "chapterTitle": "",
+            "encoder": "",
+            "warnings": [],
+            "error": "",
+            "sizeBytes": 0,
+            "url": "",
+            "cancelling": False,
+        }
+
+    def _url_for(self, episode_id: str, out_file: Path) -> str:
+        if not out_file.is_file():
+            return ""
+        try:
+            version = out_file.stat().st_mtime_ns
+        except OSError:
+            return ""
+        return f"/previs-media/{self._slug(episode_id)}/video.mp4?v={version}"
+
+    def _write_state_locked(self, world_dir: Path, state: dict[str, Any]) -> None:
+        world_dir.mkdir(parents=True, exist_ok=True)
+        target = world_dir / self.STATE_FILE
+        tmp = world_dir / (self.STATE_FILE + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+
+    def _read_state_locked(self, episode_id: str, world_dir: Path) -> dict[str, Any]:
+        base = self._base_state(episode_id)
+        state_path = world_dir / self.STATE_FILE
+        loaded: Any = None
+        try:
+            if state_path.is_file():
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        if isinstance(loaded, dict):
+            for key, default in base.items():
+                if key not in loaded:
+                    continue
+                value = loaded[key]
+                if key == "progress" and isinstance(value, dict):
+                    base["progress"] = {
+                        field: value.get(field, default[field]) for field in default
+                    }
+                elif key == "warnings" and isinstance(value, list):
+                    base["warnings"] = [str(item) for item in value][:10]
+                elif key in {"durationSec", "maxSeconds"}:
+                    try:
+                        base[key] = float(value or 0.0)
+                    except (TypeError, ValueError):
+                        base[key] = float(default)
+                elif key in {"frames", "width", "height", "fps", "sceneCount", "sizeBytes"}:
+                    try:
+                        base[key] = int(value or 0)
+                    except (TypeError, ValueError):
+                        base[key] = int(default)
+                else:
+                    base[key] = value
+        base["episodeId"] = episode_id
+        base["cancelling"] = False
+        out_file = world_dir / self.OUTPUT_FILE
+        changed = False
+        status = str(base.get("status") or "none")
+        if status not in {"none", "running", "succeeded", "failed", "cancelled"}:
+            base["status"] = status = "none"
+            changed = True
+        if status == "running":
+            base["status"] = "failed"
+            base["error"] = "服务重启或生成进程中断，白模视频未完成，请重新生成"
+            base["finishedAt"] = _iso_now()
+            changed = True
+        elif status == "succeeded" and not out_file.is_file():
+            base["status"] = "failed"
+            base["error"] = "白模视频文件已丢失，请重新生成"
+            base["sizeBytes"] = 0
+            changed = True
+        elif status == "none" and out_file.is_file():
+            base["status"] = "succeeded"
+            try:
+                base["sizeBytes"] = out_file.stat().st_size
+            except OSError:
+                base["sizeBytes"] = 0
+            changed = True
+        url = self._url_for(episode_id, out_file)
+        if base.get("url") != url:
+            base["url"] = url
+            changed = True
+        if changed:
+            try:
+                self._write_state_locked(world_dir, base)
+            except OSError:
+                pass
+        return base
+
+    def _public_copy(self, state: dict[str, Any], episode_id: str) -> dict[str, Any]:
+        copied = copy.deepcopy(state)
+        copied["episodeId"] = episode_id
+        return copied
+
+    # -- 查询 / 启动 / 取消 ------------------------------------------------
+
+    def state(self, episode_id: str) -> dict[str, Any]:
+        key = self._key(episode_id)
+        with self._lock:
+            live = self._running.get(key)
+            if live is not None:
+                return self._public_copy(live["state"], key)
+            return self._read_state_locked(key, self.world_dir(key))
+
+    def start(
+        self,
+        episode_id: str,
+        *,
+        captions: bool = True,
+        max_seconds: float = 0.0,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> tuple[dict[str, Any], bool]:
+        """启动后台生成；已有任务在跑时直接返回它（started=False）。"""
+        key = self._key(episode_id)
+        try:
+            limit = float(max_seconds or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("maxSeconds 必须是数字") from exc
+        if not math.isfinite(limit) or limit < 0:
+            raise ValueError("maxSeconds 必须是非负有限数字")
+        if limit > self.MAX_SECONDS_LIMIT:
+            raise ValueError(f"maxSeconds 不能超过 {self.MAX_SECONDS_LIMIT:g}")
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("timeout 必须是数字") from exc
+        if not math.isfinite(timeout_value) or timeout_value <= 0:
+            raise ValueError("timeout 必须大于 0")
+        caption_flag = bool(captions)
+        with self._lock:
+            live = self._running.get(key)
+            if live is not None and live["thread"] is not None and live["thread"].is_alive():
+                return self._public_copy(live["state"], key), False
+            world_dir = self.world_dir(key)
+            state = self._base_state(key)
+            state.update(
+                {
+                    "status": "running",
+                    "jobId": f"world-video-{uuid.uuid4().hex[:12]}",
+                    "startedAt": _iso_now(),
+                    "captions": caption_flag,
+                    "maxSeconds": round(limit, 3),
+                    "progress": {"phase": "starting", "done": 0, "total": 0, "percent": 0},
+                }
+            )
+            live = {
+                "episodeId": key,
+                "cancel": threading.Event(),
+                "state": state,
+                "lastPercent": 0,
+                "lastPhase": "starting",
+                "thread": None,
+            }
+            self._running[key] = live
+            self._write_state_locked(world_dir, state)
+            thread = threading.Thread(
+                target=self._run,
+                args=(key, live, caption_flag, limit, timeout_value),
+                name=f"world-video-{key}",
+                daemon=True,
+            )
+            live["thread"] = thread
+            thread.start()
+            return self._public_copy(state, key), True
+
+    def cancel(self, episode_id: str) -> dict[str, Any]:
+        key = self._key(episode_id)
+        with self._lock:
+            live = self._running.get(key)
+            world_dir = self.world_dir(key)
+            if live is None:
+                return self._read_state_locked(key, world_dir)
+            live["cancel"].set()
+            live["state"]["cancelling"] = True
+            self._write_state_locked(world_dir, live["state"])
+            return self._public_copy(live["state"], key)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            threads = []
+            for live in self._running.values():
+                live["cancel"].set()
+                live["state"]["cancelling"] = True
+                if live["thread"] is not None:
+                    threads.append(live["thread"])
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=1.0)
+
+    # -- 后台执行 ----------------------------------------------------------
+
+    def _discard(self, path: Path) -> None:
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+    def _run(
+        self,
+        key: str,
+        live: dict[str, Any],
+        captions: bool,
+        max_seconds: float,
+        timeout: float,
+    ) -> None:
+        world_dir = self.world_dir(key)
+        out_file = world_dir / self.OUTPUT_FILE
+        tmp_file = world_dir / self.TEMP_FILE
+        cancel: threading.Event = live["cancel"]
+        state: dict[str, Any] = live["state"]
+
+        def progress(phase: str, done: int, total: int) -> None:
+            if cancel.is_set():
+                raise _WorldVideoCancelled()
+            with self._lock:
+                if self._running.get(key) is not live:
+                    raise _WorldVideoCancelled()
+                percent = _progress_percent(phase, done, total)
+                done_count = max(0, int(done))
+                total_count = max(0, int(total))
+                state["progress"] = {
+                    "phase": phase,
+                    "done": done_count,
+                    "total": total_count,
+                    "percent": percent,
+                }
+                phase_changed = phase != live["lastPhase"]
+                finished_step = total_count > 0 and done_count >= total_count
+                if phase_changed or percent != live["lastPercent"] or finished_step:
+                    live["lastPercent"] = percent
+                    live["lastPhase"] = phase
+                    self._write_state_locked(world_dir, state)
+
+        def existing_size() -> int:
+            try:
+                return out_file.stat().st_size if out_file.is_file() else 0
+            except OSError:
+                return 0
+
+        try:
+            world_dir.mkdir(parents=True, exist_ok=True)
+            self._discard(tmp_file)
+            vault = getattr(self.config, "vault_dir", None)
+            if vault is None and getattr(self.config, "previs_dir", None) is not None:
+                vault = Path(self.config.previs_dir).parent
+            result = render_video(
+                vault,
+                key,
+                tmp_file,
+                captions=captions,
+                max_seconds=max_seconds,
+                timeout=timeout,
+                progress=progress,
+            )
+            if cancel.is_set():
+                raise _WorldVideoCancelled()
+            if not tmp_file.is_file() or tmp_file.stat().st_size <= 0:
+                raise PrevisVideoError("编码完成但没有生成白模视频文件")
+            os.replace(tmp_file, out_file)
+            with self._lock:
+                state.update(
+                    {
+                        "status": "succeeded",
+                        "finishedAt": _iso_now(),
+                        "durationSec": round(float(result.get("durationSec") or 0.0), 3),
+                        "frames": int(result.get("frames") or 0),
+                        "width": int(result.get("width") or 0),
+                        "height": int(result.get("height") or 0),
+                        "fps": int(result.get("fps") or DEFAULT_FPS),
+                        "sceneCount": int(result.get("sceneCount") or 0),
+                        "captions": bool(result.get("captions")),
+                        "title": str(result.get("title") or ""),
+                        "chapterTitle": str(result.get("chapterTitle") or ""),
+                        "encoder": str(result.get("encoder") or ""),
+                        "warnings": [str(item) for item in (result.get("warnings") or [])][:10],
+                        "error": "",
+                        "cancelling": False,
+                        "sizeBytes": existing_size(),
+                        "url": self._url_for(key, out_file),
+                        "progress": {"phase": "done", "done": 1, "total": 1, "percent": 100},
+                    }
+                )
+                self._write_state_locked(world_dir, state)
+        except _WorldVideoCancelled:
+            self._discard(tmp_file)
+            with self._lock:
+                state.update(
+                    {
+                        "status": "cancelled",
+                        "finishedAt": _iso_now(),
+                        "cancelling": False,
+                        "error": "",
+                        "sizeBytes": existing_size(),
+                        "url": self._url_for(key, out_file),
+                    }
+                )
+                try:
+                    self._write_state_locked(world_dir, state)
+                except OSError:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            self._discard(tmp_file)
+            message = str(exc).strip() or exc.__class__.__name__
+            if not isinstance(exc, PrevisVideoError):
+                message = f"白模视频生成失败：{message}"
+            with self._lock:
+                state.update(
+                    {
+                        "status": "failed",
+                        "finishedAt": _iso_now(),
+                        "cancelling": False,
+                        "error": message[:400],
+                        "sizeBytes": existing_size(),
+                        "url": self._url_for(key, out_file),
+                    }
+                )
+                try:
+                    self._write_state_locked(world_dir, state)
+                except OSError:
+                    pass
+        finally:
+            self._discard(tmp_file)
+            with self._lock:
+                if self._running.get(key) is live:
+                    self._running.pop(key, None)
 
 
 def build_parser() -> argparse.ArgumentParser:

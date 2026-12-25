@@ -68,10 +68,13 @@ API Key（或把文本供应商切到方舟）。Agent Plan Key 可选，主通�
 - **分镜白模**：按当前分镜的镜头契约自动摆出人物白模、场景锚点、道具、机位与运镜关键帧，
   在本地 `127.0.0.1` sidecar 的 3D 舞台里零成本看走位/轴线。
 - **原文世界白模**：不用先拆分镜，直接以章节原文推断场景区域、角色、道具、路人与节拍，
-  机位在白模世界里推拉摇移，路人沿路线持续行走。
-- **白模视频导出**：`tools/previs_video.py` 用 Playwright 驱动舞台逐帧导出，Pillow 叠加
-  章节标题/镜头信息/原文片段字幕，编码 H.264 MP4（ffmpeg 优先，macOS 无 ffmpeg 时用
-  系统 AVFoundation），例如：
+  机位在白模世界里推拉摇移，路人沿路线持续行走；「05 分镜」有选中场景时优先按分镜
+  与镜头契约控制（时长/台词/动作/景别/角度/焦段/运镜/可见性/道具），没有就回退原文
+  语义推断；字幕按语义拍对齐，主演/配角/路人分别标注。
+- **白模视频导出**：在「08 视频」卡点「生成白模视频」即可在本机后台生成、预览和下载
+  MP4（不调用 Seedance、零费用）；也可用 `tools/previs_video.py` 用 Playwright 驱动
+  舞台逐帧导出，Pillow 叠加章节标题/镜头信息/主演与路人角标/原文片段字幕，编码
+  H.264 MP4（ffmpeg 优先，macOS 无 ffmpeg 时用系统 AVFoundation），例如：
   `python tools/previs_video.py --vault vault --episode ep0001 --out out/previs/ep0001-世界白模.mp4`。
 
 不改同源工程、覆盖前自动备份；不调用任何付费 API。要求 Node.js 20+；导出视频另需
@@ -125,7 +128,7 @@ darkroom/
   jobs.py                              SQLite 持久任务队列与 Worker
   previs.py                            3D 白模片场：分镜契约 → Kunpeng 工程、校验、备份与 sidecar
   previs_world.py                      原文世界白模：原文 → 场景/角色/道具/路人/机位关键帧
-  previs_video.py                      白模原文视频导出：逐帧截取、字幕叠加、ffmpeg/Swift 编码
+  previs_video.py                      白模原文视频导出：逐帧截取、字幕叠加、ffmpeg/Swift 编码、08 卡后台任务
   mcp_server.py                        外部 Agent 的 stdio MCP Server
 web/assets/
   app.js + modules/                    主工作台 ES Modules

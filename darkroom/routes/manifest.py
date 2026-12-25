@@ -70,6 +70,8 @@ ROUTES = (
     {'methods': ('POST',), 'path': '/api/episodes/{id}/previs/world'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/previs/world/rebuild'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/previs/world/stop'},
+    {'methods': ('GET', 'POST',), 'path': '/api/episodes/{id}/previs/world/video'},
+    {'methods': ('POST',), 'path': '/api/episodes/{id}/previs/world/video/stop'},
     {'methods': ('GET', 'POST',), 'path': '/api/episodes/{id}/quality'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/replan'},
     {'methods': ('POST',), 'path': '/api/episodes/{id}/replan-in-place'},

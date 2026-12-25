@@ -26,8 +26,10 @@ from pathlib import Path
 from typing import Any
 
 from .previs import (
+    ACTION_DURATIONS,
     ACTION_IDS,
     ASPECT_RATIOS,
+    CAMERA_MOVE_MAP,
     CAST_PALETTE,
     ENGINE_COMMIT,
     ENGINE_LICENSE,
@@ -38,11 +40,18 @@ from .previs import (
     PROP_COLORS,
     SCHEMA_VERSION,
     SHOT_SCALES,
+    _action_clip,
     _base_state,
+    _cast_names_from_contract,
+    _camera_keyframes as _previs_camera_keyframes,
+    _camera_pose,
     _clamp,
+    _contract_prop_names,
+    _fov_from_focal,
     _hash8,
     _inspect_saved_project,
     _num,
+    _pick_action,
     _round3,
     _safe_id,
     _vec,
@@ -131,6 +140,13 @@ def _clean_caption_text(text: Any) -> str:
     return body
 
 
+def _truncate_caption(text: Any, max_len: int = 64) -> str:
+    chunk = str(text or "").strip()
+    if len(chunk) > max_len:
+        chunk = chunk[:max_len].rstrip() + "…"
+    return chunk
+
+
 def _split_captions(text: Any, count: int, max_len: int = 64) -> list[str]:
     """把一段原文切成 count 段字幕，优先落在句末/逗号，单段不超过 max_len。"""
     if count <= 0:
@@ -139,8 +155,7 @@ def _split_captions(text: Any, count: int, max_len: int = 64) -> list[str]:
     if not body:
         return [""] * count
     if count == 1:
-        chunk = body
-        return [chunk[:max_len] + ("…" if len(chunk) > max_len else "")]
+        return [_truncate_caption(body, max_len)]
     n = len(body)
     sentence_end = "。！？!?…"
     closers = "”」』\""
@@ -181,13 +196,176 @@ def _split_captions(text: Any, count: int, max_len: int = 64) -> list[str]:
         cut = max(pos + 1, min(cut, n - (remaining - 1)))
         chunks.append(body[pos:cut].strip())
         pos = cut
-    result: list[str] = []
-    for chunk in chunks:
-        chunk = chunk.strip()
-        if len(chunk) > max_len:
-            chunk = chunk[:max_len].rstrip() + "…"
-        result.append(chunk)
-    return result
+    return [_truncate_caption(chunk, max_len) for chunk in chunks]
+
+
+_QUOTE_RE = re.compile(r"[“「『\"]([^”」』\"]*)[”」』\"]")
+_DIALOGUE_QUOTE_RE = re.compile(r"[“「『\"]([^”」』\"]{2,})[”」』\"]")
+_DEPART_RE = re.compile(r"离开|走出|走出门|转身走|动身|离去|启程|朝.{0,8}走去")
+_PANEL_RE = re.compile(r"显示面板|状态面板|状态栏|属性面板|角色属性|光幕")
+_WALK_RE = re.compile(r"翻到另一面|边走边看|一边走|向前走|迈步|沿着|走在|走去|前行|收起报纸")
+_STORY_PANEL_RE = re.compile(r"显示面板|状态面板|状态栏|属性面板|角色属性|光幕|面板")
+_STORY_MECH_RE = re.compile(r"魔导步行机|步行机|机甲")
+_STORY_NEWS_RE = re.compile(r"报童|卖报|买报|一份.*报")
+_STORY_WALK_RE = re.compile(r"读报|翻到另一面|边走边看|一边走|前行|走去|走向")
+_SENTENCE_RE = re.compile(r"[^。！？!?…]*[。！？!?…]+[”」』\"]?|[^。！？!?…]+$")
+
+
+def _strip_quoted(text: Any) -> str:
+    """去掉引号内对白，只留下旁白，避免“不要我走人”被当成离场动作。"""
+    body = str(text or "")
+    for _ in range(3):
+        updated = _QUOTE_RE.sub("", body)
+        if updated == body:
+            break
+        body = updated
+    return body
+
+
+def _sentences(text: str) -> list[str]:
+    return [item.strip() for item in _SENTENCE_RE.findall(text) if item.strip()]
+
+
+def _has_spoken_dialogue(beat: dict[str, Any]) -> bool:
+    if beat.get("dialogue"):
+        return True
+    text = str(beat.get("sourceText") or "")
+    for match in _DIALOGUE_QUOTE_RE.finditer(text):
+        content = match.group(1)
+        if len(re.sub(r"[\s，。！？!?…、；;：:\-—]", "", content)) >= 2:
+            return True
+    return bool(re.search(r"[：:]\s*[“「『\"]", text))
+
+
+def _first_dialogue_sentence(sentences: list[str], start: int = 0) -> int | None:
+    for index in range(start, len(sentences)):
+        sentence = sentences[index]
+        for match in re.finditer(r"[“「『\"]([^”」』\"]{2,})[”」』\"]", sentence):
+            content = match.group(1)
+            if len(re.sub(r"[\s，。！？!?…、；;：:\-—]", "", content)) >= 2:
+                return index
+        if re.search(r"[：:]\s*[“「『\"]", sentence):
+            return index
+    return None
+
+
+def _split_beat_captions(
+    text: Any,
+    templates: list[str],
+    max_len: int = 64,
+) -> list[str]:
+    """按模板语义把节拍原文切成对应字幕：离开句、面板句、读报句、结尾句各自归位。"""
+    count = len(templates)
+    if count <= 0:
+        return []
+    body = _clean_caption_text(text)
+    if not body:
+        return [""] * count
+    if count == 1:
+        return [_truncate_caption(body, max_len)]
+    sentences = _sentences(body)
+    if len(sentences) <= 1:
+        return _split_captions(body, count, max_len)
+
+    chunks: list[str] = [""] * count
+
+    def proportional_cut(start: int, remaining_templates: int) -> int:
+        remaining_sentences = len(sentences) - start
+        if remaining_templates <= 1:
+            return len(sentences)
+        target = start + max(1, round(remaining_sentences / remaining_templates))
+        limit = len(sentences) - (remaining_templates - 1)
+        return max(start + 1, min(limit, target))
+
+    def assign(template_indexes: list[int], sent_indexes: list[int]) -> None:
+        if not template_indexes:
+            return
+        if not sent_indexes:
+            return
+        subset = [sentences[i] for i in sent_indexes]
+        cursor = 0
+        for pos, template_index in enumerate(template_indexes):
+            remaining = len(template_indexes) - pos
+            if remaining == 1:
+                cut = len(subset)
+            else:
+                template = templates[template_index]
+                cut = None
+                if template == "establish":
+                    found = _first_dialogue_sentence(subset, cursor)
+                    if found is not None and found > cursor:
+                        cut = found
+                elif template in {"mech", "panel"}:
+                    for idx in range(cursor, len(subset)):
+                        if _PANEL_RE.search(subset[idx]):
+                            cut = idx if idx > cursor else idx + 1
+                            break
+                    if cut is None and template == "panel":
+                        cut = cursor + max(1, round((len(subset) - cursor) / remaining))
+                elif template in {"news", "walk"}:
+                    if template == "news":
+                        found = None
+                        for idx in range(cursor, len(subset)):
+                            if _WALK_RE.search(subset[idx]):
+                                found = idx
+                                break
+                        if found is not None and found > cursor:
+                            cut = found
+                    else:
+                        cut = len(subset)
+                elif template == "approach":
+                    cut = max(cursor + 1, len(subset) - 1)
+                elif template == "final":
+                    cut = len(subset)
+                if cut is None:
+                    cut = cursor + max(1, round((len(subset) - cursor) / remaining))
+                cut = max(cursor + 1, min(len(subset) - (remaining - 1), cut))
+            chunks[template_index] = "".join(subset[cursor:cut]).strip()
+            cursor = cut
+
+    if "leave" in templates:
+        depart_idx = None
+        for idx in range(len(sentences) - 1, -1, -1):
+            if _DEPART_RE.search(_strip_quoted(sentences[idx])):
+                depart_idx = idx
+                break
+        leave_index = templates.index("leave")
+        if depart_idx is not None:
+            chunks[leave_index] = "".join(sentences[depart_idx:]).strip()
+            before_indexes = [i for i in range(count) if i != leave_index]
+            assign(before_indexes, list(range(0, depart_idx)))
+        else:
+            assign(list(range(count)), list(range(len(sentences))))
+    elif "panel" in templates and "mech" in templates:
+        panel_idx = None
+        for idx, sentence in enumerate(sentences):
+            if _PANEL_RE.search(_strip_quoted(sentence)) or _PANEL_RE.search(sentence):
+                panel_idx = idx
+                break
+        if panel_idx is not None and panel_idx > 0:
+            mech_index = templates.index("mech")
+            panel_index = templates.index("panel")
+            chunks[mech_index] = "".join(sentences[:panel_idx]).strip()
+            chunks[panel_index] = "".join(sentences[panel_idx:]).strip()
+        else:
+            assign(list(range(count)), list(range(len(sentences))))
+    elif "news" in templates and "walk" in templates:
+        walk_idx = None
+        for idx, sentence in enumerate(sentences):
+            if idx > 0 and _WALK_RE.search(sentence):
+                walk_idx = idx
+                break
+        if walk_idx is not None:
+            news_index = templates.index("news")
+            walk_index = templates.index("walk")
+            chunks[news_index] = "".join(sentences[:walk_idx]).strip()
+            chunks[walk_index] = "".join(sentences[walk_idx:]).strip()
+        else:
+            assign(list(range(count)), list(range(len(sentences))))
+    else:
+        assign(list(range(count)), list(range(len(sentences))))
+
+    return [_truncate_caption(chunk, max_len) for chunk in chunks]
 
 
 def _el(
@@ -1041,7 +1219,12 @@ def _beat_templates(
             {"association": "medium_assoc", "industrial": "medium_ind"}.get(zone_key, "medium_generic"),
         ]
     if index == 0 and zone_key == "market" and "vendor" in roles_in_beat:
-        return ["establish", "dialogue", "leave"]
+        narration = _strip_quoted(beat.get("sourceText") or "")
+        has_leave = bool(_DEPART_RE.search(narration))
+        has_dialogue = _has_spoken_dialogue(beat)
+        if has_leave:
+            return ["establish", "dialogue", "leave"] if has_dialogue else ["establish", "leave"]
+        return ["establish", "dialogue"] if has_dialogue else ["establish"]
     if index == total - 1 and zone_key == "street":
         return ["approach", "final"]
     if "mech" in kinds and "panel" in kinds:
@@ -1070,6 +1253,8 @@ def _template_weights(templates: list[str]) -> list[float]:
         return [0.25, 0.45, 0.30]
     if templates == ["establish", "dialogue"]:
         return [0.45, 0.55]
+    if templates == ["establish", "leave"]:
+        return [0.4, 0.6]
     if templates == ["mech", "panel"]:
         return [0.55, 0.45]
     if templates == ["news", "walk"]:
@@ -1139,6 +1324,246 @@ def _build_homes(
     return homes
 
 
+_STORY_SIZE_DISTANCE = {
+    "大远景": 9.0,
+    "远景": 7.0,
+    "全景": 5.5,
+    "中全景": 4.2,
+    "中景": 3.2,
+    "中近景": 2.4,
+    "近景": 1.8,
+    "特写": 1.2,
+}
+_STORY_SIZE_FOCAL = {
+    "大远景": 24,
+    "远景": 28,
+    "全景": 32,
+    "中全景": 38,
+    "中景": 50,
+    "中近景": 65,
+    "近景": 85,
+    "特写": 100,
+}
+_STORY_ANGLES = {
+    "eye_level", "high_angle", "low_angle", "over_shoulder",
+    "pov", "side", "back", "top_down",
+}
+
+
+def _storyboard_entries(episode: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """从已勾选分镜 + 镜头契约整理镜头条目；没有分镜时返回 None（退回原文推断）。"""
+    from .animatic import normalize_dialogue, scene_cast, selected_scenes
+    from .shot_contract import contract_of
+
+    scenes = selected_scenes(episode)
+    if not scenes:
+        return None
+    prop_by_id: dict[str, str] = {}
+    for item in episode.get("props") or []:
+        if isinstance(item, dict):
+            prop_id = str(item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip()
+            if prop_id and name:
+                prop_by_id[prop_id] = name
+
+    entries: list[dict[str, Any]] = []
+    for index, scene in enumerate(scenes):
+        if not isinstance(scene, dict):
+            continue
+        contract = contract_of(scene, episode)
+        scene_id = str(scene.get("id") or "").strip() or f"scene-{index + 1:02d}"
+        title = str(scene.get("title") or "").strip() or scene_id
+        raw_duration = _num(scene.get("duration"), 0.0)
+        if raw_duration <= 0:
+            raw_duration = _num(contract.get("durationSec"), 0.0)
+        warning = ""
+        if raw_duration <= 0:
+            raw_duration = 3.0
+            warning = f"{scene_id}「{title}」缺少时长，原文世界白模按 3.0 秒处理"
+        elif raw_duration < 0.25:
+            warning = f"{scene_id}「{title}」时长不足 0.25 秒，原文世界白模按 0.25 秒处理"
+            raw_duration = 0.25
+        duration = _round3(raw_duration)
+
+        dialogue = normalize_dialogue(scene)
+        lines: list[str] = []
+        for item in dialogue:
+            speaker = str(item.get("speaker") or "").strip()
+            line = str(item.get("line") or "").strip()
+            if speaker and line:
+                lines.append(f"{speaker}：{line}")
+            elif line:
+                lines.append(line)
+
+        location_info = contract.get("location") if isinstance(contract.get("location"), dict) else {}
+        location = str(location_info.get("name") or "").strip()
+        if not location:
+            location = str(scene.get("location") or scene.get("setting") or "").strip()
+        location = _clean_caption_text(location)[:80]
+
+        action_info = contract.get("action") if isinstance(contract.get("action"), dict) else {}
+        action_parts: list[str] = []
+        for value in (
+            action_info.get("entry"),
+            action_info.get("main"),
+            action_info.get("exit"),
+            scene.get("action"),
+            scene.get("entryState"),
+            scene.get("exitState"),
+            scene.get("title"),
+            scene.get("prompt"),
+            scene.get("visualDetail"),
+        ):
+            text = str(value or "").strip()
+            if text and text not in action_parts:
+                action_parts.append(text)
+        action_text = " ".join(action_parts)
+        action_main = str(
+            action_info.get("main") or scene.get("action") or scene.get("title") or ""
+        ).strip()
+
+        caption_source = " ".join(lines) if lines else str(
+            action_info.get("main") or scene.get("action") or scene.get("prompt") or scene.get("title") or title
+        )
+        caption = _truncate_caption(_clean_caption_text(caption_source), 64)
+
+        cast_names: list[str] = []
+
+        def add_cast(name: Any) -> None:
+            clean = str(name or "").strip()
+            if clean and clean not in cast_names:
+                cast_names.append(clean)
+
+        for name in _cast_names_from_contract(contract):
+            add_cast(name)
+        for name in scene_cast(scene):
+            add_cast(name)
+        for item in dialogue:
+            add_cast(item.get("speaker"))
+
+        prop_names: list[str] = []
+
+        def add_prop(name: Any) -> None:
+            clean = str(name or "").strip()
+            if clean and clean not in prop_names:
+                prop_names.append(clean)
+
+        for name in _contract_prop_names(contract):
+            add_prop(name)
+        for prop_id in scene.get("propAssetIds") or []:
+            mapped = prop_by_id.get(str(prop_id or "").strip())
+            if mapped:
+                add_prop(mapped)
+        for item in scene.get("props") or []:
+            if isinstance(item, dict):
+                add_prop(item.get("name"))
+            else:
+                add_prop(item)
+
+        shot_size = str(contract.get("shotSize") or "中景")
+        if shot_size not in SHOT_SCALES:
+            shot_size = "中景"
+        angle = str(contract.get("cameraAngle") or "eye_level")
+        if angle not in _STORY_ANGLES:
+            angle = "eye_level"
+        camera_move = str(contract.get("cameraMove") or "fixed")
+        if camera_move not in CAMERA_MOVE_MAP:
+            camera_move = "fixed"
+        focal_raw = contract.get("focalLengthMm")
+        try:
+            focal = float(focal_raw)
+        except (TypeError, ValueError):
+            focal = 0.0
+        if not math.isfinite(focal) or not 12.0 <= focal <= 300.0:
+            focal = float(_STORY_SIZE_FOCAL[shot_size])
+        focal = round(focal, 1)
+        contract_source = str(contract.get("source") or "inferred")
+        if contract_source not in {"explicit", "generated", "inferred"}:
+            contract_source = "inferred"
+
+        entries.append(
+            {
+                "sceneId": scene_id,
+                "title": title,
+                "duration": duration,
+                "warning": warning,
+                "contract": contract,
+                "contractSource": contract_source,
+                "location": location,
+                "castNames": cast_names,
+                "propNames": prop_names,
+                "dialogue": dialogue,
+                "actionText": action_text,
+                "actionMain": action_main,
+                "caption": caption,
+                "captionSource": caption_source,
+                "camera": {
+                    "shotSize": shot_size,
+                    "cameraAngle": angle,
+                    "cameraMove": camera_move,
+                    "engineCameraMove": CAMERA_MOVE_MAP.get(camera_move, "static"),
+                    "focalLengthMm": focal,
+                    "source": contract_source,
+                },
+            }
+        )
+    return entries or None
+
+
+def _storyboard_template(entry: dict[str, Any], beat: dict[str, Any], cast: list[dict[str, Any]]) -> str:
+    zone_key = beat["zone_key"]
+    shot_size = entry["camera"]["shotSize"]
+    text = " ".join(
+        part for part in (entry["actionText"], entry["captionSource"], entry["title"], entry["location"]) if part
+    )
+    narration = _strip_quoted(text)
+    char_names = set(beat.get("characters") or [])
+    roles: set[str] = set()
+    for item in cast:
+        if item["name"] in char_names or item["role"] == "lead":
+            roles.add(item["role"])
+    kinds = {_prop_kind(name) for name in beat.get("props") or []}
+    has_dialogue = bool(beat.get("dialogue")) or _has_spoken_dialogue(beat)
+
+    def wide_or_medium() -> str:
+        prefix = "wide" if shot_size in {"大远景", "远景", "全景"} else "medium"
+        suffix = {"association": "assoc", "industrial": "ind"}.get(zone_key, "generic")
+        return f"{prefix}_{suffix}"
+
+    if zone_key == "market":
+        if "vendor" in roles and _DEPART_RE.search(narration):
+            return "leave"
+        if has_dialogue or "vendor" in roles:
+            return "dialogue" if has_dialogue else "establish"
+        return "establish"
+    if ("panel" in kinds or _STORY_PANEL_RE.search(entry["actionText"] + " " + entry["title"])) and zone_key == "street":
+        return "panel"
+    if ("mech" in kinds or _STORY_MECH_RE.search(entry["actionText"] + " " + entry["title"])) and zone_key == "street":
+        return "mech"
+    if zone_key == "street":
+        if "paper" in kinds or "newsboy" in roles or _STORY_NEWS_RE.search(text):
+            if "newsboy" in roles or _STORY_NEWS_RE.search(entry["title"] + " " + entry["actionText"] + " " + entry["captionSource"]):
+                return "news"
+            if "paper" in kinds:
+                return "walk"
+        if re.search(r"走向|前往|走向.*协会|魔女协会", narration) and not has_dialogue:
+            return "approach"
+        if _DEPART_RE.search(narration) and not has_dialogue:
+            return "roam"
+        if has_dialogue:
+            return "medium_generic"
+        if shot_size in {"大远景", "远景", "全景"}:
+            return "roam"
+        return wide_or_medium()
+    if zone_key == "association":
+        return wide_or_medium()
+    if zone_key == "industrial":
+        return wide_or_medium()
+    if has_dialogue:
+        return "medium_generic"
+    return wide_or_medium()
+
+
 def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, Any]:
     """从原文/结构化资料推断世界白模计划（不写文件）。"""
     if not isinstance(episode, dict):
@@ -1150,6 +1575,13 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
     chapter_title = _chapter_title(source_text, title)
     warnings: list[str] = []
 
+    storyboard_entries = _storyboard_entries(episode)
+    control_source = "storyboard" if storyboard_entries else "chapter-text"
+    if storyboard_entries:
+        for entry in storyboard_entries:
+            if entry.get("warning"):
+                warnings.append(entry["warning"])
+
     raw_beats = episode.get("beats") if isinstance(episode.get("beats"), list) else []
     beat_locations: list[str] = []
     for item in raw_beats:
@@ -1157,12 +1589,50 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
             loc = str(item.get("location") or "").strip()
             if loc:
                 beat_locations.append(loc)
+    if storyboard_entries:
+        for entry in storyboard_entries:
+            location = str(entry.get("location") or "").strip()
+            if location:
+                beat_locations.append(location)
     zones = _detect_zones(episode, source_text, beat_locations)
     zone_by_key = {zone["key"]: zone for zone in zones}
     zone_order = [zone["key"] for zone in zones]
+    zones_set = set(zone_order)
+
+    if storyboard_entries:
+        for entry in storyboard_entries:
+            kind = _classify_location(entry.get("location") or "") if entry.get("location") else ""
+            if entry.get("location") and kind in zones_set:
+                entry["zoneKey"] = kind
+            else:
+                entry["zoneKey"] = _classify_text_zone(
+                    " ".join(
+                        part for part in (
+                            entry.get("location") or "",
+                            entry.get("actionText") or "",
+                            entry.get("captionSource") or "",
+                        ) if part
+                    ),
+                    zones_set,
+                )
+            if not entry.get("location"):
+                entry["location"] = next(
+                    (zone["name"] for zone in zones if zone["key"] == entry["zoneKey"]), ""
+                )
+            if not entry.get("caption"):
+                entry["caption"] = entry["title"]
 
     provisional_beats: list[dict[str, Any]] = []
-    if isinstance(raw_beats, list):
+    if storyboard_entries:
+        for entry in storyboard_entries:
+            provisional_beats.append(
+                {
+                    "characters": list(entry.get("castNames") or []),
+                    "props": list(entry.get("propNames") or []),
+                    "dialogue": list(entry.get("dialogue") or []),
+                }
+            )
+    elif isinstance(raw_beats, list):
         for index, item in enumerate(raw_beats):
             if not isinstance(item, dict):
                 continue
@@ -1179,8 +1649,47 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
         [beat for beat in provisional_beats] if provisional_beats else [],
         source_text,
     )
-    beats, beat_warnings = _normalize_beats(episode, source_text, cast, prop_names, zones)
-    warnings.extend(beat_warnings)
+    cast_name_set = {item["name"] for item in cast}
+    beats: list[dict[str, Any]] = []
+    if storyboard_entries:
+        used_beat_ids: set[str] = set()
+        for index, entry in enumerate(storyboard_entries):
+            beat_id = str(entry.get("sceneId") or f"scene-{index + 1:02d}")
+            base_id = beat_id
+            suffix = 2
+            while beat_id in used_beat_ids:
+                beat_id = f"{base_id}-{suffix}"
+                suffix += 1
+            used_beat_ids.add(beat_id)
+            chars: list[str] = []
+            for name in entry.get("castNames") or []:
+                if name in cast_name_set and name not in chars:
+                    chars.append(name)
+            if not chars and cast:
+                chars = [cast[0]["name"]]
+            prop_list: list[str] = []
+            for name in entry.get("propNames") or []:
+                if name in prop_names and name not in prop_list:
+                    prop_list.append(name)
+            beats.append(
+                {
+                    "id": beat_id,
+                    "title": entry["title"],
+                    "summary": entry["caption"],
+                    "location": entry["location"],
+                    "zone_key": entry["zoneKey"],
+                    "characters": chars,
+                    "props": prop_list,
+                    "sourceText": entry["captionSource"],
+                    "targetDuration": entry["duration"],
+                    "modeTags": [],
+                    "dialogue": list(entry.get("dialogue") or []),
+                    "setting": "",
+                }
+            )
+    else:
+        beats, beat_warnings = _normalize_beats(episode, source_text, cast, prop_names, zones)
+        warnings.extend(beat_warnings)
     # 节拍里出现但全局 props 未列出的道具名补进来。
     for beat in beats:
         for name in beat.get("props") or []:
@@ -1223,44 +1732,79 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
     newsboy = next((item for item in cast if item["role"] == "newsboy"), None)
     cast_by_name = {item["name"]: item for item in cast}
 
-    target_seconds = _num(episode.get("targetSeconds"), 0.0)
-    if target_seconds <= 0:
-        target_seconds = sum(beat["targetDuration"] for beat in beats)
-    if target_seconds <= 0:
-        target_seconds = 10.0 * len(beats)
+    if storyboard_entries:
+        target_seconds = _round3(sum(entry["duration"] for entry in storyboard_entries))
+    else:
+        target_seconds = _num(episode.get("targetSeconds"), 0.0)
+        if target_seconds <= 0:
+            target_seconds = sum(beat["targetDuration"] for beat in beats)
+        if target_seconds <= 0:
+            target_seconds = 10.0 * len(beats)
 
     # 逐个节拍选模板并分配字幕、时长。
     shot_specs: list[dict[str, Any]] = []
     beat_shots: dict[str, list[dict[str, Any]]] = {}
     weights: list[float] = []
-    for beat_index, beat in enumerate(beats):
-        templates = _beat_templates(beat, beat_index, len(beats), cast)
-        fractions = _template_weights(templates)
-        caption_text = beat.get("sourceText") or beat.get("summary") or beat.get("title") or ""
-        captions = _split_captions(caption_text, len(templates))
-        beat_entries: list[dict[str, Any]] = []
-        for t_index, template in enumerate(templates):
-            caption = captions[t_index].strip() if t_index < len(captions) else ""
-            if not caption:
-                caption = beat.get("title") or ""
+    if storyboard_entries:
+        cursor = 0.0
+        for index, (entry, beat) in enumerate(zip(storyboard_entries, beats)):
+            template = _storyboard_template(entry, beat, cast)
             spec = {
                 "template": template,
                 "beat": beat,
-                "beat_index": beat_index,
+                "beat_index": index,
                 "zone_key": beat["zone_key"],
-                "caption": caption,
+                "caption": entry.get("caption") or beat.get("title") or "",
+                "storyboard": True,
+                "source_scene_id": entry["sceneId"],
+                "contract": entry.get("contract") or {},
+                "contract_camera": dict(entry["camera"]),
+                "contract_source": entry.get("contractSource") or "inferred",
+                "action_text": entry.get("actionText") or "",
+                "action_main": entry.get("actionMain") or "",
+                "dialogue": list(entry.get("dialogue") or []),
             }
+            start = _round3(cursor)
+            duration = entry["duration"]
+            cursor = _round3(cursor + duration)
+            spec["shot_id"] = f"shot-{len(shot_specs) + 1:02d}"
+            spec["start"] = start
+            spec["duration"] = duration
+            spec["title"] = beat.get("title") or spec["shot_id"]
             shot_specs.append(spec)
-            beat_entries.append(spec)
-            weights.append(max(0.05, beat["targetDuration"]) * fractions[t_index])
-        beat_shots[beat["id"]] = beat_entries
+            beat_shots.setdefault(beat["id"], []).append(spec)
+        starts = [spec["start"] for spec in shot_specs]
+        durations = [spec["duration"] for spec in shot_specs]
+        total_seconds = _round3(sum(durations))
+    else:
+        for beat_index, beat in enumerate(beats):
+            templates = _beat_templates(beat, beat_index, len(beats), cast)
+            fractions = _template_weights(templates)
+            caption_text = beat.get("sourceText") or beat.get("summary") or beat.get("title") or ""
+            captions = _split_beat_captions(caption_text, templates)
+            beat_entries: list[dict[str, Any]] = []
+            for t_index, template in enumerate(templates):
+                caption = captions[t_index].strip() if t_index < len(captions) else ""
+                if not caption:
+                    caption = beat.get("title") or ""
+                spec = {
+                    "template": template,
+                    "beat": beat,
+                    "beat_index": beat_index,
+                    "zone_key": beat["zone_key"],
+                    "caption": caption,
+                }
+                shot_specs.append(spec)
+                beat_entries.append(spec)
+                weights.append(max(0.05, beat["targetDuration"]) * fractions[t_index])
+            beat_shots[beat["id"]] = beat_entries
 
-    starts, durations, total_seconds = _allocate_durations(weights, target_seconds, warnings)
-    for index, spec in enumerate(shot_specs):
-        spec["shot_id"] = f"shot-{index + 1:02d}"
-        spec["start"] = starts[index]
-        spec["duration"] = durations[index]
-        spec["title"] = f"{spec['beat']['title']} · {_TEMPLATE_LABELS.get(spec['template'], spec['template'])}"
+        starts, durations, total_seconds = _allocate_durations(weights, target_seconds, warnings)
+        for index, spec in enumerate(shot_specs):
+            spec["shot_id"] = f"shot-{index + 1:02d}"
+            spec["start"] = starts[index]
+            spec["duration"] = durations[index]
+            spec["title"] = f"{spec['beat']['title']} · {_TEMPLATE_LABELS.get(spec['template'], spec['template'])}"
 
     # 路人：按启用场景挑选固定模板。
     passers: list[dict[str, Any]] = []
@@ -1323,6 +1867,8 @@ def infer_world(episode: dict[str, Any], chapter_text: str = "") -> dict[str, An
         "title": title,
         "chapterTitle": chapter_title,
         "aspect": aspect,
+        "controlSource": control_source,
+        "storyboardSceneCount": len(storyboard_entries or []),
         "targetSeconds": target_seconds,
         "sourceText": source_text,
         "zones": zones,
@@ -1400,6 +1946,40 @@ def _camera_keyframes(
     return frames, camera_end
 
 
+def _nudge_camera_keyframes(frames: list[dict[str, Any]], states: dict[str, Any]) -> None:
+    """相机起点与可见元素距离过近时，整体水平退开（保持相机路径形状）。"""
+    if not frames:
+        return
+    for _ in range(4):
+        pos = frames[0]["position"]
+        px, py, pz = float(pos["x"]), float(pos["y"]), float(pos["z"])
+        hit = None
+        hit_dist = None
+        for state in states.values():
+            if not isinstance(state, dict) or state.get("visible") is False:
+                continue
+            other = state.get("position")
+            if not isinstance(other, dict):
+                continue
+            ox, oy, oz = float(other.get("x") or 0.0), float(other.get("y") or 0.0), float(other.get("z") or 0.0)
+            distance = math.sqrt((px - ox) ** 2 + (py - oy) ** 2 + (pz - oz) ** 2)
+            if distance < 0.85 and (hit_dist is None or distance < hit_dist):
+                hit = (ox, oz)
+                hit_dist = distance
+        if hit is None:
+            break
+        dx = px - hit[0]
+        dz = pz - hit[1]
+        horiz = math.hypot(dx, dz)
+        if horiz < 1e-4:
+            dx, dz, horiz = 0.0, 1.0, 1.0
+        ux, uz = dx / horiz, dz / horiz
+        shift = 1.0
+        for frame in frames:
+            fp = frame["position"]
+            frame["position"] = _vec(fp["x"] + ux * shift, max(0.3, fp["y"]), fp["z"] + uz * shift)
+
+
 def _build_shot(
     plan: dict[str, Any],
     spec: dict[str, Any],
@@ -1464,6 +2044,15 @@ def _build_shot(
             if start_r + dur_r > duration + 0.01:
                 start_r = 0.0
                 dur_r = _round3(duration)
+        if moving and from_xz is not None and to_xz is not None:
+            dist = math.hypot(to_xz[0] - from_xz[0], to_xz[1] - from_xz[1])
+            max_dist = 5.4 * max(0.05, dur_r)
+            if dist > max_dist > 0:
+                ratio = max_dist / dist
+                to_xz = (
+                    from_xz[0] + (to_xz[0] - from_xz[0]) * ratio,
+                    from_xz[1] + (to_xz[1] - from_xz[1]) * ratio,
+                )
         fx, fz = from_xz if (moving and from_xz is not None) else (bx, bz)
         tx, tz = to_xz if (moving and to_xz is not None) else (bx, bz)
         clip = {
@@ -1552,13 +2141,25 @@ def _build_shot(
         faces[lead_name] = leave_to
         if vendor_name:
             set_spot(vendor_name, *market_spots[1])
+        hand_dur = _round3(_clamp(duration * 0.22, 0.25, 1.1))
+        walk_start = _round3(min(0.05 + hand_dur, max(0.0, duration - 0.3)))
+        if lead_el and vendor_el:
+            # 先把面包接到手，再转身离开：避免字幕还在讨价还价，主角已经走远。
+            add_clip(lead_el, "receive", 0.05, hand_dur, base_xz=leave_from)
+            add_clip(vendor_el, "hand-over", 0.05, hand_dur, base_xz=spots.get(vendor_name))
+            if vendor_name:
+                faces[lead_name] = spots.get(vendor_name, market_spots[1])
         if lead_el:
             add_clip(
-                lead_el, "walk", 0.0, duration,
+                lead_el, "walk", walk_start, max(0.05, duration - walk_start),
                 base_xz=leave_from, from_xz=leave_from, to_xz=leave_to,
             )
         if vendor_el:
-            add_clip(vendor_el, "idle-breathe", 0.2, min(2.4, duration * 0.5), base_xz=spots.get(vendor_name))
+            rest_start = _round3(min(walk_start, max(0.0, duration - 0.2)))
+            add_clip(
+                vendor_el, "idle-breathe", rest_start, min(2.0, max(0.05, duration * 0.35)),
+                base_xz=spots.get(vendor_name),
+            )
 
     elif template == "roam":
         roam_from = (-0.9, -10.2)
@@ -1681,30 +2282,118 @@ def _build_shot(
                     base_xz=spots.get(second),
                 )
 
+    # ---- 分镜契约动作：用镜头契约的 action.main 控制主角动作 ----
+    contract_action_matched: bool | None = None
+    contract_picked_action = ""
+    if spec.get("storyboard") and lead_el:
+        action_text = str(spec.get("action_main") or spec.get("action_text") or "").strip()
+        has_dialogue = bool(spec.get("dialogue") or beat.get("dialogue"))
+        picked, matched = _pick_action(action_text, has_dialogue=has_dialogue, has_cast=True)
+        contract_action_matched = bool(matched)
+        contract_picked_action = picked or ""
+        keep_template_motion = template in {"leave", "walk", "roam", "approach"} and (
+            picked in MOVING_ACTIONS
+            or (template == "leave" and picked in {"receive", "hand-over", "speak"})
+        )
+        if picked and not keep_template_motion and (matched or (picked == "speak" and has_dialogue)):
+            actions[:] = [
+                clip
+                for clip in actions
+                if clip["elementId"] != lead_el["id"]
+                and not (
+                    picked not in {"receive", "hand-over"}
+                    and clip["action"] in {"receive", "hand-over"}
+                )
+            ]
+            if picked in MOVING_ACTIONS:
+                spot = spots.get(lead_name, (0.0, 0.0))
+                temp = copy.deepcopy(lead_el)
+                temp["position"] = _vec(spot[0], 0.0, spot[1])
+                actions.append(
+                    _action_clip(
+                        shot_id=shot_id,
+                        duration=duration,
+                        element=temp,
+                        action_id=picked,
+                        action_text=action_text,
+                        has_dialogue=has_dialogue,
+                    )
+                )
+            else:
+                clip_start = 0.15 if duration > 0.7 else 0.0
+                clip_dur = min(ACTION_DURATIONS.get(picked, 1.5), max(0.05, duration - clip_start))
+                if picked == "speak":
+                    clip_dur = min(3.0, max(0.8, duration * 0.6), max(0.05, duration - clip_start))
+                add_clip(lead_el, picked, clip_start, clip_dur, base_xz=spots.get(lead_name))
+
     # ---- 相机关键帧 ----
-    camera_keyframes, camera_end = _camera_keyframes(shot_id, duration, cam)
-    cam_start = camera_keyframes[0]
-    position = camera_keyframes[0]["position"]
-    target = camera_keyframes[0]["target"]
-    fov = camera_keyframes[0]["fov"]
-    focal = _focal_from_fov(float(fov), aspect)
+    contract_cam = spec.get("contract_camera") if spec.get("storyboard") else None
+    shot_size = cam["size"]
+    contract_move = cam["contract"]
+    camera_angle = "eye_level"
+    if contract_cam:
+        candidate_size = str(contract_cam.get("shotSize") or cam["size"])
+        if candidate_size in SHOT_SCALES:
+            shot_size = candidate_size
+        candidate_move = str(contract_cam.get("cameraMove") or cam["contract"])
+        if candidate_move in CAMERA_MOVE_MAP:
+            contract_move = candidate_move
+        engine_camera_move = CAMERA_MOVE_MAP.get(contract_move, "static")
+        candidate_angle = str(contract_cam.get("cameraAngle") or "eye_level")
+        if candidate_angle in _STORY_ANGLES:
+            camera_angle = candidate_angle
+        focal = _clamp(
+            _num(contract_cam.get("focalLengthMm"), _STORY_SIZE_FOCAL.get(shot_size, 50)),
+            12.0,
+            300.0,
+        )
+        fov = _fov_from_focal(focal, aspect)
+        anchor = spots.get(lead_name)
+        if anchor is None:
+            beat_chars = set(beat.get("characters") or [])
+            visible_spots = [spots[name] for name in spots if name in beat_chars] or list(spots.values())
+            anchor = visible_spots[0] if visible_spots else (0.0, -4.0)
+        target_y = 1.25 if shot_size in {"近景", "特写", "中近景"} else (1.12 if shot_size in {"中景", "中全景"} else 1.0)
+        distance = _STORY_SIZE_DISTANCE.get(shot_size, 3.2)
+        cam_position, cam_target = _camera_pose(
+            angle=camera_angle,
+            target=_vec(float(anchor[0]), target_y, float(anchor[1])),
+            distance=distance,
+            has_cast=bool(cast_elements),
+        )
+        camera_keyframes, camera_end = _previs_camera_keyframes(
+            shot_id,
+            position=cam_position,
+            target=cam_target,
+            fov=float(fov),
+            duration=duration,
+            move=engine_camera_move,
+            distance=distance,
+        )
+        for frame in camera_keyframes:
+            frame["source"] = "storyboard"
+    else:
+        camera_keyframes, camera_end = _camera_keyframes(shot_id, duration, cam)
+        engine_camera_move = cam["engine"]
 
     # ---- 元素状态 ----
     states: dict[str, Any] = {}
     for el in static_elements:
         states[el["id"]] = _base_state(el, True)
 
+    storyboard_cast = set(beat.get("characters") or []) if spec.get("storyboard") else None
     for el in cast_elements:
         name = el["name"]
         x, z = spots.get(name, (0.0, 0.0))
         yaw = 180.0
         if name in faces:
             yaw = _yaw_between((x, z), faces[name])
+        visible = True if storyboard_cast is None else (name in storyboard_cast)
         states[el["id"]] = {
             "position": _vec(x, 0.0, z),
             "rotationDeg": _vec(0.0, yaw, 0.0),
             "scale": copy.deepcopy(el["scale"]),
-            "visible": True,
+            "visible": visible,
         }
 
     visible_props: list[dict[str, Any]] = []
@@ -1718,6 +2407,21 @@ def _build_shot(
         states[el["id"]] = state
         if visible:
             visible_props.append(prop)
+
+    # 契约机位若贴近可见元素，沿水平方向退开，避免相机穿模。
+    _nudge_camera_keyframes(camera_keyframes, states)
+    last_frame = camera_keyframes[-1]
+    camera_end = {
+        "position": copy.deepcopy(last_frame["position"]),
+        "target": copy.deepcopy(last_frame["target"]),
+        "fov": last_frame["fov"],
+        "rollDeg": 0.0,
+    }
+    position = camera_keyframes[0]["position"]
+    target = camera_keyframes[0]["target"]
+    fov = camera_keyframes[0]["fov"]
+    if not contract_cam:
+        focal = _focal_from_fov(float(fov), aspect)
 
     # ---- 路人在镜头起点的站位与行走 ----
     occupied: list[tuple[float, float, float]] = []
@@ -1806,10 +2510,11 @@ def _build_shot(
             )
 
     # ---- 镜头汇总 ----
-    lead_action = next(
+    lead_action = contract_picked_action or next(
         (clip["action"] for clip in actions if lead_el and clip["elementId"] == lead_el["id"]),
         "",
     )
+    is_storyboard = bool(spec.get("storyboard"))
     shot: dict[str, Any] = {
         "id": shot_id,
         "name": f"{shot_id} · {spec['title']}",
@@ -1818,17 +2523,21 @@ def _build_shot(
         "fov": fov,
         "rollDeg": 0.0,
         "focalLengthMm": focal,
-        "shotScale": SHOT_SCALES.get(cam["size"], "medium"),
+        "shotScale": SHOT_SCALES.get(shot_size, "medium"),
         "aspect": aspect,
         "createdAt": now,
         "startSec": _round3(start),
         "durationSec": _round3(duration),
         "cameraEnd": camera_end,
-        "cameraMove": cam["engine"],
+        "cameraMove": engine_camera_move,
         "cameraKeyframes": camera_keyframes,
         "elementStates": states,
         "actions": actions,
-        "notes": f"原文世界模板 {template} · 节拍 {beat['title']} · 场景 {beat.get('location') or zone_key}",
+        "notes": (
+            f"分镜契约 {spec.get('source_scene_id') or beat['id']} · 场景 {beat.get('location') or zone_key}"
+            if is_storyboard
+            else f"原文世界模板 {template} · 节拍 {beat['title']} · 场景 {beat.get('location') or zone_key}"
+        ),
     }
     if lead_el:
         shot["primaryElementId"] = lead_el["id"]
@@ -1848,18 +2557,29 @@ def _build_shot(
         "caption": spec["caption"],
         "startSec": _round3(start),
         "durationSec": _round3(duration),
-        "shotSize": cam["size"],
-        "cameraAngle": "eye_level",
-        "cameraMove": cam["contract"],
-        "engineCameraMove": cam["engine"],
+        "shotSize": shot_size,
+        "cameraAngle": camera_angle,
+        "cameraMove": contract_move,
+        "engineCameraMove": engine_camera_move,
         "focalLengthMm": focal,
         "fov": fov,
         "action": lead_action,
         "actionLabel": _TEMPLATE_LABELS.get(template, template),
         "actionMatched": True,
         "cast": cast_summary,
-        "contractSource": "chapter-world",
+        "props": list(beat.get("props") or []),
+        "castRoles": [item["name"] for item in plan["cast"] if item["name"] in set(cast_summary)]
+        if is_storyboard
+        else [item["name"] for item in plan["cast"]],
+        "contractSource": (spec.get("contract_source") or "inferred") if is_storyboard else "chapter-world",
+        "controlSource": "storyboard" if is_storyboard else "chapter-text",
+        "primaryName": lead_name,
+        "leadName": lead_name,
+        "primaryElementId": lead_el["id"] if lead_el else "",
     }
+    if is_storyboard:
+        scene_summary["sourceSceneId"] = spec.get("source_scene_id") or ""
+        scene_summary["contractActionMatched"] = bool(contract_action_matched)
     return shot, scene_summary
 
 
@@ -1883,6 +2603,7 @@ def _world_digest(project: dict[str, Any], plan: dict[str, Any]) -> str:
         "episodeId": plan["episodeId"],
         "title": plan["title"],
         "aspect": plan["aspect"],
+        "controlSource": plan.get("controlSource") or "chapter-text",
         "targetSeconds": plan["targetSeconds"],
         "cast": [
             {"name": item["name"], "characterId": item.get("characterId") or "", "role": item["role"]}
@@ -1890,6 +2611,22 @@ def _world_digest(project: dict[str, Any], plan: dict[str, Any]) -> str:
         ],
         "props": [item["name"] for item in plan["props"]],
         "beats": beats,
+        "storyboard": [
+            {
+                "sceneId": spec.get("source_scene_id") or "",
+                "shotId": spec.get("shot_id") or "",
+                "title": spec.get("title") or "",
+                "start": spec.get("start", 0),
+                "duration": spec.get("duration", 0),
+                "caption": spec.get("caption") or "",
+                "template": spec.get("template") or "",
+                "actionText": spec.get("action_text") or "",
+                "contractSource": spec.get("contract_source") or "",
+                "camera": spec.get("contract_camera") or {},
+            }
+            for spec in plan.get("shotSpecs") or []
+            if spec.get("storyboard")
+        ],
     }
     payload = WORLD_ADAPTER + "\n" + json.dumps(
         structured, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -1945,7 +2682,11 @@ def build_world_payload(
             {
                 "id": plan_id,
                 "name": "章节原文世界预演",
-                "summary": f"{len(shots)} 镜 · {total:.1f} 秒 · 原文推断场景、路人与机位",
+                "summary": (
+                    f"{len(shots)} 镜 · {total:.1f} 秒 · 分镜契约控制镜头、台词与动作"
+                    if plan.get("controlSource") == "storyboard"
+                    else f"{len(shots)} 镜 · {total:.1f} 秒 · 原文推断场景、路人与机位"
+                ),
                 "createdAt": now,
                 "shots": shots,
             }
@@ -1966,6 +2707,25 @@ def build_world_payload(
         "zones": [{"key": zone["key"], "name": zone["name"]} for zone in plan["zones"]],
         "landmarks": [zone["name"] for zone in plan["zones"]],
         "cast": [item["name"] for item in plan["cast"]],
+        "lead": (
+            {
+                "name": plan["cast"][0]["name"],
+                "elementId": plan["cast"][0]["elementId"],
+                "role": plan["cast"][0]["role"],
+                "color": plan["cast"][0]["color"],
+            }
+            if plan["cast"]
+            else None
+        ),
+        "castRoles": [
+            {
+                "name": item["name"],
+                "elementId": item["elementId"],
+                "role": item["role"],
+                "color": item["color"],
+            }
+            for item in plan["cast"]
+        ],
         "props": [item["name"] for item in plan["props"]],
         "passersby": [
             {
@@ -1978,6 +2738,8 @@ def build_world_payload(
         ],
         "passerCount": len(plan["passers"]),
         "beats": plan["beatSummaries"],
+        "controlSource": plan.get("controlSource") or "chapter-text",
+        "storyboardSceneCount": int(plan.get("storyboardSceneCount") or 0),
         "sceneCount": len(shots),
         "totalSeconds": total,
         "captionCount": sum(1 for item in scene_summaries if item.get("caption")),
@@ -1998,6 +2760,8 @@ def build_world_payload(
         "title": plan["title"],
         "chapterTitle": plan["chapterTitle"],
         "aspect": plan["aspect"],
+        "controlSource": plan.get("controlSource") or "chapter-text",
+        "storyboardSceneCount": int(plan.get("storyboardSceneCount") or 0),
         "sourceDigest": digest,
         "generatedAt": generated_at,
         "sceneCount": len(shots),
@@ -2059,16 +2823,22 @@ def world_state(
         "digest": "",
         "currentDigest": "",
         "stale": False,
+        "controlSource": "chapter-text",
+        "storyboardSceneCount": 0,
         "scenes": [],
         "warnings": [],
         "world": {
             "zones": [],
             "landmarks": [],
             "cast": [],
+            "lead": None,
+            "castRoles": [],
             "props": [],
             "passersby": [],
             "passerCount": 0,
             "beats": [],
+            "controlSource": "chapter-text",
+            "storyboardSceneCount": 0,
             "sceneCount": 0,
             "totalSeconds": 0.0,
             "captionCount": 0,
@@ -2083,6 +2853,8 @@ def world_state(
     base["title"] = str(fresh_meta.get("title") or title)
     base["aspect"] = str(fresh_meta.get("aspect") or aspect)
     base["available"] = True
+    base["controlSource"] = str(fresh_meta.get("controlSource") or "chapter-text")
+    base["storyboardSceneCount"] = int(fresh_meta.get("storyboardSceneCount") or 0)
     base["plannedSceneCount"] = int(fresh_meta.get("sceneCount") or 0)
     base["plannedTotalSeconds"] = _round3(_num(fresh_meta.get("totalSeconds"), 0.0))
     snapshot = _inspect_saved_project(

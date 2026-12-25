@@ -4258,6 +4258,233 @@ export function renderFilmDirector(episode) {
   }).join("");
 }
 
+const FILM_WORLD_VIDEO_PHASES = {
+  starting: "准备中",
+  capture: "截取舞台帧",
+  overlay: "叠加标题字幕",
+  encode: "编码 MP4",
+  done: "完成",
+};
+
+function filmWorldVideoSizeLabel(bytes) {
+  const value = Number(bytes) || 0;
+  if (!value) return "";
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(value / 1024))} KB`;
+}
+
+function stopFilmWorldVideoPolling() {
+  if (state.film.worldVideoTimer) {
+    window.clearTimeout(state.film.worldVideoTimer);
+    state.film.worldVideoTimer = null;
+  }
+}
+
+function scheduleFilmWorldVideoPoll(delay = 1500) {
+  stopFilmWorldVideoPolling();
+  const episodeId = state.film.episode?.id;
+  if (!episodeId) return;
+  state.film.worldVideoTimer = window.setTimeout(() => {
+    state.film.worldVideoTimer = null;
+    const currentId = state.film.episode?.id;
+    if (!currentId || String(currentId) !== String(episodeId)) return;
+    syncFilmWorldVideoState(episodeId);
+  }, delay);
+}
+
+export async function syncFilmWorldVideoState(episodeId, { render = true, schedule = true } = {}) {
+  if (!episodeId) return null;
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/previs/world/video`);
+    const currentId = String(state.film.episode?.id || "");
+    if (!currentId || currentId === String(episodeId)) {
+      state.film.worldVideo = data.video || null;
+      if (render && state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+        renderFilmWorldVideo(state.film.episode);
+      }
+      if (schedule) {
+        if (data.video?.status === "running") scheduleFilmWorldVideoPoll(1400);
+        else stopFilmWorldVideoPolling();
+      }
+    }
+    return data.video || null;
+  } catch {
+    return null;
+  }
+}
+
+export function renderFilmWorldVideo(episode) {
+  const summary = $("#film-world-video-summary");
+  const generateBtn = $("#film-world-video-generate");
+  const stopBtn = $("#film-world-video-stop");
+  const download = $("#film-world-video-download");
+  const progress = $("#film-world-video-progress");
+  const bar = $("#film-world-video-bar");
+  const progressLabel = $("#film-world-video-progress-label");
+  const player = $("#film-world-video-player");
+  if (!summary || !generateBtn || !player) return;
+  const video = state.film.worldVideo || null;
+  const status = String(video?.status || "none");
+  const running = status === "running";
+  const cancelling = Boolean(video?.cancelling);
+  const busy = Boolean(state.film.worldVideoBusy) || running;
+  const progressInfo = video?.progress || {};
+  const percent = Math.max(0, Math.min(100, Number(progressInfo.percent) || 0));
+  const phase = String(progressInfo.phase || "");
+  const phaseLabel = FILM_WORLD_VIDEO_PHASES[phase] || (phase || "处理中");
+  const warnings = Array.isArray(video?.warnings) ? video.warnings : [];
+
+  let text = "";
+  if (!episode) {
+    text = "还没有打开项目。";
+  } else if (!video) {
+    text = "正在读取白模视频状态；点「生成白模视频」可在本机按原文/分镜导出 MP4，不调用 Seedance。";
+  } else if (status === "running") {
+    const step = progressInfo.total ? `（${Number(progressInfo.done || 0)}/${Number(progressInfo.total)}）` : "";
+    text = cancelling
+      ? `正在停止白模视频生成… ${percent}% · ${phaseLabel}${step}`
+      : `正在本机生成白模视频… ${percent}% · ${phaseLabel}${step}。只在本机截帧与编码，不调用 Seedance、不产生费用。`;
+  } else if (status === "succeeded") {
+    const size = filmWorldVideoSizeLabel(video.sizeBytes);
+    const details = [
+      video.width && video.height ? `${Number(video.width)}×${Number(video.height)}` : "",
+      video.fps ? `${Number(video.fps)}fps` : "",
+      Number(video.durationSec) ? `${Number(video.durationSec).toFixed(2)}s` : "",
+      Number(video.sceneCount) ? `${Number(video.sceneCount)} 镜` : "",
+      size,
+      video.encoder ? `编码 ${video.encoder}` : "",
+    ].filter(Boolean).join(" · ");
+    text = `白模视频已生成${video.title ? `：${video.title}` : ""}（${details || "MP4"}）。本机生成，未调用 Seedance。`
+      + `${warnings.length ? `｜⚠ ${warnings.slice(0, 2).join("；")}` : ""}`;
+  } else if (status === "failed") {
+    const rawError = String(video.error || "未知错误");
+    const errorText = rawError.startsWith("白模视频生成失败") ? rawError : `白模视频生成失败：${rawError}`;
+    text = `${errorText}${video.url ? "（仍可播放上一版成片）" : ""}`;
+  } else if (status === "cancelled") {
+    text = `已取消白模视频生成${video.url ? "；上一版成片仍可播放" : ""}。`;
+  } else {
+    text = "还没有生成白模视频。只需章节原文（或已勾选分镜）即可在本机导出，不调用 Seedance、零费用。";
+  }
+  if (summary.textContent !== text) summary.textContent = text;
+
+  if (generateBtn) {
+    generateBtn.disabled = !episode || busy;
+    generateBtn.textContent = running
+      ? (cancelling ? "正在停止…" : "生成中…")
+      : status === "succeeded"
+        ? "重新生成白模视频 ↻"
+        : status === "failed"
+          ? "重试白模视频 ↗"
+          : "生成白模视频 ↗";
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !running;
+    stopBtn.disabled = Boolean(state.film.worldVideoBusy) || cancelling;
+    stopBtn.textContent = cancelling ? "正在停止…" : "停止生成";
+  }
+  if (download) {
+    const url = String(video?.url || "");
+    download.hidden = !url;
+    if (url) {
+      download.href = url;
+      download.setAttribute("download", `${String(episode?.id || "episode")}-原文世界白模.mp4`);
+    } else {
+      download.removeAttribute("href");
+    }
+  }
+  if (progress) {
+    progress.hidden = !running;
+    if (running) {
+      if (bar) bar.style.width = `${percent}%`;
+      if (progressLabel) {
+        const step = progressInfo.total ? ` ${Number(progressInfo.done || 0)}/${Number(progressInfo.total)}` : "";
+        progressLabel.textContent = `${percent}% · ${phaseLabel}${step}`;
+      }
+    }
+  }
+  if (!player) return;
+  const url = String(video?.url || "");
+  const signature = `${status}|${url}|${video?.jobId || ""}|${video?.sizeBytes || 0}|${video?.error || ""}`;
+  if (player.dataset.signature === signature) return;
+  player.dataset.signature = signature;
+  if (url) {
+    const meta = [
+      video?.width && video?.height ? `${Number(video.width)}×${Number(video.height)}` : "",
+      video?.fps ? `${Number(video.fps)}fps` : "",
+      Number(video?.durationSec) ? `${Number(video.durationSec).toFixed(2)}s` : "",
+      video?.encoder ? `编码 ${video.encoder}` : "",
+    ].filter(Boolean).join(" · ");
+    player.innerHTML = `<video class="film-world-video-player" controls preload="metadata" playsinline src="${escapeAttr(url)}"></video>`
+      + `<p class="film-world-video-meta">${escapeHtml(meta || "白模预演 MP4")}</p>`;
+  } else if (running) {
+    player.innerHTML = `<p class="flow-card-note">正在本机生成白模视频…完成后会自动出现在这里。</p>`;
+  } else if (status === "failed") {
+    player.innerHTML = `<p class="flow-card-note">⚠ ${escapeHtml(video?.error || "生成失败")}。可检查原文/分镜后重试。</p>`;
+  } else {
+    player.innerHTML = `<p class="flow-card-note">生成后会在这里直接预览白模视频（场景、机位运动、路人、字幕）；不调用付费 API。</p>`;
+  }
+}
+
+export async function generateFilmWorldVideo() {
+  if (!state.film.episode || state.film.worldVideoBusy) return;
+  if (state.film.worldVideo?.status === "running") return;
+  const episodeId = state.film.episode.id;
+  state.film.worldVideoBusy = true;
+  renderFilmWorldVideo(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/previs/world/video`, {
+      method: "POST",
+      body: { captions: true },
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.worldVideo = data.video || null;
+    }
+    toast(
+      data.started === false
+        ? "白模视频已在本机生成中，继续轮询进度…"
+        : "已开始在本机生成原文世界白模视频（零费用，不调用 Seedance）。",
+      "success",
+      4500,
+    );
+    if (data.video?.status === "running") scheduleFilmWorldVideoPoll(1000);
+    else stopFilmWorldVideoPolling();
+  } catch (error) {
+    toast(error.message || "白模视频生成启动失败", "error", 7000);
+    await syncFilmWorldVideoState(episodeId, { schedule: false });
+  } finally {
+    state.film.worldVideoBusy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFilmWorldVideo(state.film.episode);
+    }
+  }
+}
+
+export async function stopFilmWorldVideo() {
+  if (!state.film.episode || state.film.worldVideoBusy) return;
+  const episodeId = state.film.episode.id;
+  state.film.worldVideoBusy = true;
+  renderFilmWorldVideo(state.film.episode);
+  try {
+    const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}/previs/world/video/stop`, {
+      method: "POST",
+      body: {},
+    });
+    if (String(state.film.episode?.id || "") === String(episodeId)) {
+      state.film.worldVideo = data.video || null;
+    }
+    toast("已请求停止白模视频生成。", "info", 4000);
+  } catch (error) {
+    toast(error.message, "error", 6000);
+  } finally {
+    state.film.worldVideoBusy = false;
+    if (state.film.episode && String(state.film.episode.id) === String(episodeId)) {
+      renderFilmWorldVideo(state.film.episode);
+      if (state.film.worldVideo?.status === "running") scheduleFilmWorldVideoPoll(900);
+      else stopFilmWorldVideoPolling();
+    }
+  }
+}
+
 export function renderFilmVideoBoard(episode) {
   const board = $("#film-video-board");
   if (!board) return;
@@ -4442,6 +4669,7 @@ export function renderFilm() {
   renderFilmScenes(episode);
   renderFilmTrash(episode);
   renderFilmVideoBoard(episode);
+  renderFilmWorldVideo(episode);
   renderFilmFinal(episode);
   renderFilmQuality(episode);
   renderFilmStagebar(episode);
@@ -4467,14 +4695,18 @@ export async function openFilmEpisode(episodeId) {
     if (!saved) return;
   }
   stopFilmPolling();
+  stopFilmWorldVideoPolling();
   try {
     const data = await api(`/api/episodes/${encodeURIComponent(episodeId)}`);
     state.film.episode = data.episode;
     state.film.animatic = null;
     state.film.previs = null;
     state.film.previsBusy = false;
+    state.film.worldVideo = null;
+    state.film.worldVideoBusy = false;
     await syncFilmAnimaticState(data.episode.id);
     await syncFilmPrevisState(data.episode.id);
+    await syncFilmWorldVideoState(data.episode.id, { render: false });
     state.film.dirty = false;
     state.film.styleDirty = false;
     state.film.busyLabel = "";

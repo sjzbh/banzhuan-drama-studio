@@ -191,6 +191,48 @@ class WorldInferenceTests(unittest.TestCase):
         self.assertIn(("cast-46c4d312", "speak"), shot_07_actions)
         self.assertIn(("cast-5a4a821f", "read"), shot_07_actions)
 
+    def test_first_market_beat_captions_and_exchange_actions_follow_source(self) -> None:
+        scenes = {scene["shotId"]: scene for scene in self.meta["scenes"]}
+        self.assertIn("摔在木板摊上", scenes["shot-01"]["caption"])
+        self.assertNotIn("转身离开了集市", scenes["shot-01"]["caption"])
+        self.assertIn("商贩冷冷开口", scenes["shot-02"]["caption"])
+        self.assertIn("两个铜鹿", scenes["shot-02"]["caption"])
+        self.assertNotIn("转身离开了集市", scenes["shot-02"]["caption"])
+        self.assertIn("转身离开了集市", scenes["shot-03"]["caption"])
+        self.assertNotIn("两个铜鹿", scenes["shot-03"]["caption"])
+        self.assertNotIn("围观", scenes["shot-03"]["caption"])
+
+        by_shot = {shot["id"]: shot for shot in self.plan["shots"]}
+        names = {item["id"]: item["name"] for item in self.project["elements"]}
+        leave_actions = [
+            (names[action["elementId"]], action["action"], action["startSec"], action["durationSec"], action)
+            for action in by_shot["shot-03"]["actions"]
+            if action["elementId"].startswith("cast-")
+        ]
+        lead_actions = [item for item in leave_actions if item[0] == "莉娜"]
+        self.assertEqual([item[1] for item in lead_actions[:2]], ["receive", "walk"])
+        receive = lead_actions[0]
+        walk = lead_actions[1]
+        self.assertGreaterEqual(walk[2], receive[2] + receive[3] - 0.001)
+        self.assertGreater(walk[2], 0.5)
+        self.assertGreater(walk[3], 1.0)
+        self.assertLess(walk[4]["to"]["z"], walk[4]["from"]["z"])
+        vendor_actions = [(item[1], item[2], item[3]) for item in leave_actions if item[0] == "面包商贩"]
+        self.assertIn("hand-over", [item[0] for item in vendor_actions])
+        self.assertAlmostEqual(vendor_actions[0][1], receive[2], places=3)
+
+        world = self.meta["world"]
+        lead = world["lead"]
+        self.assertEqual(lead["name"], "莉娜")
+        self.assertEqual(lead["elementId"], "cast-5a4a821f")
+        self.assertEqual(lead["role"], "lead")
+        self.assertEqual(
+            {item["name"]: item["role"] for item in world["castRoles"]},
+            {"莉娜": "lead", "面包商贩": "vendor", "报童": "newsboy"},
+        )
+        self.assertEqual(self.meta["controlSource"], "chapter-text")
+        self.assertEqual(self.meta["storyboardSceneCount"], 0)
+
     def test_deterministic_layout_and_digest(self) -> None:
         other = previs_world.build_world_payload(self.episode, self.chapter, now_ms=0)
         self.assertEqual(previs.project_digest(self.project), previs.project_digest(other["project"]))
@@ -240,6 +282,256 @@ class WorldInferenceTests(unittest.TestCase):
             self.assertEqual(empty["status"], "unavailable")
             self.assertTrue(empty["warnings"])
             self.assertEqual(empty["sceneCount"], 0)
+
+
+def storyboard_episode(extra_scenes: list[dict] | None = None) -> dict:
+    episode = demo_episode()
+    episode["props"] = [
+        {"id": "prop-panel", "name": "显示面板"},
+        {"id": "prop-bread", "name": "黑面包"},
+    ]
+    episode["scenes"] = [
+        {
+            "id": "sc1",
+            "title": "摊前争执",
+            "selected": True,
+            "duration": 4.0,
+            "location": "集市摊位",
+            "action": "莉娜指着黑面包与商贩争执",
+            "dialogue": [
+                {"speaker": "莉娜", "line": "两个铜鹿？太贵了！"},
+                {"speaker": "面包商贩", "line": "不买就走。"},
+            ],
+            "contract": {
+                "source": "explicit",
+                "shotSize": "中景",
+                "cameraAngle": "eye_level",
+                "focalLengthMm": 50,
+                "cameraMove": "push_in",
+                "location": {"name": "集市摊位"},
+                "cast": [{"name": "莉娜"}, {"name": "面包商贩"}],
+                "props": ["黑面包"],
+                "action": {
+                    "entry": "莉娜走到摊前",
+                    "main": "莉娜指着黑面包与商贩争执",
+                    "exit": "商贩抱起手臂",
+                },
+            },
+        },
+        {
+            "id": "sc2",
+            "title": "召唤显示面板",
+            "selected": True,
+            "duration": 5.0,
+            "location": "长街",
+            "action": "莉娜抬手召唤显示面板",
+            "propAssetIds": ["prop-panel"],
+            "contract": {
+                "source": "explicit",
+                "shotSize": "近景",
+                "cameraAngle": "low_angle",
+                "focalLengthMm": 85,
+                "cameraMove": "tilt_up",
+                "location": {"name": "长街"},
+                "cast": [{"name": "莉娜"}],
+                "props": ["显示面板"],
+                "action": {"main": "莉娜抬手召唤显示面板"},
+            },
+        },
+        {
+            "id": "sc3",
+            "title": "接过面包离开集市",
+            "selected": True,
+            "duration": 3.5,
+            "location": "集市",
+            "action": "莉娜接过面包转身离开集市",
+            "contract": {
+                "source": "explicit",
+                "shotSize": "中全景",
+                "cameraAngle": "side",
+                "focalLengthMm": 35,
+                "cameraMove": "track",
+                "location": {"name": "集市"},
+                "cast": [{"name": "莉娜"}, {"name": "面包商贩"}],
+                "props": ["黑面包"],
+                "action": {"main": "莉娜接过面包转身离开集市"},
+            },
+        },
+    ]
+    if extra_scenes:
+        episode["scenes"].extend(extra_scenes)
+    return episode
+
+
+class WorldStoryboardControlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.episode = storyboard_episode()
+        cls.chapter = cls.episode.get("chapter", "")
+        cls.payload = previs_world.build_world_payload(cls.episode, cls.chapter, now_ms=0)
+        cls.project = cls.payload["project"]
+        cls.meta = cls.payload["meta"]
+        cls.plan = cls.project["plans"][0]
+
+    def test_storyboard_contracts_drive_duration_caption_action_and_camera(self) -> None:
+        self.assertEqual(previs.validate_project(self.project), [])
+        self.assertEqual(self.meta["controlSource"], "storyboard")
+        self.assertEqual(self.meta["storyboardSceneCount"], 3)
+        self.assertEqual(self.meta["sceneCount"], 3)
+        self.assertEqual(self.meta["totalSeconds"], 12.5)
+        self.assertEqual(self.meta["warnings"], [])
+        self.assertEqual(self.meta["world"]["controlSource"], "storyboard")
+        self.assertEqual(self.meta["world"]["lead"]["name"], "莉娜")
+
+        scenes = self.meta["scenes"]
+        self.assertEqual([scene["shotId"] for scene in scenes], ["shot-01", "shot-02", "shot-03"])
+        self.assertEqual([scene["sourceSceneId"] for scene in scenes], ["sc1", "sc2", "sc3"])
+        self.assertEqual([scene["durationSec"] for scene in scenes], [4.0, 5.0, 3.5])
+        self.assertEqual([scene["startSec"] for scene in scenes], [0.0, 4.0, 9.0])
+        self.assertEqual([scene["shotSize"] for scene in scenes], ["中景", "近景", "中全景"])
+        self.assertEqual([scene["cameraAngle"] for scene in scenes], ["eye_level", "low_angle", "side"])
+        self.assertEqual([scene["cameraMove"] for scene in scenes], ["push_in", "tilt_up", "track"])
+        self.assertEqual([scene["engineCameraMove"] for scene in scenes], ["push", "tilt-up", "tracking"])
+        self.assertEqual([scene["focalLengthMm"] for scene in scenes], [50.0, 85.0, 35.0])
+        self.assertEqual([scene["contractSource"] for scene in scenes], ["explicit", "explicit", "explicit"])
+        self.assertEqual([scene["controlSource"] for scene in scenes], ["storyboard"] * 3)
+        self.assertEqual([scene["action"] for scene in scenes], ["point", "raise-hand", "receive"])
+        self.assertEqual([scene["title"] for scene in scenes], ["摊前争执", "召唤显示面板", "接过面包离开集市"])
+        self.assertIn("莉娜：两个铜鹿？太贵了！", scenes[0]["caption"])
+        self.assertIn("不买就走", scenes[0]["caption"])
+        self.assertIn("抬手召唤显示面板", scenes[1]["caption"])
+        self.assertIn("转身离开集市", scenes[2]["caption"])
+        self.assertEqual([scene["cast"] for scene in scenes], [["莉娜", "面包商贩"], ["莉娜"], ["莉娜", "面包商贩"]])
+        self.assertIn("显示面板", scenes[1]["props"])
+        self.assertTrue(all(scene["primaryName"] == "莉娜" for scene in scenes))
+
+        shots = self.plan["shots"]
+        self.assertEqual([shot["cameraMove"] for shot in shots], ["push", "tilt-up", "tracking"])
+        self.assertEqual([shot["shotScale"] for shot in shots], ["medium", "close-up", "medium"])
+        self.assertEqual([shot["durationSec"] for shot in shots], [4.0, 5.0, 3.5])
+        self.assertTrue(all(shot["primaryElementId"] == "cast-5a4a821f" for shot in shots))
+        self.assertTrue(all(str(shot["notes"]).startswith("分镜契约 sc") for shot in shots))
+
+        names = {item["id"]: item["name"] for item in self.project["elements"]}
+        shot_01_lead = [
+            action["action"] for action in shots[0]["actions"] if action["elementId"] == "cast-5a4a821f"
+        ]
+        self.assertEqual(shot_01_lead, ["point"])
+        self.assertNotIn(
+            "hand-over",
+            [action["action"] for action in shots[0]["actions"] if action["elementId"] == "cast-21a7994b"],
+        )
+        shot_02_lead = [
+            action["action"] for action in shots[1]["actions"] if action["elementId"] == "cast-5a4a821f"
+        ]
+        self.assertEqual(shot_02_lead, ["raise-hand"])
+        shot_03_lead = [
+            (action["action"], action["startSec"], action["durationSec"])
+            for action in shots[2]["actions"]
+            if action["elementId"] == "cast-5a4a821f"
+        ]
+        self.assertEqual([item[0] for item in shot_03_lead[:2]], ["receive", "walk"])
+        self.assertGreater(shot_03_lead[1][1], 0.2)
+        self.assertTrue(
+            any(
+                action["elementId"] == "cast-21a7994b" and action["action"] == "hand-over"
+                for action in shots[2]["actions"]
+            )
+        )
+
+        visible = [
+            sorted(names[key] for key, state in shot["elementStates"].items() if key.startswith("cast-") and state.get("visible"))
+            for shot in shots
+        ]
+        self.assertEqual(visible, [["莉娜", "面包商贩"], ["莉娜"], ["莉娜", "面包商贩"]])
+
+    def test_hidden_trashed_scenes_keep_digest_and_scene_changes_mark_stale(self) -> None:
+        hidden = storyboard_episode(
+            extra_scenes=[
+                {
+                    "id": "sc-hidden",
+                    "title": "未勾选镜头",
+                    "selected": False,
+                    "duration": 9.0,
+                    "location": "长街",
+                    "action": "莉娜挥手",
+                },
+                {
+                    "id": "sc-trashed",
+                    "title": "回收站镜头",
+                    "selected": True,
+                    "trashed": True,
+                    "duration": 8.0,
+                    "location": "长街",
+                    "action": "莉娜奔跑",
+                },
+            ]
+        )
+        payload = previs_world.build_world_payload(hidden, hidden["chapter"], now_ms=0)
+        self.assertEqual(previs.validate_project(payload["project"]), [])
+        self.assertEqual(payload["meta"]["sceneCount"], 3)
+        self.assertEqual(payload["meta"]["storyboardSceneCount"], 3)
+        self.assertEqual(payload["meta"]["totalSeconds"], 12.5)
+        self.assertEqual(payload["meta"]["sourceDigest"], self.meta["sourceDigest"])
+        self.assertNotIn("sc-hidden", [scene["sourceSceneId"] for scene in payload["meta"]["scenes"]])
+        self.assertNotIn("sc-trashed", [scene["sourceSceneId"] for scene in payload["meta"]["scenes"]])
+
+        with tempfile.TemporaryDirectory(prefix="darkroom-world-storyboard-") as td:
+            out = Path(td) / "world"
+            created = previs_world.write_world_project(out, hidden, hidden["chapter"], force=True, now_ms=0)
+            self.assertTrue(created["written"])
+            ready = previs_world.world_state(hidden, hidden["chapter"], out)
+            self.assertEqual(ready["status"], "ready")
+            self.assertFalse(ready["stale"])
+
+            edited = json.loads(json.dumps(self.episode))
+            edited["scenes"][0]["duration"] = 6.0
+            edited["scenes"][0]["dialogue"] = [{"speaker": "莉娜", "line": "一个铜鹿，卖不卖？"}]
+            stale = previs_world.world_state(edited, edited["chapter"], out)
+            self.assertEqual(stale["status"], "stale")
+            self.assertTrue(stale["stale"])
+            self.assertNotEqual(stale["digest"], stale["currentDigest"])
+            planned = previs_world.build_world_payload(edited, edited["chapter"], now_ms=0)["meta"]
+            self.assertEqual(planned["totalSeconds"], 14.5)
+            self.assertIn("一个铜鹿", planned["scenes"][0]["caption"])
+
+            rebuilt = previs_world.write_world_project(out, edited, edited["chapter"], force=True, now_ms=0)
+            self.assertTrue(rebuilt["written"])
+            refreshed = previs_world.world_state(edited, edited["chapter"], out)
+            self.assertEqual(refreshed["status"], "ready")
+            self.assertEqual(refreshed["totalSeconds"], 14.5)
+
+    def test_storyboard_scene_without_contract_or_duration_falls_back(self) -> None:
+        episode = {
+            "id": "ep-sb-plain",
+            "title": "分镜回退",
+            "ratio": "16:9",
+            "chapter": self.chapter,
+            "scenes": [
+                {
+                    "id": "s1",
+                    "title": "无契约镜头",
+                    "selected": True,
+                    "location": "长街",
+                    "action": "莉娜走向长街",
+                }
+            ],
+        }
+        payload = previs_world.build_world_payload(episode, self.chapter, now_ms=0)
+        self.assertEqual(previs.validate_project(payload["project"]), [])
+        meta = payload["meta"]
+        self.assertEqual(meta["controlSource"], "storyboard")
+        self.assertEqual(meta["storyboardSceneCount"], 1)
+        self.assertEqual(meta["sceneCount"], 1)
+        self.assertEqual(meta["totalSeconds"], 3.0)
+        self.assertTrue(any("缺少时长" in warning for warning in meta["warnings"]))
+        scene = meta["scenes"][0]
+        self.assertEqual(scene["durationSec"], 3.0)
+        self.assertEqual(scene["contractSource"], "inferred")
+        self.assertEqual(scene["controlSource"], "storyboard")
+        self.assertEqual(scene["action"], "walk")
+        self.assertTrue(scene["shotSize"])
+        self.assertTrue(scene["engineCameraMove"])
 
 
 class WorldStateLifecycleTests(unittest.TestCase):

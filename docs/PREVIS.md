@@ -9,8 +9,12 @@
 2. **原文世界白模**：**不需要先拆分镜**，直接以章节原文为输入推断场景区域、人物、
    道具、路人和节拍，摆出一个可让机位在世界里运动的 3D 白模场景；路人沿各自
    路线持续行走，机位按推镜/跟拍/上摇/环绕等运动（`darkroom/previs_world.py`）。
-   同一套原文还能导出**带章节标题、镜头信息与原文片段字幕的 MP4 预演视频**
-   （`darkroom/previs_video.py`）。
+   如果「05 分镜」已有选中的分镜场景，则**优先消费分镜及其镜头契约**（时长、台词/
+   字幕、动作、景别/角度/焦段/运镜、角色可见性、道具、地点）驱动白模；没有分镜时
+   再回退到纯原文语义推断。
+   同一套工程还能导出**带章节标题、镜头信息、主演/路人角标与原文片段字幕的 MP4
+   预演视频**（`darkroom/previs_video.py`），并可在「08 视频」卡里本机生成、预览、
+   下载（不调用 Seedance、零费用）。
 
 用来在花一分钱生成关键帧/视频之前，先确认「场景长什么样、人在哪、机器放哪、
 镜头往哪走、路人怎么动、轴线有没有翻」。
@@ -76,18 +80,49 @@ Linux 找 Noto CJK / 文泉驿，Windows 找微软雅黑/黑体）。
    - **「按最新原文更新并打开 ↻」** 强制按最新原文重建并打开。
    - **「停止原文世界舞台」** 只停止原文世界 sidecar，保留 `world/` 工程文件。
 3. 舞台里的内容：
-   - **场景区域**：按原文识别的集市、长街、魔女协会、工业园等区域，用白模摊位、
+   - **控制来源**：有「05 分镜」选中场景时优先按分镜契约控制（`meta.controlSource =
+     "storyboard"`，`storyboardSceneCount` 为消费的分镜数）；否则按章节原文推断
+     （`controlSource = "chapter-text"`）。摘要、字幕与动作都会跟随选中分镜变化，
+     分镜改动会让工程变 `stale`。
+   - **场景区域**：按原文/分镜识别的集市、长街、魔女协会、工业园等区域，用白模摊位、
      房屋、路灯、协会塔、高炉等静态元素搭出来（同一区域只建一次，多镜共用）。
    - **机位运动**：每个镜头至少起止两个相机关键帧，长街行走/协会远景等使用 3 个以上
      关键帧走弧线；镜头契约同时写 `cameraMove`（如 `push_in / track / tilt_up / orbit`）
-     与 Kunpeng 运镜（`push / tracking / tilt-up / orbit`）及 `cameraEnd`。
+     与 Kunpeng 运镜（`push / tracking / tilt-up / orbit`）及 `cameraEnd`。有镜头契约时
+     优先采用契约里的景别、角度、焦段、运镜与时长。
    - **路人运动**：按启用的场景从固定路线模板挑选路人（集市/长街/广场各有路线与行走
      速度，靠原文有无对应区域决定人数，demo 为 8 名），每个镜头给可见路人设置
      `walk` 动作，带从/到路径与时长，镜头之间连续移动。
-   - **角色与道具**：主角/配角用彩色人偶区分，道具（黑面包、铜鹿、显示面板、报纸、
-     步行机等）摆到对应区域，并随节拍进入可见状态与动作。
+   - **角色与道具**：主角/配角/商贩/报童用不同颜色人偶区分，`world.lead` 与
+     `world.castRoles` 标注主演/配角/摊主/报童；镜头始终跟随主演（`primaryElementId`
+     指向主演），**不会把路人当成主角**。道具（黑面包、铜鹿、显示面板、报纸、步行机等）
+     摆到对应区域，并随节拍/契约进入可见状态与动作。
+   - **动作与字幕对齐**：原文推断下字幕按语义拍分配（不再按字符数平均切），镜头里
+     “接过面包/递出面包”会先播 `receive` / `hand-over` 再让主演 `walk` 离场，避免
+     开头 0 秒就跑开；有分镜动作（`action.main`）时优先采用分镜动作。
 
 ### 导出白模化的章节原文视频
+
+两种入口：**08 视频卡**（本机后台任务，不调用 Seedance、零费用）和命令行。
+
+#### 08 视频卡（工作台内）
+
+打开某集 → 「08 视频」卡 → **「原文世界白模视频（章节原文 / 分镜契约 · 本机生成 · 零费用）」**：
+
+1. 点 **「生成白模视频 ↗」**：调用 `POST /api/episodes/{id}/previs/world/video`，
+   后端在后台线程按当前原文/已勾选分镜契约生成工程、启动原文世界舞台、逐帧截取、
+   叠加字幕并编码到 `vault/previs/<集>/world/video.mp4`；状态落盘在
+   `vault/previs/<集>/world/video.json`。
+2. 卡片显示阶段进度条（截帧 0–80% / 叠加 80–92% / 编码 92–100%），可点
+   **「停止生成」** 取消；同一集重复点击会复用正在运行的任务，不会并发渲染。
+3. 成功后卡片内直接出现 `<video>` 预览与文件大小/时长/分辨率/编码器信息，可点
+   **「下载 MP4 ↓」** 或播放；页面刷新/重开工作台会恢复上次状态（服务重启时残留的
+   `running` 会标记为失败，提示重新生成）。
+4. 媒体通过 `/previs-media/<集>/video.mp4` 提供（支持 `Range` 断点播放/拖动、`HEAD`），
+   只允许读取该集 `world/video.mp4`，会拒绝路径穿越与其它文件。
+5. 不调用 Seedance、不扣费；失败时保留上一版已成功成片。
+
+#### 命令行
 
 命令行（不需要先开工作台，脚本会自己重建并临时启动原文世界舞台）：
 
@@ -113,7 +148,8 @@ python tools/previs_video.py --vault vault --episode ep0001 --out preview.mp4 --
    弹窗范围会校验是否覆盖全片（`0 .. 总帧数-1`），`--max-seconds` 通过模拟「达到预览
    帧数上限」提前截断；
 4. Pillow 给每帧叠加：左上角章节标题 + `镜号/总镜数 · 镜头标题 · 景别 · 运镜`、
-   右上角 `原文世界白模 · 路人 N 人` 角标、底部最多两行的原文片段字幕
+   右上角 `原文世界白模 · 主演 <主演名> · 路人 N 人` 角标（没有主演时退回
+   `原文世界白模 · 路人 N 人` / `原文世界白模`）、底部最多两行的原文片段字幕
    （`--no-captions` 跳过；找不到中文字体时给 warning 不阻断）；
 5. 编码：优先 `ffmpeg`（`libx264 / crf 20 / yuv420p / +faststart`）；macOS 没有
    ffmpeg 时用 `swiftc -O tools/previs_encode.swift` 编译一次 AVFoundation 编码器
@@ -156,6 +192,8 @@ vault/previs/<episodeId>/
     stage.log             原文世界 sidecar 日志
     history.json          （可选）舞台历史
     backups/<时间戳>/     原文世界工程覆盖前备份，最多保留最近 10 份
+    video.json            08 视频卡白模视频状态（状态/进度/开始结束时间/尺寸/URL/错误）
+    video.mp4             上次成功生成的白模预演视频（先写 video.tmp.mp4 再原子替换）
 ```
 
 `episodeId` 若包含路径符号或非法字符，目录名会退化为 `ep-<sha1 前 8 位>`，不会越出
@@ -201,6 +239,16 @@ vault/previs/<episodeId>/
 | `POST /api/episodes/{id}/previs/world` | 按章节原文生成/同步原文世界工程（默认不覆盖同源工程）并启动/复用原文世界 sidecar；body 可带 `{force}` | 201 `{previs, build}` | 无原文/无引擎 503 `{error, previs}`，未知剧集 404 |
 | `POST /api/episodes/{id}/previs/world/rebuild` | 强制按最新原文重建（覆盖前备份），复用或启动原文世界 sidecar | 200 `{previs, build}` | 503 `{error, previs}` |
 | `POST /api/episodes/{id}/previs/world/stop` | 只停止原文世界 sidecar（保留 `world/` 工程文件） | 200 `{previs}` | — |
+| `GET /api/episodes/{id}/previs/world/video` | 读取原文世界白模视频状态（`status: none/running/succeeded/failed/cancelled`、`progress{phase,done,total,percent}`、时长/分辨率/帧数/场景数/大小、`url`、`error`） | 200 `{video}` | 未知剧集 404 |
+| `POST /api/episodes/{id}/previs/world/video` | 启动本机后台白模视频任务；body 可带 `{captions=true, maxSeconds=0, timeout=1800}`（`maxSeconds` 0–600）。重复请求复用运行中任务 | 202 `{video, started:true}`；已有任务 200 `{video, started:false}` | 无原文/参数非法 400，未知剧集 404 |
+| `POST /api/episodes/{id}/previs/world/video/stop` | 取消该集正在运行的白模视频任务（保留上一版成片） | 200 `{video}` | 未知剧集 404 |
+
+白模媒体文件：
+
+- `GET/HEAD /previs-media/<slug>/video.mp4`：读取该集 `vault/previs/<slug>/world/video.mp4`，
+  支持 `Range`（206/416）、`Content-Type: video/mp4`、`Accept-Ranges: bytes`；
+  `<slug>` 只允许 `[A-Za-z0-9._-]{1,80}`（不含 `.`/`..`），文件名只能是 `video.mp4`，
+  其它路径一律 404，非 GET/HEAD 405。
 
 `build` 字段：`{written, skipped, reason(created|rebuilt|unchanged), digest, backup}`。
 `previs.stage`：分镜白模舞台 `{running, url, port, pid}`；`previs.world.stage`：原文世界
@@ -329,15 +377,40 @@ latestBackup / outputDir`。返回的 `previs` 与 GET 同构。
   `walk` 动作（从/到沿各自路线计算，超出镜头时长按速度裁剪），并把当前路人都加入
   可见集合；动作时间不重叠、速度 ≤6 m/s。
 
-### 机位与动作
+### 分镜契约优先控制（`animatic.selected_scenes`）
+
+当剧集已有「05 分镜」的选中场景（`animatic.selectedScenes`，跳过未选中与回收站场景），
+原文世界白模按分镜场景而不是原文拍模板生成镜头：
+
+- **场景与顺序**：按选中分镜的场景顺序建镜头，`sourceSceneId` 记录来源；场景数、
+  时长与起止时间以分镜为准（缺 `durationSec`/契约时回退推断并给 warning）。
+- **镜头契约**：通过 `contract_of` 读取 `scene.contract`（写进 `meta` 的
+  `contractSource: explicit|inferred`），消费时长、台词（`dialogue`/`action.main` 进入
+  字幕）、动作关键词（指向/抬手/争执/走向/接过/递出等映射到 Kunpeng 动作）、景别
+  （`shotSize` → `shotScale`）、角度、焦段、运镜（`cameraMove` → 引擎 `push/tracking/
+  tilt-up/orbit` 等）、角色可见性（`characters/cast` 过滤）、道具与地点。
+- **角色与主演**：仍由原文/剧集角色表解析成 `cast-*` 元素，分镜里点名的角色可见，
+  未点名的隐藏；主演的 `primaryElementId` 始终是主角，分镜动作覆盖时同时移除其他
+  角色不匹配的 `receive/hand-over` 模板动作。
+- **digest 与过期**：分镜 spec 纳入 `sourceDigest`，场景改动、增删或切换选中都会让
+  已生成工程变 `stale`；隐藏/删除（回收站）的场景不参与、也不影响 digest。
+- **回退**：没有 `animatic.selectedScenes` 时，完全按下一节的原文语义推断。
+
+### 原文推断的机位与动作
 
 - 每个镜头模板给出起止/中间机位与目标点（推镜、跟拍、上摇、环绕、右摇等），生成
   2–4 个 `cameraKeyframes` 与 `cameraEnd`；相机高度 ≥0.3m、与可见元素距离 ≥0.65m、
   相邻镜头避免轴线翻转（`plan_issues` 为空）。
-- 部分镜头还会给主角/摊主/报童/步行机加 `speak / receive / read / walk / look-at`
-  等动作（同一元素动作时间不重叠），并控制道具在各镜的可见状态（如面板只在召唤镜可见）。
-- 原文片段按镜头数切成字幕（`_split_captions`，每段最多约 64 字，去掉章节标题行），
-  写入 `meta.scenes[].caption`，视频导出时叠加。
+- 部分镜头还会给主角/摊主/报童/步行机加 `speak / receive / hand-over / read / walk /
+  look-at` 等动作（同一元素动作时间不重叠），并控制道具在各镜的可见状态（如面板只在
+  召唤镜可见）。`leave` 模板会先播 `receive/hand-over`，再让主演 `walk` 离开，
+  不再从 0 秒就离开。
+- 原文片段按语义拍对齐字幕（`_split_beat_captions`/`_split_captions`，去掉章节标题行，
+  每段最多约 64 字），每镜字幕只取对应拍的内容，写入 `meta.scenes[].caption`，视频
+  导出时叠加；首拍不再固定套 `establish/dialogue/leave` 全套动作。
+- 路人（`passer-*`）与角色（`cast-*`）是分离的元素集合；`world.lead` 记录主演，
+  `world.castRoles` 记录每个角色的身份（`lead/vendor/newsboy/...`），每一镜的
+  `primaryElementId` 都指向主演。
 
 ## 引擎与许可证
 
@@ -380,6 +453,9 @@ BANZHUAN_TEST_BROWSER_EXPORT=1 /opt/homebrew/bin/python3.14 -m unittest tests.te
 
 - 黄金 demo 原文推断：10 镜/60 秒/4 区域/58 元素、`validate_project == []`、镜头模板标题、
   路人 walk 动作与路线、多关键帧机位、角色/道具可见性、确定性 digest；
+- 语义字幕与动作对齐：首拍字幕/动作、`receive → walk` 离场时序、主演/角色分工；
+- 分镜契约优先控制：时长/字幕/动作/景别/角度/焦段/运镜/角色可见性/道具、未选与
+  回收站过滤、digest 变化与 stale、缺契约/时长回退推断；
 - 纯原文（无结构化字段）推断：3 拍/7 镜/24 秒覆盖集市/长街/协会，角色/道具/新闻镜头；
 - 原文缺失 unavailable、字幕清洗与折行；
 - `world_state` 生命周期（none → created → unchanged → rebuilt+备份 → stale → 改写）、
@@ -396,12 +472,17 @@ BANZHUAN_TEST_BROWSER_EXPORT=1 /opt/homebrew/bin/python3.14 -m unittest tests.te
 - 字幕折行/导出范围解析/镜头时间定位/帧排序与 PNG 头读取/字体与浏览器查找/总时长；
 - 模拟舞台 `/api/render/jobs` 协议（创建任务、逐帧 PNG、完成、删除、预览限帧 409、
   非法 JSON/帧号/非 PNG/未知任务）；
-- Pillow 叠加层（标题/角标/字幕位置、按镜头切换、进度回调、角标人数文案、缺字体/缺
-  scenes/坏帧/缺 Pillow 的错误与 warning）；
+- Pillow 叠加层（标题/角标/字幕位置、按镜头切换、进度回调、角标主演/路人文案、缺字体/
+  缺 scenes/坏帧/缺 Pillow 的错误与 warning）；
 - ffmpeg 命令与 Swift AVFoundation 回退（命令构造、Swift 二进制缓存、失败/缺编码器/
   输出非法 MP4 报错）；
 - CLI 参数与输出、进度节流、`render_video` 编排（预览限帧、无字幕、stage_url、
   workdir/keep_frames 清理、错误路径停止舞台与清理临时目录）；
+- `WorldVideoService`：成功落盘/URL/sizeBytes/去重、进度权重与持久化、失败/取消/
+  上一版保留、残留 running 与缺失成片恢复、参数校验、`stop_all`；
+- 08 视频路由与 HTTP/媒体集成（真实临时 vault + 假 Key + `BANZHUAN_JOB_WORKER=0`）：
+  GET/POST/stop、启动参数校验、持久化 succeeded 状态、`/previs-media` Range/HEAD/
+  路径穿越与 405、前端标记与 API 文档同步；
 - 真实舞台 + 浏览器导出仅在设置 `BANZHUAN_TEST_BROWSER_EXPORT=1` 时运行（默认跳过）。
 
 测试不调用外网、不依赖 ffmpeg、不向真实 vault 写入；白模/导出测试需要带 Pillow 的
